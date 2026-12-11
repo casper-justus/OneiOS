@@ -725,7 +725,7 @@ impl Session {
         // gpuaddon carries the A56's Metal plug-in and the renderer's self-test passes (gpu3d_amdgpu::choose,
         // docs/a56-gpu.md 2); then the guest is told with oneios-gpu-amd=1 (K5).
         let mut gpu = None;
-        let mut gl_bundle = false; // the gpuaddon carries OneiOSRadeonGL and the amdgpu renderer was picked
+        let mut gl_bundle = false; // the gpuaddon carries OneiOSRadeonGL and the amdgpu or Mali renderer was picked
         if pool_bytes != 0 {
             // The GPU's level and priorities (gpu3d_kgsl, drm2kgsl patch 0008; docs/gpu.md 2.2b) read these.
             std::env::set_var("ONEIOS_GPU_LEVEL", config.gpu_level.as_str());
@@ -771,13 +771,105 @@ impl Session {
             match choice {
                 // the memfd from its offset 0 (mem.rs)
                 gpu3d_amdgpu::Choice::Kgsl => {
-                    match gpu3d::kgsl_open(m.fd, m.fd_phys, m.head + m.size, pool, phys + window, pool_bytes, gpu_log) {
-                        Ok(g) => gpu = Some(g),
-                        Err(why) if config.gpu == Gpu::ThreeD => {
-                            loge!("gpu: no 3D: {}", why);
-                            return Err(BootFailed);
+                    // A Mali host (the SM-A175F's MT6789: no KGSL, no amdgpu node): the Mali renderer over
+                    // kbase when its self-test passes (gpu3d_mali; the guest is told with oneios-gpu-mali=1).
+                    crate::gpu3d_mali::raise_udmabuf_list_limit();
+                    let mali_tested = !kgsl
+                        && config.gpu != Gpu::TwoD
+                        && crate::gpu3d_mali::available()
+                        && match crate::gpu3d_mali::selftest::run(gpu_log) {
+                            Ok(()) => true,
+                            Err(why) => {
+                                logi!("gpu: mali self-test failed ({why}); not the Mali renderer");
+                                false
+                            }
+                        };
+                    if mali_tested {
+                        // The memfd's offset 0 (guest phys fd_phys = phys - head) in this process: the
+                        // window mapping's base minus the head below the window (mem.rs).
+                        let ram_host = (m.host as usize).wrapping_sub(m.head as usize) as *mut u8;
+                        match gpu3d::mali_open(
+                            m.fd,
+                            m.fd_phys,
+                            m.head + m.size,
+                            ram_host as usize,
+                            pool as usize,
+                            phys + window,
+                            pool_bytes,
+                            gpu_log,
+                        ) {
+                            Err(why) => fail(why)?,
+                            Ok(_) if add_boot_arg(&mut config.boot_args, "oneios-gpu-mali=1").is_err() => {
+                                fail("no room in the boot arguments for oneios-gpu-mali=1".into())?
+                            }
+                            Ok(g) => {
+                                logi!(
+                                    "gpu: 3D on mali ({}): the self-test passed; {}",
+                                    crate::gpu3d_mali::NODE,
+                                    if config.boot_args.split(' ').any(|w| w == "oneios-gpu-mali=1") {
+                                        "the command line's oneios-gpu-mali= is kept"
+                                    } else {
+                                        "oneios-gpu-mali=1"
+                                    }
+                                );
+                                // OpenGL ES for CoreAnimation (docs/a56-gpu.md 4a; the SM-A175F's port,
+                                // docs/a175f.md): when the same gpuaddon carries the GL bundle (built over
+                                // Panfrost for this device), the kernel names it for every process
+                                // (oneios-gpu-amd-gl=1, read on the RADEON accelerator the Panfrost capset
+                                // publishes) and the render server composites on it; without it, CPU
+                                // composition as before.
+                                // Neither addon-read closure above ran on this path (choose() needed no amdgpu
+                                // plug-in check), so read the sidecar here as they do.
+                                if addon_read.is_none() {
+                                    addon_read = Some(
+                                        sidecar(&config.kernel, "gpuaddon", 64 << 20)
+                                            .map(|blob| crate::addon::Addon { blob, cdhashes: Vec::new() })
+                                            .or_else(|| crate::addon::runtime_addon(&config.runtime, build.as_deref())),
+                                    );
+                                }
+                                let addon = addon_read.as_ref().and_then(|a| a.as_ref().map(|a| a.blob.as_slice()));
+                                match gpu3d_amdgpu::gl_in_addon(addon, build.as_deref()) {
+                                    Ok(_) if !gpu3d_amdgpu::kernel_knows_gl(&image) => logi!(
+                                        "gpu: OpenGL ES: the kernel does not read oneios-gpu-amd-gl: Metal alone, CPU composition"
+                                    ),
+                                    Ok(gl) if add_boot_arg(&mut config.boot_args, "oneios-gpu-amd-gl=1").is_ok() => {
+                                        gl_bundle = true;
+                                        logi!(
+                                            "gpu: OpenGL ES: the gpuaddon's {} ({}, {} files); {}",
+                                            gpu3d_amdgpu::GL_PLUGIN,
+                                            gl.target,
+                                            gl.files,
+                                            if config::amd_gl_on(&config.boot_args) {
+                                                "oneios-gpu-amd-gl=1: CoreAnimation composites on it"
+                                            } else {
+                                                "the command line's oneios-gpu-amd-gl= is kept: no GL, CPU composition"
+                                            }
+                                        )
+                                    }
+                                    Ok(_) => logi!("gpu: OpenGL ES: no room in the boot arguments for oneios-gpu-amd-gl=1"),
+                                    Err(why) => logi!("gpu: OpenGL ES: {}: Metal alone, CPU composition", why),
+                                }
+                                gpu = Some(g);
+                            }
                         }
-                        Err(why) => logi!("gpu: 2D only: {}", why),
+                    }
+                    if gpu.is_none() {
+                        match gpu3d::kgsl_open(
+                            m.fd,
+                            m.fd_phys,
+                            m.head + m.size,
+                            pool,
+                            phys + window,
+                            pool_bytes,
+                            gpu_log,
+                        ) {
+                            Ok(g) => gpu = Some(g),
+                            Err(why) if config.gpu == Gpu::ThreeD => {
+                                loge!("gpu: no 3D: {}", why);
+                                return Err(BootFailed);
+                            }
+                            Err(why) => logi!("gpu: 2D only: {}", why),
+                        }
                     }
                 }
                 gpu3d_amdgpu::Choice::Amdgpu(target) => {

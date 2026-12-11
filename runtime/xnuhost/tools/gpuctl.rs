@@ -1268,6 +1268,22 @@ fn large(g: &mut Gpu) -> Result<(), Failed> {
     Ok(())
 }
 
+/// `gpuctl mali [-v]`: the Mali self-test xnuhost runs at the start; the exit status.
+fn mali(args: &[String]) -> i32 {
+    use xnuhost::gpu3d_mali as m;
+    VERBOSE.store(args.iter().any(|a| a == "-v"), Ordering::Relaxed);
+    match m::selftest::run(log_line) {
+        Ok(()) => {
+            println!("ok");
+            0
+        }
+        Err(line) => {
+            println!("FAILED at: {line}");
+            1
+        }
+    }
+}
+
 /// `gpuctl amdgpu [NODE] [--heap] [-v]`: the amdgpu self-test xnuhost runs at the start; the exit status.
 fn amdgpu(args: &[String]) -> i32 {
     use xnuhost::gpu3d_amdgpu as amd;
@@ -1338,12 +1354,15 @@ fn main() {
     if what == "amdgpu" {
         std::process::exit(amdgpu(&args[2..]));
     }
+    if what == "mali" {
+        std::process::exit(mali(&args[2..]));
+    }
     if what == "addon" {
         std::process::exit(addon(&args[2..]));
     }
     let all = what == "all";
     if !all && !["nodes", "routes", "probe", "submit", "large"].contains(&what) {
-        eprintln!("usage: gpuctl [nodes|routes|probe|submit|large] [-v]\n       gpuctl amdgpu [NODE] [--heap] [-v]\n       gpuctl addon FILE [BUILD]");
+        eprintln!("usage: gpuctl [nodes|routes|probe|submit|large] [-v]\n       gpuctl amdgpu [NODE] [--heap] [-v]\n       gpuctl mali [-v]\n       gpuctl addon FILE [BUILD]");
         std::process::exit(2);
     }
     if all || what == "nodes" {

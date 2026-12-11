@@ -181,6 +181,22 @@ pub fn amdgpu_open(
     )
 }
 
+/// The Mali native context on /dev/mali0 (gpu3d_mali.rs: the Galaxy A17's Mali-G57 over kbase), over the
+/// same RAM and pool as [`kgsl_open`]. Err(why) when the node is not a supported Mali or cannot be probed.
+#[allow(clippy::too_many_arguments)]
+pub fn mali_open(
+    ram_fd: RawFd,
+    ram_phys: u64,
+    ram_size: u64,
+    ram_host: usize,
+    pool_host: usize,
+    pool_pa: u64,
+    pool_size: u64,
+    log: LogFn,
+) -> Result<Box<dyn Gpu3d>, String> {
+    crate::gpu3d_mali::open(ram_fd, ram_phys, ram_size, ram_host, pool_host, pool_pa, pool_size, log)
+}
+
 // ---- guest pages as dma-bufs (/dev/udmabuf)---------------------------------------------------------------------------
 // The kernel caps one udmabuf at size_limit_mb MiB and list_limit runs of pages (64 and 1024 by default, and on the
 // Galaxy S24 Ultra), so a blob becomes as many udmabufs ("chunks") as it needs, in the blob's order: a chunk ends where
@@ -255,7 +271,9 @@ pub fn udmabuf_limits() -> (u64, u32) {
         // Not readable (another SELinux domain) or absurd: the defaults.
         let (mb, list) = (parameter("size_limit_mb"), parameter("list_limit"));
         let bytes = if mb > 0 && (mb as u64) < (MAX_BYTES >> 20) { (mb as u64) << 20 } else { MAX_BYTES };
-        let runs = if list > 0 && (list as u64) < MAX_RUNS as u64 { list as u32 } else { MAX_RUNS };
+        // A raised kernel limit (OneiOS raises list_limit for Mali: a fragmented BO has thousands
+        // of runs) is honoured up to 1M; the 1024 default stands when the parameter is unreadable.
+        let runs = if list > 0 { (list as u64).min(1 << 20) as u32 } else { MAX_RUNS };
         LIMIT_BYTES.store(bytes, Ordering::Relaxed);
         LIMIT_RUNS.store(runs, Ordering::Relaxed);
     }
@@ -330,7 +348,7 @@ fn create_list(dev: RawFd, list: &mut UdmabufList) -> libc::c_int {
 }
 
 /// One split at these limits. ENOMEM from the kernel is returned as it is (the caller may try again smaller).
-fn udmabufs_at(
+pub(crate) fn udmabufs_at(
     ram_fd: RawFd,
     ram_phys: u64,
     ram_size: u64,
