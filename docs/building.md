@@ -1706,6 +1706,30 @@ no GPU: its device open says so (a56-gpu.md section 4). Built from `out/metal-am
 `libOneiOSRadeonAir.dylib` 16,912,464 bytes with radeonsi, both Mach-Os PASS (175 and 206 imports bound), the
 gpuaddon 5 files, 3,844,888 bytes. No image places it yet, and nothing of it has run in iOS.
 
+### The Galaxy A17's guest Metal plug-in (iOS 27, arm64e)
+
+The A17 (SM-A175F, MT6789, docs/a175f.md) reuses this section's plug-in on
+Panfrost instead of radeonsi, cross-built for **arm64e-apple-ios27.0** (an
+arm64-only executable is refused by dyld on 24B156). The plug-and-play path
+is CI: the `metal-amd guest` workflow (`.github/workflows/metal-amd.yml`,
+dispatch or a push under `userland/metal-amd/`) builds
+`OneiOSRadeonMetal.gpuaddon` + `.cdhashes` as the `metal-amd-gpuaddon`
+artifact; stage it with `oneios-tool phone addon <file>` (the cdhashes file
+beside it), then `phone switch`. Manually, with the iPhoneOS 16.5 SDK
+headers (`IOS_SDK`) and the iOS 27 TBD stubs (`IOS_TBD`) in place:
+
+```sh
+IOS_TARGET=arm64e-apple-ios27.0 IOS_MIN=27.0 IOS_SDK=<iPhoneOS16.5.sdk> \
+IOS_TBD=<ios27-tbd> IOS_LD=<out/ios-toolchain/cctools/bin/ld> \
+userland/metal-amd/air/build.sh plugin <guest-mesa-build-build-ios>
+userland/metal-amd/air/build.sh addon   # -> out/metal-amd/OneiOSRadeonMetal.gpuaddon
+```
+
+`IOS_TARGET`/`IOS_MIN` default to the A56's 16.5 values when unset. The
+Codespace devcontainer (`.devcontainer/`) is for interactive guest
+iteration; runtime package builds belong to the `build and release`
+workflow's `oneios-runtime` artifact.
+
 ### The Galaxy A56's OpenGL ES (iOS 16.5, `userland/metal-amd/gl`)
 
 NegroniGL (iOSPlus10) ported: Mesa's GLES over the A56's radeonsi as the GL plug-in iOS's OpenGLES loads, so that
