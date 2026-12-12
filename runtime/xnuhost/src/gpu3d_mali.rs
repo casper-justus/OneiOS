@@ -859,12 +859,14 @@ impl Gpu3d for Mali {
         if id != CAPSET_DRM || out.len() < 24 {
             return 0;
         }
-        // virgl_renderer_capset_drm: version 1.1.0, context type 5 (Panfrost), coherency NONE.
+        // virgl_renderer_capset_drm: wire_format, version 1.1.0, context type 5 (Panfrost) as
+        // the fifth word (+16: the guest kernel reads it there), param = coherency mode.
         let mut b = [0u8; 24];
-        le::put_u32(&mut b, 0, 1);
+        le::put_u32(&mut b, 0, 0);
         le::put_u32(&mut b, 4, 1);
-        le::put_u32(&mut b, 8, 0);
-        le::put_u32(&mut b, 12, 5);
+        le::put_u32(&mut b, 8, 1);
+        le::put_u32(&mut b, 12, 0);
+        le::put_u32(&mut b, 16, 5);
         le::put_u32(&mut b, 20, self.probe.coherency);
         out[..24].copy_from_slice(&b);
         24
