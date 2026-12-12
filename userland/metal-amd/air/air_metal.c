@@ -56,6 +56,10 @@
 /* the A56's screen (K3): the guest Mesa stage's radeonsi over the virtio amdgpu context */
 #include "oneios_radeonsi_screen.h"
 #endif
+#ifdef ONEIOS_AIR_PANFROST
+/* the SM-A175F's screen: the guest Mesa stage's Panfrost over the Panfrost virtio native context */
+#include "oneios_panfrost_screen.h"
+#endif
 /* for rwa_texture_from_surface and rwa_texture_from_buffer: a resource over memory somebody
  * else allocated is a winsys_handle, and the layout this library asks for is linear. */
 #include "frontend/winsys_handle.h"
@@ -621,10 +625,20 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
             type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
 }
 
+#ifdef __APPLE__
+/* OneiOS (SM-A175F): registers the command-buffer selector iOS 27's QuartzCore sends that the
+ * plug-in's class predates (see the definition at the end of this file); called from
+ * rwa_device_open, where the plug-in's classes are certainly registered. */
+void oneios_air_register_missing_selectors(void);
+#endif
+
 struct rwa_device *
 rwa_device_open(char *why, size_t why_size)
 {
    RWA_GUARD();
+#ifdef __APPLE__
+   oneios_air_register_missing_selectors();
+#endif
    struct rwa_device *device = calloc(1, sizeof(*device));
    if (!device) {
       say(why, why_size, "out of memory making a device");
@@ -647,7 +661,24 @@ rwa_device_open(char *why, size_t why_size)
    bool software = debug_get_bool_option("RWA_SOFTWARE", false);
    device->software = software;
 
-#ifdef ONEIOS_AIR_RADEONSI
+#ifdef ONEIOS_AIR_PANFROST
+   if (!software) {
+      /* OneiOS (the Galaxy A17): the Mali-G57 MC2 through Panfrost, as the guest Mesa stage makes
+       * it (userland/metal-amd: Mesa's Panfrost VDRM backend over the virtio Panfrost native
+       * context, its Darwin vdrm reaching the guest accelerator with open type 0x4149). This
+       * replaces Jesvi-iOS's freedreno (msm) and Panfrost screens over its xf86drm stand-in:
+       * the driconf cache, the render node and the winsys are the entry's business, and a
+       * NULL comes with its sentence (no accelerator, no PANFROST capset, ...).
+       */
+      char reason[256] = { 0 };
+      device->screen = oneios_panfrost_screen_create(reason, sizeof(reason));
+      if (!device->screen) {
+         say(why, why_size, "%s",
+             reason[0] ? reason : "no Panfrost screen");
+         goto fail;
+      }
+   }
+#elif defined(ONEIOS_AIR_RADEONSI)
    if (!software) {
       /* OneiOS (the Galaxy A56): the Xclipse 540 (RDNA3) through radeonsi, as the guest Mesa
        * stage makes it (userland/metal-amd: Mesa's amdgpu winsys over the virtio amdgpu native
@@ -667,7 +698,7 @@ rwa_device_open(char *why, size_t why_size)
 #else
    if (!software) {
       say(why, why_size, "this build of the library has no GPU screen in it (Mesa was built "
-                         "without the guest Mesa stage's oneios_radeonsi_screen_create, "
+                         "without the guest Mesa stage's screen entry, "
                          "-Doneios-air-screen=none), only software rasterisation for tests");
       goto fail;
    }
@@ -1522,13 +1553,13 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     */
    unsigned known = RWA_USAGE_SHADER_READ | RWA_USAGE_SHADER_WRITE |
                     RWA_USAGE_RENDER_TARGET | RWA_USAGE_PIXEL_FORMAT_VIEW;
-   if (shape->usage & ~known) {
-      say(why, why_size, "usage bits 0x%x are not MTLTextureUsage's, and this library will "
-                         "not guess what they allow", shape->usage & ~known);
-      return NULL;
-   }
-   bool read = shape->usage == 0 || (shape->usage & RWA_USAGE_SHADER_READ);
-   bool write = shape->usage == 0 || (shape->usage & RWA_USAGE_SHADER_WRITE);
+   /* OneiOS (SM-A175F): iOS 27's CoreAnimation sets a private usage bit (0x10000) the 16.5 headers
+    * do not name. It decides nothing beyond the known bits below, so mask it off instead of refusing
+    * the texture (which aborted the render server at its first surface); an all-private usage then
+    * reads as MTLTextureUsageUnknown, Metal's "assume anything". */
+   unsigned usage = shape->usage & known;
+   bool read = usage == 0 || (usage & RWA_USAGE_SHADER_READ);
+   bool write = usage == 0 || (usage & RWA_USAGE_SHADER_WRITE);
 
    /* A depth or stencil format turns the same usage bits into a different binding, and
     * the difference is not a convention: Gallium has PIPE_BIND_DEPTH_STENCIL where it
@@ -1553,7 +1584,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     * explicit MTLTextureUsageShaderWrite is refused by name, and usage 0 -- Metal's
     * "assume anything" -- simply does not assume the write.
     */
-   if (multisample && (shape->usage & RWA_USAGE_SHADER_WRITE)) {
+   if (multisample && (usage & RWA_USAGE_SHADER_WRITE)) {
       say(why, why_size, "a %s with MTLTextureUsageShaderWrite: Metal has no multisample "
                          "texture a shader stores to (texture2d_ms takes access::read and "
                          "nothing else) and neither has this GPU, which declines an image "
@@ -1565,7 +1596,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       write = false;
 
    bool depth_stencil = format_is_depth_stencil(fmt->pipe);
-   if (depth_stencil && (shape->usage & RWA_USAGE_SHADER_WRITE)) {
+   if (depth_stencil && (usage & RWA_USAGE_SHADER_WRITE)) {
       say(why, why_size, "a %s of %s with MTLTextureUsageShaderWrite: no shader stores to "
                          "a depth or stencil texture, in Metal or on this GPU, so there is "
                          "no binding this could be given", type_name, fmt->name);
@@ -1576,7 +1607,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
 
    unsigned bind = (read ? PIPE_BIND_SAMPLER_VIEW : 0) |
                    (write ? PIPE_BIND_SHADER_IMAGE : 0) |
-                   ((shape->usage & RWA_USAGE_RENDER_TARGET) || !shape->usage
+                   ((usage & RWA_USAGE_RENDER_TARGET) || !usage
                        ? (depth_stencil ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET)
                        : 0);
    if (!bind) {
@@ -8449,3 +8480,52 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_draw *draw, char *w
    pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
    return rc;
 }
+
+#ifdef __APPLE__
+#include <objc/objc.h>
+#include <objc/runtime.h>
+#include <os/log.h>
+
+/* OneiOS (SM-A175F): iOS 27's QuartzCore sends -setResponsibleTaskIDs:count: to every
+ * MTLCommandBuffer it commits (GPU-work attribution to the responsible task); the plug-in's
+ * command-buffer class predates the selector, so the render server's first commit raised
+ * NSInvalidArgumentException and backboardd aborted at startup. Register a no-op: this library
+ * loads in every process the plug-in does. Tried from the load-time constructor (which may run
+ * before the plug-in's classes register) and again from rwa_device_open (where they certainly
+ * have); the guards make the second call a no-op once the method is in. The os_log lines say
+ * which path landed it. (The plug-in source gets the method proper when rebuilt from source.) */
+static void
+oneios_noop_responsible_tasks(id self, SEL _cmd, const void *ids, unsigned long count)
+{
+   (void)self;
+   (void)_cmd;
+   (void)ids;
+   (void)count;
+}
+
+void
+oneios_air_register_missing_selectors(void)
+{
+   os_log_t log = os_log_create("com.oneios.radeonmetal", "metal");
+   Class cls = objc_getClass("RedwoodMetalCommandBuffer");
+   if (!cls) {
+      os_log(log, "OneiOS missing-selectors: no RedwoodMetalCommandBuffer class yet");
+      return;
+   }
+   SEL sel = sel_registerName("setResponsibleTaskIDs:count:");
+   /* The superclass answers class_getInstanceMethod (a forwarding stub on MTLCommandBuffer's
+    * private base), yet dispatch still throws unrecognized selector -- forwarding to this class,
+    * which lacked it. So always add ours on this class (shadowing the inherited stub);
+    * class_addMethod refuses only if this class's own list already has it. */
+   BOOL present = class_getInstanceMethod(cls, sel) != NULL;
+   BOOL ok = class_addMethod(cls, sel, (IMP)oneios_noop_responsible_tasks, "v@:^QQ");
+   os_log(log, "OneiOS missing-selectors: setResponsibleTaskIDs:count: presentBefore=%d addMethod=%d",
+          (int)present, (int)ok);
+}
+
+__attribute__((constructor)) static void
+oneios_air_missing_selectors_ctor(void)
+{
+   oneios_air_register_missing_selectors();
+}
+#endif

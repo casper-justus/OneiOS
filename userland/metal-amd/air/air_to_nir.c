@@ -12,9 +12,13 @@
 
 #include "air_private.h"
 
+#include <execinfo.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <os/log.h>
+#endif
 
 #include "util/hash_table.h"
 #include "util/u_math.h"
@@ -158,12 +162,33 @@ air_nir_bit_size(struct air_ctx *c, const struct air_type *t)
        * that has no single width are both refusals, and they are not the same
        * refusal.
        */
-      if (!bits)
+      if (!bits) {
+         /* OneiOS (SM-A175F) diagnostic: name the caller, so the refusal site is unambiguous
+          * (by-value argument, return type, or whole-aggregate load). */
+         void *bt[5];
+         int nbt = backtrace(bt, 5);
+         char **syms = backtrace_symbols(bt, nbt);
+#ifdef __APPLE__
+         os_log_t _l = os_log_create("com.oneios.radeonmetal", "metal");
+         os_log(_l, "OneiOS air_nir_bit_size aggregate: kind=%d count=%llu members=%u callers: %{public}s | %{public}s | %{public}s",
+                (int)t->kind, (unsigned long long)t->count, t->num_members,
+                syms && nbt > 1 ? syms[1] : "?",
+                syms && nbt > 2 ? syms[2] : "?",
+                syms && nbt > 3 ? syms[3] : "?");
+#else
+         fprintf(stderr, "OneiOS air_nir_bit_size aggregate: kind=%d count=%llu members=%u callers: %s | %s | %s\n",
+                 (int)t->kind, (unsigned long long)t->count, t->num_members,
+                 syms && nbt > 1 ? syms[1] : "?",
+                 syms && nbt > 2 ? syms[2] : "?",
+                 syms && nbt > 3 ? syms[3] : "?");
+#endif
+         free(syms);
          air_error(c, "instruction: %s where a number belongs, which has no single "
                       "NIR width",
                    t->kind == AIR_TYPE_ARRAY ? "an array" :
                    t->kind == AIR_TYPE_STRUCT ? "a struct" :
                    t->kind == AIR_TYPE_POINTER ? "a pointer" : "a value of no size");
+      }
       else
          air_error(c, "instruction: a %u-bit integer, which is a width NIR does not have",
                    bits);
@@ -2889,6 +2914,101 @@ val_holds_ptr(const struct air_val *v)
  * phis are all keyed on this function's own objects, and leaving the caller's
  * entries in place would let a callee resolve a value it cannot see.
  */
+/* OneiOS (SM-A175F): a by-value array/struct argument decomposes into one NIR parameter per
+ * scalar/vector leaf -- the same flattening struct returns get
+ * (param_glsl_type/ret_member_is_number), and what iOS 27's _MTLFunctionInternal helpers need:
+ * they take array arguments by value (~2000 runs of [8 x T] in backboardd's first frame), and
+ * air_nir_bit_size on the array type refused the whole pipeline. -1: a leaf is not a number
+ * (pointer leaves are specialised bindings, never parameters). */
+static int
+arg_leaf_count(const struct air_type *t)
+{
+   if (!t)
+      return -1;
+   if (t->kind == AIR_TYPE_STRUCT) {
+      int n = 0;
+      for (unsigned i = 0; i < t->num_members; i++) {
+         int k = arg_leaf_count(t->members[i]);
+         if (k < 0 || (n += k) > 4096)
+            return -1;
+      }
+      return n;
+   }
+   if (t->kind == AIR_TYPE_ARRAY) {
+      int k = arg_leaf_count(t->elem);
+      if (k < 0 || t->count > 4096)
+         return -1;
+      long n = (long)k * (long)t->count;
+      return n > 4096 ? -1 : (int)n;
+   }
+   if (t->kind == AIR_TYPE_VECTOR) {
+      const struct air_type *e = t->elem;
+      return e && (e->kind == AIR_TYPE_INT || e->kind == AIR_TYPE_HALF ||
+                   e->kind == AIR_TYPE_FLOAT || e->kind == AIR_TYPE_DOUBLE) ? 1 : -1;
+   }
+   if (t->kind == AIR_TYPE_INT || t->kind == AIR_TYPE_HALF || t->kind == AIR_TYPE_FLOAT ||
+       t->kind == AIR_TYPE_DOUBLE)
+      return 1;
+   return -1;
+}
+
+static bool
+arg_is_aggregate(const struct air_type *t)
+{
+   return t && (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY);
+}
+
+static void
+arg_emit_params(struct air_ctx *c, const struct air_type *t, nir_parameter *params,
+                unsigned *idx)
+{
+   if (t->kind == AIR_TYPE_STRUCT) {
+      for (unsigned i = 0; i < t->num_members; i++)
+         arg_emit_params(c, t->members[i], params, idx);
+   } else if (t->kind == AIR_TYPE_ARRAY) {
+      for (uint64_t i = 0; i < t->count; i++)
+         arg_emit_params(c, t->elem, params, idx);
+   } else {
+      params[(*idx)++] = (nir_parameter){
+         .num_components = (uint8_t)air_nir_components(t),
+         .bit_size = (uint8_t)air_nir_bit_size(c, t),
+      };
+   }
+}
+
+static struct air_val *
+arg_build_agg(struct air_ctx *c, const struct air_type *t, unsigned *pidx)
+{
+   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)t->count;
+      struct air_val *v = air_val_agg(c, n);
+      for (unsigned i = 0; i < n; i++)
+         v->elems[i] = arg_build_agg(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem,
+                                     pidx);
+      return v;
+   }
+   return air_val_ssa(c, nir_load_param(&c->b, (*pidx)++));
+}
+
+static bool
+arg_flatten_defs(struct air_ctx *c, struct air_val *v, nir_call_instr *call, unsigned *idx,
+                 unsigned argi, const char *name)
+{
+   if (v->kind == AIR_VAL_AGG) {
+      for (unsigned i = 0; i < v->num_elems; i++) {
+         if (!v->elems[i] ||
+             !arg_flatten_defs(c, v->elems[i], call, idx, argi, name))
+            return false;
+      }
+      return true;
+   }
+   if (v->kind != AIR_VAL_SSA || !v->def)
+      return air_error(c, "intrinsic: argument %u of %s is not a value this can pass",
+                       argi, name), false;
+   call->params[(*idx)++] = nir_src_for_ssa(v->def);
+   return true;
+}
+
 static nir_function *
 translate_callee(struct air_ctx *c, const struct air_function *f,
                  struct air_val **argv, bool *is_param, bool *offset_param)
@@ -2962,7 +3082,18 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    } else if (has_ret) {
       nret = 1;
    }
-   unsigned nparams = f->num_args + nret;
+   unsigned nparams = nret;
+   for (unsigned i = 0; i < f->num_args; i++) {
+      if (offset_param[i]) {
+         nparams += 1;
+      } else if (is_param[i]) {
+         int leaves = arg_leaf_count(f->args[i].type);
+         if (leaves < 0)
+            return air_error(c, "intrinsic: argument %u of %s cannot be passed by value",
+                             i, f->base.name ? f->base.name : "a function"), NULL;
+         nparams += leaves;
+      }
+   }
    nir_function *fn = nir_function_create(c->nir, f->base.name ? f->base.name : "callee");
    fn->num_params = nparams;
    fn->params = rzalloc_array(c->nir, nir_parameter, MAX2(nparams, 1));
@@ -2998,10 +3129,13 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
       if (!is_param[i])
          continue;
       const struct air_type *at = f->args[i].type;
-      fn->params[idx++] = (nir_parameter){
-         .num_components = (uint8_t)air_nir_components(at),
-         .bit_size = (uint8_t)air_nir_bit_size(c, at),
-      };
+      if (arg_is_aggregate(at))
+         arg_emit_params(c, at, fn->params, &idx);
+      else
+         fn->params[idx++] = (nir_parameter){
+            .num_components = (uint8_t)air_nir_components(at),
+            .bit_size = (uint8_t)air_nir_bit_size(c, at),
+         };
    }
    fn->num_params = idx;   /* the pointers took no parameter, their offsets one each */
 
@@ -3080,7 +3214,10 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
          air_set(c, &f->args[i], argv[i]);   /* the caller's own resolution */
          continue;
       }
-      air_set(c, &f->args[i], air_val_ssa(c, nir_load_param(&c->b, pidx++)));
+      if (arg_is_aggregate(f->args[i].type))
+         air_set(c, &f->args[i], arg_build_agg(c, f->args[i].type, &pidx));
+      else
+         air_set(c, &f->args[i], air_val_ssa(c, nir_load_param(&c->b, pidx++)));
    }
    if (ok)
       ok = translate_body(c);
@@ -3178,6 +3315,12 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
       }
       if (!is_param[i])
          continue;
+      if (arg_is_aggregate(f->args[i].type)) {
+         struct air_val *v = air_get(c, in->operands[i + 1]);
+         if (!v || !arg_flatten_defs(c, v, call, &idx, i, name))
+            return false;
+         continue;
+      }
       nir_def *a = air_get_ssa(c, in->operands[i + 1]);
       if (!a)
          return air_error(c, "intrinsic: argument %u of %s is not a value this can pass",
@@ -3700,6 +3843,44 @@ air_decode_sampler_state(uint64_t w)
    return s;
 }
 
+/* OneiOS (SM-A175F): the inline sampler's state word as iOS 27's compiler emits it is not always a
+ * bare integer constant: air_const_uint refuses an aggregate wrapping the word, a bitcast constant
+ * expression and packed DATA, and plan_globals then refused the pipeline (which aborts the window
+ * server). Unwrap those forms to the word; anything else still refuses. */
+static bool
+sampler_state_word(const struct air_value *v, uint64_t *out)
+{
+   if (air_const_uint(v, out))
+      return true;
+   const struct air_constant *k = air_value_as_constant(v);
+   if (!k)
+      return false;
+   if (k->ckind == AIR_CONST_AGGREGATE && k->num_elems == 1)
+      return sampler_state_word(k->elems[0], out);
+   if (k->ckind == AIR_CONST_EXPR && k->expr_op == AIR_OP_CAST &&
+       k->expr_sub == AIR_CAST_BITCAST && k->num_operands >= 1)
+      return sampler_state_word(k->operands[0], out);
+   if (k->ckind == AIR_CONST_DATA && k->num_elems >= 1 && v->type &&
+       v->type->kind != AIR_TYPE_STRUCT) {
+      const struct air_type *et = v->type->elem;
+      if (et && et->kind == AIR_TYPE_INT) {
+         unsigned bits = air_type_bit_size(et);
+         if (bits == 64) {
+            *out = k->data[0];
+            return true;
+         }
+         if (bits == 8 && k->num_elems >= 8) {
+            uint64_t w = 0;
+            for (unsigned i = 0; i < 8; i++)
+               w |= (k->data[i] & 0xff) << (8*i);
+            *out = w;
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
 static void
 plan_globals(struct air_ctx *c)
 {
@@ -3742,7 +3923,7 @@ plan_globals(struct air_ctx *c)
          pl->binding = next;
 
          uint64_t word = 0;
-         if (g->init && !air_const_uint(g->init, &word)) {
+         if (g->init && !sampler_state_word(g->init, &word)) {
             air_error(c, "interface: an inline sampler whose state is not a constant");
             return;
          }
