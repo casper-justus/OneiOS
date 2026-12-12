@@ -379,3 +379,425 @@ index eff9a2a..50820c5 100644
 +   return false;
 +#endif
 +}
+diff --git a/src/gallium/targets/oneios-panfrost/meson.build b/src/gallium/targets/oneios-panfrost/meson.build
+new file mode 100644
+index 0000000..ed9f979
+--- /dev/null
++++ b/src/gallium/targets/oneios-panfrost/meson.build
+@@ -0,0 +1,61 @@
++# Copyright 2026 OneiOS contributors
++# SPDX-License-Identifier: MIT
++#
++# OneiOS (-Doneios-panfrost-screen=true): Panfrost as a bare Gallium screen (oneios_panfrost.h), for the
++# SM-A175F's Metal plug-in, and the lasting guest tool oneios-panfrost-probe. On Darwin over the Darwin vdrm
++# backend; on Linux over a virtio_gpu render node.
++
++inc_oneios_panfrost = include_directories('.')
++oneios_panfrost_incs = [
++  inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_drivers, inc_gallium_winsys,
++  inc_panfrost, inc_virtio, inc_virtio_gpu, inc_oneios_panfrost,
++]
++if _oneios_darwin_drm
++  oneios_panfrost_incs += include_directories('../../../oneios')
++endif
++oneios_panfrost_deps = [dep_libdrm, idep_mesautil, idep_xmlconfig, driver_panfrost]
++
++# What the library is made of and what it exports. A later patch (the Metal layer's 5xxx-air-*) may add
++# its sources, dependencies and exported C names here, before the library below.
++oneios_panfrost_sources = files('oneios_panfrost.c')
++oneios_panfrost_exports = ['oneios_panfrost_screen_create']
++
++# The screen and everything under it as one library that exports oneios_panfrost_screen_create alone (the
++# Metal plug-in's dylib: @loader_path, so it is found beside the plug-in that links it).
++if host_machine.system() == 'darwin'
++  oneios_panfrost_link_args = ['-Wl,-install_name,@loader_path/liboneios_panfrost.dylib']
++  foreach name : oneios_panfrost_exports
++    oneios_panfrost_link_args += '-Wl,-exported_symbol,_' + name
++  endforeach
++else
++  oneios_panfrost_sym_conf = configuration_data()
++  oneios_panfrost_sym_conf.set('EXPORTS', '; '.join(oneios_panfrost_exports))
++  oneios_panfrost_sym = configure_file(
++    input : 'oneios_panfrost.sym.in',
++    output : 'oneios_panfrost.sym',
++    configuration : oneios_panfrost_sym_conf,
++  )
++  oneios_panfrost_link_args = ['-Wl,--version-script=' + oneios_panfrost_sym.full_path()]
++endif
++liboneios_panfrost = shared_library(
++  'oneios_panfrost',
++  oneios_panfrost_sources,
++  include_directories : oneios_panfrost_incs,
++  gnu_symbol_visibility : 'hidden',
++  dependencies : oneios_panfrost_deps,
++  link_with : [libgallium, libgalliumvl],
++  link_args : [ld_args_gc_sections, oneios_panfrost_link_args],
++  name_prefix : 'lib',
++  install : false,
++)
++
++oneios_panfrost_probe = executable(
++  'oneios-panfrost-probe',
++  files('oneios_panfrost_probe.c', 'oneios_panfrost.c'),
++  include_directories : oneios_panfrost_incs,
++  c_args : ['-DHAVE_PANFROST_VDRM'],
++  gnu_symbol_visibility : 'hidden',
++  dependencies : oneios_panfrost_deps,
++  link_with : [libgallium, libgalliumvl],
++  install : false,
++)
+diff --git a/src/gallium/targets/oneios-panfrost/oneios_panfrost.c b/src/gallium/targets/oneios-panfrost/oneios_panfrost.c
+new file mode 100644
+index 0000000..57bfd1e
+--- /dev/null
++++ b/src/gallium/targets/oneios-panfrost/oneios_panfrost.c
+@@ -0,0 +1,153 @@
++/*
++ * OneiOS: oneios_panfrost_screen_create (oneios_panfrost.h).
++ *
++ * Copyright 2026 OneiOS contributors
++ * SPDX-License-Identifier: MIT */
++#include <errno.h>
++#include <stdint.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <xf86drm.h>
++
++#include "oneios_panfrost.h"
++
++#include "pipe/p_screen.h"
++#include "panfrost/pan_public.h"
++#include "util/driconf.h"
++#include "util/macros.h"
++#include "util/simple_mtx.h"
++
++#include "util/log.h"
++
++#ifdef HAVE_VDRM_DARWIN
++#include <os/log.h>
++#include "oneios_drm.h"
++#include "virtio/vdrm/vdrm_darwin.h"
++#endif
++
++/* The AIR Metal layer's BO-cache counters (air_metal.c's rwa_gpu_cache_stats, Jesvi's
++ * panfrost-retain patch): defined here, always zero - the counters themselves are not wired
++ * into pan_bo.c's cache. */
++struct redwood_bo_cache_stats {
++   uint64_t hits, misses, evicted, evicted_bytes;
++   uint64_t cached_bytes, cached_bos;
++};
++struct redwood_bo_cache_stats redwood_bo_cache_stats;
++
++/* The one line a screen creation leaves (Mesa's log and, on Darwin, the unified log). */
++static void
++report(bool error, const char *text)
++{
++   if (error)
++      mesa_loge("oneios-panfrost: %s", text);
++   else
++      mesa_logi("oneios-panfrost: %s", text);
++#ifdef HAVE_VDRM_DARWIN
++   os_log_with_type(OS_LOG_DEFAULT, error ? OS_LOG_TYPE_ERROR : OS_LOG_TYPE_DEFAULT, "oneios-panfrost: %{public}s", text);
++#endif
++}
++
++/* Gallium's options and Panfrost's, as the pipe loader merges them (pipe_loader.c). */
++static const driOptionDescription oneios_panfrost_driconf[] = {
++#include "pipe-loader/driinfo_gallium.h"
++#include "panfrost/driinfo_panfrost.h"
++};
++
++static void
++say(char *why, size_t why_size, const char *format, ...)
++{
++   if (!why || !why_size)
++      return;
++   va_list args;
++   va_start(args, format);
++   vsnprintf(why, why_size, format, args);
++   va_end(args);
++}
++
++static int
++open_gpu(char *why, size_t why_size)
++{
++#ifdef HAVE_VDRM_DARWIN
++   int fd = oneios_drm_open();
++   if (fd < 0)
++      say(why, why_size, "no descriptor for the GPU: %s", strerror(errno));
++   return fd;
++#else
++   /* Linux: the first virtio_gpu render node (a guest with the Panfrost native context). */
++   for (int minor = 128; minor < 192; minor++) {
++      char path[32];
++      snprintf(path, sizeof(path), "/dev/dri/renderD%d", minor);
++      int fd = open(path, O_RDWR | O_CLOEXEC);
++      if (fd < 0)
++         continue;
++      drmVersionPtr version = drmGetVersion(fd);
++      const bool virtio = version && version->name && !strcmp(version->name, "virtio_gpu");
++      drmFreeVersion(version);
++      if (virtio)
++         return fd;
++      close(fd);
++   }
++   say(why, why_size, "no virtio_gpu render node");
++   return -1;
++#endif
++}
++
++PUBLIC struct pipe_screen *
++oneios_panfrost_screen_create(char *why, size_t why_size)
++{
++   /* The option tables live as long as the process: the screen keeps pointers into them. */
++   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
++   static driOptionCache option_info;
++   static driOptionCache option_cache;
++
++   say(why, why_size, "%s", "");
++   int fd = open_gpu(why, why_size);
++   if (fd < 0) {
++      report(true, why && *why ? why : "no GPU descriptor");
++      return NULL;
++   }
++
++   /* panfrost_create_screen takes ownership of its descriptor (PAN_KMOD_DEV_FLAG_OWNS_FD). */
++   int dev_fd = dup(fd);
++   if (dev_fd < 0) {
++      say(why, why_size, "dup of the GPU descriptor failed: %s", strerror(errno));
++      close(fd);
++      report(true, why);
++      return NULL;
++   }
++
++   simple_mtx_lock(&lock);
++   if (!option_info.info)
++      driParseOptionInfo(&option_info, oneios_panfrost_driconf, ARRAY_SIZE(oneios_panfrost_driconf));
++   struct pipe_screen_config config = {
++      .options = &option_cache,
++      .options_info = &option_info,
++   };
++   if (option_cache.info)
++      driDestroyOptionCache(&option_cache);
++   struct pipe_screen *screen = panfrost_create_screen(dev_fd, &config, NULL);
++   simple_mtx_unlock(&lock);
++
++   close(fd);
++#ifdef HAVE_VDRM_DARWIN
++   if (!screen) {
++      const char *vdrm_why = vdrm_darwin_last_error();
++      if (vdrm_why && *vdrm_why)
++         say(why, why_size, "%s", vdrm_why);
++      else
++         say(why, why_size, "panfrost_create_screen failed (no Panfrost virtio context: the host must "
++                             "serve capset 6 context type 5)");
++      report(true, why);
++   }
++#else
++   if (!screen) {
++      say(why, why_size, "panfrost_create_screen failed");
++      report(true, why);
++   }
++#endif
++   return screen;
++}
+diff --git a/src/gallium/targets/oneios-panfrost/oneios_panfrost.h b/src/gallium/targets/oneios-panfrost/oneios_panfrost.h
+new file mode 100644
+index 0000000..4cfbdeb
+--- /dev/null
++++ b/src/gallium/targets/oneios-panfrost/oneios_panfrost.h
+@@ -0,0 +1,30 @@
++/*
++ * OneiOS: Mesa's Panfrost Gallium driver as a bare Gallium screen, for the SM-A175F (Mali-G57 MC2)
++ * Metal plug-in, which sits on the pipe_screen directly (no GL or Vulkan frontend). On Darwin the screen
++ * runs over the Panfrost virtio native context (MR !36814's Panfrost VDRM backend) through the Darwin vdrm
++ * backend (src/virtio/vdrm/vdrm_darwin.c); on Linux over a virtio_gpu render node (for building and testing
++ * the same code there).
++ *
++ * Copyright 2026 OneiOS contributors
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef ONEIOS_PANFROST_H
++#define ONEIOS_PANFROST_H
++
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct pipe_screen;
++
++/* The Panfrost screen of this process's GPU, or NULL with the reason in why (NUL-terminated, cut to
++ * why_size). The screen's own destroy() releases it (and, with the last screen, the GPU connection). */
++struct pipe_screen *oneios_panfrost_screen_create(char *why, size_t why_size);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/gallium/targets/oneios-panfrost/oneios_panfrost_probe.c b/src/gallium/targets/oneios-panfrost/oneios_panfrost_probe.c
+new file mode 100644
+index 0000000..f9e7bcd
+--- /dev/null
++++ b/src/gallium/targets/oneios-panfrost/oneios_panfrost_probe.c
+@@ -0,0 +1,142 @@
++/*
++ * oneios-panfrost-probe: the SM-A175F's GPU path, step by step, from an iOS command line (a lasting tool).
++ *
++ *   oneios-panfrost-probe   the Panfrost screen over the Darwin vdrm backend: its name and caps, a buffer
++ *                           and a 64x64 texture cleared on the GPU (JM jobs through the native context),
++ *                           their fences waited, and the contents read back
++ *
++ * One PASS or FAIL line a step; the exit status is the number of failures. The Mali counterpart of
++ * oneios-amdgpu-probe --screen (targets/oneios-radeonsi).
++ *
++ * Copyright 2026 OneiOS contributors
++ * SPDX-License-Identifier: MIT
++ */
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "oneios_panfrost.h"
++
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include "pipe/p_state.h"
++#include "util/u_inlines.h"
++
++static int failures;
++
++#define PASS(...) do { printf("PASS "); printf(__VA_ARGS__); printf("\n"); fflush(stdout); } while (0)
++#define FAIL(...) do { printf("FAIL "); printf(__VA_ARGS__); printf("\n"); fflush(stdout); failures++; } while (0)
++
++static bool
++same_words(const void *data, uint32_t want, size_t words, size_t *bad)
++{
++   const uint32_t *w = data;
++   for (size_t i = 0; i < words; i++) {
++      if (w[i] != want) {
++         *bad = i;
++         return false;
++      }
++   }
++   return true;
++}
++
++int
++main(void)
++{
++   char why[256] = "";
++   struct pipe_screen *screen = oneios_panfrost_screen_create(why, sizeof(why));
++   if (!screen) {
++      FAIL("screen: %s", why);
++      printf("%d failed\n", failures);
++      return failures;
++   }
++   PASS("screen: \"%s\" by \"%s\" (%s)", screen->get_name(screen), screen->get_vendor(screen),
++        screen->get_device_vendor(screen));
++   PASS("caps: max 2D texture %u, max render targets %u, uma %u, video memory %u MiB",
++        screen->caps.max_texture_2d_size, screen->caps.max_render_targets,
++        screen->caps.uma, screen->caps.video_memory);
++
++   struct pipe_context *ctx = screen->context_create(screen, NULL, 0);
++   if (!ctx) {
++      FAIL("context: context_create gave none");
++      screen->destroy(screen);
++      printf("%d failed\n", failures);
++      return failures;
++   }
++   PASS("context: created");
++
++   /* A buffer cleared on the GPU, read back. */
++   const unsigned bytes = 64 * 1024;
++   const uint32_t value = 0x5a0ea175u;
++   struct pipe_resource *buffer = pipe_buffer_create(screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_STAGING, bytes);
++   if (buffer && ctx->clear_buffer) {
++      ctx->clear_buffer(ctx, buffer, 0, bytes, &value, sizeof(value));
++      struct pipe_fence_handle *fence = NULL;
++      ctx->flush(ctx, &fence, 0);
++      const bool done = fence && screen->fence_finish(screen, NULL, fence, 5000000000ull);
++      screen->fence_reference(screen, &fence, NULL);
++      struct pipe_transfer *transfer = NULL;
++      const void *data = done ? pipe_buffer_map(ctx, buffer, PIPE_MAP_READ, &transfer) : NULL;
++      size_t bad = 0;
++      if (!data)
++         FAIL("clear buffer: %s", done ? "no CPU view" : "the fence did not signal in 5 s");
++      else if (!same_words(data, value, bytes / 4, &bad))
++         FAIL("clear buffer: word %zu is 0x%08x, not 0x%08x", bad, ((const uint32_t *)data)[bad], value);
++      else
++         PASS("clear buffer: %u bytes of 0x%08x read back", bytes, value);
++      if (transfer)
++         pipe_buffer_unmap(ctx, transfer);
++   } else {
++      FAIL("clear buffer: no buffer (%p) or no clear_buffer", (void *)buffer);
++   }
++   pipe_resource_reference(&buffer, NULL);
++
++   /* A 64x64 RGBA8 texture cleared on the GPU, read back. */
++   struct pipe_resource templ = {
++      .target = PIPE_TEXTURE_2D,
++      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
++      .width0 = 64,
++      .height0 = 64,
++      .depth0 = 1,
++      .array_size = 1,
++      .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
++      .usage = PIPE_USAGE_DEFAULT,
++   };
++   struct pipe_resource *texture = screen->resource_create(screen, &templ);
++   if (texture && ctx->clear_texture) {
++      const uint8_t rgba[4] = {0xa1, 0x75, 0x0e, 0xff};
++      const struct pipe_box box = {.x = 0, .y = 0, .z = 0, .width = 64, .height = 64, .depth = 1};
++      ctx->clear_texture(ctx, texture, 0, &box, rgba);
++      struct pipe_transfer *transfer = NULL;
++      const uint8_t *data = pipe_texture_map(ctx, texture, 0, 0, PIPE_MAP_READ, 0, 0, 64, 64, &transfer);
++      uint32_t expect;
++      memcpy(&expect, rgba, 4);
++      bool good = data != NULL;
++      size_t bad_row = 0, bad = 0;
++      for (unsigned y = 0; good && y < 64; y++) {
++         if (!same_words(data + y * transfer->stride, expect, 64, &bad)) {
++            good = false;
++            bad_row = y;
++         }
++      }
++      if (!data)
++         FAIL("clear texture: no CPU view");
++      else if (!good)
++         FAIL("clear texture: pixel (%zu, %zu) is 0x%08x, not 0x%08x", bad, bad_row,
++              ((const uint32_t *)(data + bad_row * transfer->stride))[bad], expect);
++      else
++         PASS("clear texture: 64x64 RGBA8 of 0x%08x read back (stride %u)", expect, transfer->stride);
++      if (transfer)
++         pipe_texture_unmap(ctx, transfer);
++   } else {
++      FAIL("clear texture: no texture (%p) or no clear_texture", (void *)texture);
++   }
++   pipe_resource_reference(&texture, NULL);
++
++   ctx->destroy(ctx);
++   screen->destroy(screen);
++
++   printf("%d failed\n", failures);
++   return failures;
++}
+diff --git a/src/gallium/targets/oneios-panfrost/oneios_panfrost.sym.in b/src/gallium/targets/oneios-panfrost/oneios_panfrost.sym.in
+new file mode 100644
+index 0000000..0e8a5c3
+--- /dev/null
++++ b/src/gallium/targets/oneios-panfrost/oneios_panfrost.sym.in
+@@ -0,0 +1,6 @@
++{
++  global:
++    @EXPORTS@;
++  local:
++    *;
++};
