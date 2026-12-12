@@ -496,6 +496,8 @@ static TABLE: [HostDevice; 14] = [
             "hz=90",
             "return-graceful-ms=4000",
             "astc=0",
+            "display-ack=send",
+            "cpu-ui-hold-ms=250",
         ],
         env: NONE,
         takeover: false,
