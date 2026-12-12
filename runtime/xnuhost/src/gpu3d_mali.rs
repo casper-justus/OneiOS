@@ -247,11 +247,16 @@ impl CtxShared {
     /// after the submit always sees them), so the reader waits here on a condvar instead of
     /// sitting in poll across submits.
     fn signal_submit(&self) {
+        // Take the lock before notifying: the reader checks its predicate under the same
+        // lock, so a submit landing between its check and its wait cannot be lost (that
+        // race stalled completions for tens of seconds, measured).
+        let _st = self.reader.lock().unwrap_or_else(|e| e.into_inner());
         self.wake.notify_all();
     }
 
     /// After a fence stamp: wake the reader to retire a completed atom.
     fn signal_stamp(&self) {
+        let _st = self.reader.lock().unwrap_or_else(|e| e.into_inner());
         self.wake.notify_all();
     }
 
@@ -310,6 +315,9 @@ pub struct Mali {
     log: LogFn,
     errors: AtomicU32,
     stats: Arc<SubStats>,
+    /// Serializes chunk placement: concurrent imports would interleave their descending
+    /// mmaps and break adjacency (measured). Held across import_pages only.
+    import_lock: Mutex<()>,
     st: Mutex<State>,
     retire: OnceLock<Retire>,
 }
@@ -430,6 +438,7 @@ impl Mali {
     /// chunk: a cookie that does not continue the previous chunk frees everything and refuses, as
     /// a multi-chunk BO was refused before.
     fn import_pages(&self, c: &Context, pages: Pages, exec: bool, first_addr: u64) -> Result<Obj, Errno> {
+        let _import_guard = self.import_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Pages::Udma(chunks) = pages else { return Err(Errno(libc::EINVAL)) };
         let fd = c.fd.as_raw_fd();
         let mut parts: Vec<ObjPart> = Vec::new();
@@ -939,12 +948,17 @@ fn reader_loop(ctx_id: u32, shared: Arc<CtxShared>) {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         } else {
-            // Nothing in flight and nothing to retire: wait for the next submit/stamp.
+            // Nothing in flight and nothing to retire (checked just above, unlocked): wait
+            // for the next submit/stamp, rechecking under the lock first so a submit that
+            // landed in between (its signal already sent) is not slept through.
             let st = shared.reader.lock().unwrap_or_else(|e| e.into_inner());
             if st.closed {
                 return;
             }
-            let _guard = shared.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+            let incomplete = shared.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|a| !a.completed);
+            if !incomplete {
+                let _guard = shared.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
         }
     }
 }
@@ -1243,6 +1257,7 @@ pub fn open(
         log,
         errors: AtomicU32::new(0),
         stats: Arc::new(SubStats::default()),
+        import_lock: Mutex::new(()),
         st: Mutex::new(State {
             ctx: HashMap::new(),
             res: HashMap::new(),
