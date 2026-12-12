@@ -698,7 +698,7 @@ impl Mali {
             x if x == ccmd::CREATE_BO => {
                 // The BO was made as a virtio resource (create_blob with its guest pages); the ccmd
                 // asks for it in this context. Import it now so GET_BO_OFFSET and submits see it.
-                let blob_id = le::u64(req, ccmd::CREATE_BO_BLOB_ID);
+                let blob_id = le::u32(req, ccmd::CREATE_BO_BLOB_ID) as u64;
                 let res = match st.blob_res.get(&(ctx_id, blob_id)) {
                     Some(r) => *r,
                     None => {
