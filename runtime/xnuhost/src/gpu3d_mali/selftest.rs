@@ -269,7 +269,7 @@ fn probe_imports(log: LogFn) {
     use std::os::fd::AsRawFd;
 
     // SAFETY: plain syscalls; the fd is owned below and closed on drop.
-    let fd = unsafe { libc::memfd_create(c"gpuctl-probe".as_ptr(), 0) };
+    let fd = unsafe { libc::memfd_create(c"gpuctl-probe".as_ptr(), libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
         log(1, &format!("gpu: self-test: probe: memfd_create: {}", std::io::Error::last_os_error()));
         return;
@@ -279,6 +279,12 @@ fn probe_imports(log: LogFn) {
     // SAFETY: ftruncate on our own memfd.
     if unsafe { libc::ftruncate(fd.as_raw_fd(), total as libc::off_t) } != 0 {
         log(1, &format!("gpu: self-test: probe: ftruncate: {}", std::io::Error::last_os_error()));
+        return;
+    }
+    // udmabuf_create_list refuses an unsealed memfd (EINVAL): seal shrink+grow like the RAM memfd.
+    // SAFETY: F_ADD_SEALS on our own just-created memfd, this fd only.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK | libc::F_SEAL_GROW) } != 0 {
+        log(1, &format!("gpu: self-test: probe: F_ADD_SEALS: {}", std::io::Error::last_os_error()));
         return;
     }
     for mib in [4u64, 16, 32, 64, 128, 256] {
