@@ -2,15 +2,19 @@
 //! The Mali renderer's start-time self-test (what `gpuctl mali` and xnuhost's switch run): probe the device,
 //! make a context and its shmem, ask GET_PARAM, make a BO, and run one WRITE_VALUE job in it, fenced. Each
 //! step names itself in the log; the first failure stops it (the renderer is then not offered).
+#![allow(clippy::undocumented_unsafe_blocks)]
+
 use super::uapi::ccmd;
 use super::Probe;
 use crate::gpu3d::{
-    Entry, Gpu3d, LogFn, BLOB_FLAG_GUEST_HANDLE, BLOB_FLAG_MAPPABLE, BLOB_HOST3D, BLOB_HOST3D_GUEST, CAPSET_DRM,
+    Entry, LogFn, BLOB_FLAG_GUEST_HANDLE, BLOB_FLAG_MAPPABLE, BLOB_HOST3D, BLOB_HOST3D_GUEST, CAPSET_DRM,
 };
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use xh_core::bytes::le;
+
+type RetireSlot = (Mutex<Option<(u32, u32, u64)>>, Condvar);
 
 const BO_SIZE: u64 = 8192;
 const BO_OFF: u64 = 0x10000;
@@ -111,7 +115,7 @@ pub fn run(log: LogFn) -> Result<(), String> {
     .map_err(|e| fail(log, "opening the renderer", e))?;
 
     // The retire sink: (ctx, ring, fence) of the first retirement, with its condvar.
-    let retired: Arc<(Mutex<Option<(u32, u32, u64)>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
+    let retired: Arc<RetireSlot> = Arc::new((Mutex::new(None), Condvar::new()));
     {
         let retired = retired.clone();
         g.set_retire(Arc::new(move |ctx: u32, ring: u32, fence: u64| {

@@ -2539,6 +2539,7 @@ fn submit_missing_res_finds_first_missing_payload_id() {
     for (i, id) in [7u32, 9, 11].iter().enumerate() {
         buf[ccmd + 32 + i * 4..ccmd + 36 + i * 4].copy_from_slice(&id.to_le_bytes());
     }
+    // SAFETY: buf outlives the chain (it is read synchronously below, never written, writable=false).
     let chain = [unsafe { Viov::from_raw(buf.as_mut_ptr(), buf.len() as u32, false) }];
     assert_eq!(submit_missing_res(&chain, |id| id == 7), Some(9));
     assert_eq!(submit_missing_res(&chain, |id| id != 11), Some(11));

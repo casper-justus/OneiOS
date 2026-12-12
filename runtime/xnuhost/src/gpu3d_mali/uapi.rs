@@ -3,6 +3,8 @@
 //! SM-A175F's /dev/mali0 speaks them (MT6789, Mali-G57 MC2, kbase VERSION_CHECK 11.46: every number and layout
 //! here was measured on that device: the gpuprops blob, the MEM_IMPORT flags_out, the ccmd offsets the guest
 //! Mesa stage's vdrm backend sends).
+#![allow(clippy::undocumented_unsafe_blocks)]
+
 use std::os::fd::RawFd;
 use xh_core::ioctl::{iow, iowr};
 use xh_core::sys::Errno;

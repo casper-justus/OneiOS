@@ -3,6 +3,9 @@
 //! Mali-G57 MC2 over kbase (/dev/mali0): the Panfrost ccmds (guest Mesa's vdrm) translated to kbase UMM imports
 //! of guest pages (udmabufs of the RAM memfd) and JM job submits, with fences retired by a reader thread
 //! polling the kbase fd for job-done events. Reconstructed from the device-proven protocol (docs/a175f.md).
+// The ioctl wrappers predate the undocumented-unsafe-blocks lint; the subtle sites carry SAFETY comments.
+#![allow(clippy::undocumented_unsafe_blocks)]
+
 pub mod selftest;
 pub mod uapi;
 
@@ -277,7 +280,6 @@ impl CtxShared {
 
 struct Context {
     fd: OwnedFd,
-    name: String,
     shmem: Option<(u32, u64, u64)>,
     objects: HashMap<u32, Obj>,
     shared: Arc<CtxShared>,
@@ -285,11 +287,8 @@ struct Context {
 
 #[derive(Default)]
 struct Totals {
-    cs_n: u64,
-    cs_sum: u64,
     blob_n: u64,
     blob_sum: u64,
-    blob_max: u64,
 }
 
 struct State {
@@ -329,24 +328,12 @@ pub struct Mali {
     retire: OnceLock<Retire>,
 }
 
-fn neg(r: Result<(), Errno>) -> i32 {
-    match r {
-        Ok(()) => 0,
-        Err(e) => -e.0,
-    }
-}
-
 /// A response being built (a shadow buffer, copied to the shmem when the command is done).
 struct Rsp(Vec<u8>);
 
 impl Rsp {
     fn new(len: usize) -> Self {
         Rsp(vec![0u8; len])
-    }
-    fn set_ret(&mut self, r: i32) {
-        if self.0.len() >= 8 {
-            le::put_u32(&mut self.0, ccmd::RSP_RET, r as u32);
-        }
     }
 }
 
@@ -360,7 +347,7 @@ impl Mali {
             return None;
         }
         let p = self.pool_host + off as usize;
-        if align > 1 && p % align != 0 {
+        if align > 1 && !p.is_multiple_of(align) {
             return None;
         }
         Some(p as *mut u8)
@@ -638,19 +625,6 @@ impl Mali {
         Ok(t)
     }
 
-    /// The sync ranges a submit touches, before it runs.
-    fn sync_ranges(&self, st: &State, ctx_id: u32, res_ids: &[u32]) -> Vec<SyncRange> {
-        let mut out = Vec::new();
-        if let Some(c) = st.ctx.get(&ctx_id) {
-            for &res in res_ids {
-                if let Some(o) = c.objects.get(&res) {
-                    out.push(SyncRange { addr: o.host_ptr as u64, gpu_addr: o.gpu_va, len: o.size });
-                }
-            }
-        }
-        out
-    }
-
     fn sync_ranges_now(&self, fd: RawFd, ranges: &[SyncRange]) {
         for r in ranges {
             let mut sy = KbaseMemSync { addr: r.addr, gpu_addr: r.gpu_addr, len: r.len, ty: 1, pad: 0 };
@@ -689,7 +663,7 @@ impl Mali {
                 st.t.blob_sum,
                 self.errors.load(Ordering::Relaxed),
                 subs,
-                if retired > 0 { sub_sum / retired } else { 0 },
+                sub_sum.checked_div(retired).unwrap_or(0),
                 sub_max,
                 retired,
                 pending,
@@ -700,13 +674,14 @@ impl Mali {
         st.t.blob_sum = 0;
     }
 
+    #[allow(clippy::too_many_arguments)] // mirrors the Gpu3d::create_blob signature
     fn create_blob_now(
         &self,
         st: &mut State,
         ctx_id: u32,
         res: u32,
         blob_mem: u32,
-        flags: u32,
+        _flags: u32,
         blob_id: u64,
         size: u64,
         entries: &[Entry],
@@ -794,10 +769,8 @@ impl Mali {
                         return Ok(None);
                     }
                 };
-                drop(c);
-                self.object_for(st, ctx_id, res).map_err(|e| {
+                self.object_for(st, ctx_id, res).inspect_err(|e| {
                     err!(self, "gpu: mali: context {ctx_id}: CREATE_BO blob {res}: {e}");
-                    e
                 })?;
                 Ok(None)
             }
@@ -849,9 +822,8 @@ impl Mali {
         // (gpu_va, size, host_ptr): MEM_SYNC{addr: gpu_va, gpu_addr: host_ptr, len: size}.
         let mut ranges = Vec::new();
         for &res in &res_ids {
-            let (va, size, host) = self.object_for(st, ctx_id, res).map_err(|e| {
+            let (va, size, host) = self.object_for(st, ctx_id, res).inspect_err(|e| {
                 err!(self, "gpu: mali: context {ctx_id}: SUBMIT payload res {res}: {e}");
-                e
             })?;
             ranges.push(SyncRange { addr: va, gpu_addr: host as u64, len: size });
         }
@@ -894,9 +866,8 @@ impl Mali {
         jcs[0] = jc_va;
         jcs[5] = (tag as u64) | (1 << 8) | (reqword << 32);
         let mut js = KbaseJobSubmit { jc: jcs.as_ptr() as u64, nr: 1, flags: 0x40 };
-        call(fd, KBASE_IOCTL_JOB_SUBMIT, &mut js).map_err(|e| {
+        call(fd, KBASE_IOCTL_JOB_SUBMIT, &mut js).inspect_err(|e| {
             err!(self, "gpu: mali: context {ctx_id}: JOB_SUBMIT jc 0x{jc_va:x}: {e}");
-            e
         })?;
         // Record the atom to sync and retire when its completion event arrives (reader
         // thread, matched by tag), then signal the reader: its poll for this job's events
@@ -1110,7 +1081,7 @@ impl Gpu3d for Mali {
         });
         let sh = shared.clone();
         std::thread::spawn(move || reader_loop(id, sh));
-        st.ctx.insert(id, Context { fd, name, shmem: None, objects: HashMap::new(), shared });
+        st.ctx.insert(id, Context { fd, shmem: None, objects: HashMap::new(), shared });
         Ok(())
     }
 
