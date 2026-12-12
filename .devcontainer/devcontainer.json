@@ -5,7 +5,7 @@
     "ANDROID_SDK_ROOT": "/usr/local/lib/android/sdk",
     "ANDROID_HOME": "/usr/local/lib/android/sdk"
   },
-  "postCreateCommand": "bash .github/scripts/setup-build.sh && scripts/setup/get-references.sh",
+  "postCreateCommand": "bash .github/scripts/setup-build.sh",
   "customizations": {
     "vscode": {
       "extensions": ["rust-lang.rust-analyzer"]
