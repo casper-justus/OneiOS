@@ -425,31 +425,13 @@ impl Mali {
         let fd = c.fd.as_raw_fd();
         let mut parts: Vec<ObjPart> = Vec::new();
         let mut total = 0u64;
-        let mut base_va = 0u64;
-        let mut prev_end = 0u64;
-        // Multi-chunk BOs (the guest's 128 MiB workspace) must land at adjacent VAs in chunk
-        // order, but per-chunk mmap(NULL) placement is arbitrary (measured: chunk 2 below
-        // chunk 1). Reserve the whole range PROT_NONE first, then MAP_FIXED each chunk in.
-        let whole: u64 = chunks.iter().map(|ch| ch.size).sum();
-        let mut reserve: usize = 0;
-        if chunks.len() > 1 {
-            // SAFETY: an anonymous reservation replaced chunk by chunk below (MAP_FIXED);
-            // freed whole on the error paths.
-            let p = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    whole as usize,
-                    libc::PROT_NONE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                    -1,
-                    0,
-                )
-            };
-            if p != libc::MAP_FAILED {
-                reserve = p as usize;
-            }
-        }
-        for chunk in chunks {
+        // Multi-chunk BOs (the guest's 128 MiB workspace) must land at adjacent VAs in BO
+        // order, but this kernel's cookie mmap only accepts a NULL address (a hint or
+        // MAP_FIXED is EINVAL, measured) and places successive mappings descending, each
+        // new one directly below the previous (measured). Import in reverse chunk order so
+        // the descending placement becomes ascending BO layout, chunk 0 lowest.
+        let mut prev_va: Option<u64> = None;
+        for chunk in chunks.into_iter().rev() {
             let size = chunk.size;
             total += size;
             let mut flags = BASE_MEM_PROT_CPU_RD
@@ -466,10 +448,6 @@ impl Mali {
             if let Err(e) = call(fd, KBASE_IOCTL_MEM_IMPORT, &mut mi) {
                 err!(self, "gpu: mali: MEM_IMPORT of a {size} byte BO: {e}");
                 self.free_parts(fd, parts);
-                if reserve != 0 {
-                    // SAFETY: the reservation from above, parts already unmapped.
-                    unsafe { libc::munmap(reserve as *mut libc::c_void, whole as usize) };
-                }
                 return Err(e);
             }
             let cookie = mi.out_gpu_va();
@@ -488,43 +466,69 @@ impl Mali {
             let mut gpu_va = cookie;
             if same_va {
                 // SAFETY: a shared map of the import at its cookie offset, unmapped in free_parts.
-                // Into the reservation at this chunk's offset when there is one (MAP_FIXED
-                // replaces the PROT_NONE placeholder), else wherever the kernel puts it.
-                let at = if reserve != 0 {
-                    (reserve as u64 + total - size) as *mut libc::c_void
-                } else {
-                    std::ptr::null_mut()
-                };
-                let flags = if reserve != 0 { libc::MAP_SHARED | libc::MAP_FIXED } else { libc::MAP_SHARED };
                 let p = unsafe {
-                    libc::mmap(at, size as usize, libc::PROT_READ | libc::PROT_WRITE, flags, fd, cookie as libc::off_t)
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        size as usize,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED,
+                        fd,
+                        cookie as libc::off_t,
+                    )
                 };
                 if p != libc::MAP_FAILED {
                     map_ptr = p as usize;
                     gpu_va = map_ptr as u64;
                 }
             }
-            if !parts.is_empty() && gpu_va != prev_end {
-                err!(
-                    self,
-                    "gpu: mali: BO chunk at GPU VA {gpu_va:#x} is not adjacent to the previous chunk (ends {prev_end:#x}); refused"
-                );
-                parts.push(ObjPart { cookie, same_va, map_ptr, size, chunk: Some(chunk) });
-                self.free_parts(fd, parts);
-                if reserve != 0 {
-                    // SAFETY: the reservation from above, parts already unmapped.
-                    unsafe { libc::munmap(reserve as *mut libc::c_void, whole as usize) };
+            // Descending adjacency in import (reverse BO) order: this chunk sits directly
+            // below the previously imported one. Checked in mmap space; without a mapping
+            // (cookie VA) adjacency is not meaningful and the BO-order check below refuses.
+            if same_va && map_ptr != 0 {
+                if let Some(pv) = prev_va {
+                    if gpu_va + size != pv {
+                        err!(
+                            self,
+                            "gpu: mali: BO chunk at GPU VA {gpu_va:#x} is not adjacent below the previous chunk ({pv:#x}); refused"
+                        );
+                        parts.push(ObjPart { cookie, same_va, map_ptr, size, chunk: Some(chunk) });
+                        self.free_parts(fd, parts);
+                        return Err(Errno(libc::ENOMEM));
+                    }
                 }
-                return Err(Errno(libc::ENOMEM));
+                prev_va = Some(gpu_va);
             }
-            if parts.is_empty() {
-                base_va = gpu_va;
-            }
-            prev_end = gpu_va + size;
             parts.push(ObjPart { cookie, same_va, map_ptr, size, chunk: Some(chunk) });
         }
         if parts.is_empty() {
             return Err(Errno(libc::ENOMEM));
+        }
+        // Imported in reverse: restore BO order, then verify the layout is the contiguous
+        // range the guest's pointers assume (base + offset per chunk).
+        parts.reverse();
+        let va_of = |p: &ObjPart| -> u64 {
+            if p.map_ptr != 0 {
+                p.map_ptr as u64
+            } else {
+                p.cookie
+            }
+        };
+        let base_va = va_of(&parts[0]);
+        {
+            let mut off = 0u64;
+            let mut bad = false;
+            for p in &parts {
+                if va_of(p) != base_va + off {
+                    bad = true;
+                    break;
+                }
+                off += p.size;
+            }
+            if bad {
+                err!(self, "gpu: mali: BO chunks do not form one adjacent range from {base_va:#x}; refused");
+                self.free_parts(fd, parts);
+                return Err(Errno(libc::ENOMEM));
+            }
         }
         Ok(Obj {
             gpu_va: base_va,
