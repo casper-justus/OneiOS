@@ -17,12 +17,30 @@ on:
     paths: ['userland/metal-amd/**', '.github/workflows/metal-amd.yml']
 permissions:
   contents: read
+concurrency:
+  group: metal-amd-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   guest:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Cross-run build cache: NDK, Rust, SPIRV-Translator install, CLC build dir and
+      # libdispatch build dir restore here and save at job end, so each iteration only
+      # recompiles what changed. Steps below skip work whose outputs are present.
+      - name: Cache build dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/ndk/28.2.13676358
+            ~/.rustup
+            ${{ github.workspace }}/wd/prefix
+            ${{ github.workspace }}/wd/clc-build
+            ${{ github.workspace }}/wd-libdispatch/build
+          key: metal-amd-deps-v1-${{ runner.os }}
+          restore-keys: |
+            metal-amd-deps-v1-
       - name: Host tools
         run: |
           sudo apt-get update -qq
@@ -36,7 +54,7 @@ jobs:
       - name: libdispatch from source (ld64's tapi needs it; noble has no package)
         run: |
           set -euo pipefail
-          git clone -q --depth 1 https://github.com/swiftlang/swift-corelibs-libdispatch.git wd-libdispatch
+          [ -d wd-libdispatch/.git ] || git clone -q --depth 1 https://github.com/swiftlang/swift-corelibs-libdispatch.git wd-libdispatch
           CC=clang CXX=clang++ cmake -S wd-libdispatch -B wd-libdispatch/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local >/dev/null
           cmake --build wd-libdispatch/build -j "$(nproc)" >/dev/null
           sudo cmake --install wd-libdispatch/build >/dev/null
@@ -104,17 +122,19 @@ jobs:
       - name: SPIRV-LLVM-Translator (mesa-clc's LLVMSPIRVLib dependency)
         run: |
           set -euo pipefail
-          git clone -q --depth 1 --branch llvm-release-180 https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git wd-spirv
-          cmake -S wd-spirv -B wd-spirv/build -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="$PWD/wd/prefix" -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm >/dev/null
-          cmake --build wd-spirv/build -j "$(nproc)" >/dev/null
-          cmake --install wd-spirv/build >/dev/null
+          if [ ! -f wd/prefix/lib/pkgconfig/LLVMSPIRVLib.pc ]; then
+            git clone -q --depth 1 --branch llvm-release-180 https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git wd-spirv
+            cmake -S wd-spirv -B wd-spirv/build -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX="$PWD/wd/prefix" -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm >/dev/null
+            cmake --build wd-spirv/build -j "$(nproc)" >/dev/null
+            cmake --install wd-spirv/build >/dev/null
+          fi
           ls wd/prefix/lib/pkgconfig/LLVMSPIRVLib.pc
       - name: Host CLC tools (mesa-clc + panfrost_compile for the cross build)
         run: |
           set -euo pipefail
           export PKG_CONFIG_PATH="$PWD/wd/prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-          meson setup wd/clc-build wd/mesa --buildtype=release \
+          [ -f wd/clc-build/build.ninja ] || meson setup wd/clc-build wd/mesa --buildtype=release \
             -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dplatforms= \
             -Dllvm=enabled -Dmesa-clc=enabled -Dprecomp-compiler=auto -Dshader-cache=disabled \
             -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Degl=disabled -Dgbm=disabled -Dglx=disabled -Dtools=
