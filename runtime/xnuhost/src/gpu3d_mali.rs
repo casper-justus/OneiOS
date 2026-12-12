@@ -628,9 +628,11 @@ impl Mali {
                     .insert(res, Res { kind: Kind::Shmem { off, size }, first_addr: self.pool_pa + off, exec: false });
                 Ok(())
             }
-            x if x == crate::gpu3d::BLOB_HOST3D_GUEST => {
+            x if x == crate::gpu3d::BLOB_HOST3D_GUEST || x == crate::gpu3d::BLOB_GUEST => {
+                // Guest-pages blob (a display surface on ctx 0, or a host-3d guest BO): stored
+                // as pages here, imported into a context when it attaches (object_for).
                 if entries.is_empty() {
-                    return Err(refuse("HOST3D_GUEST with no guest pages"));
+                    return Err(refuse("guest-pages blob with no guest pages"));
                 }
                 let first_addr = entries[0].addr;
                 let pages = self.pages(entries)?;
