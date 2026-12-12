@@ -8520,6 +8520,15 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_draw *draw, char *w
 #include <objc/runtime.h>
 #include <os/log.h>
 
+/* Weak imports: this library links no ObjC runtime of its own (the plug-in process
+ * already loaded libobjc via Metal); the theos SDK stubs have no arm64e libobjc, so
+ * strong references fail the link there. Undefined weak imports read NULL and the
+ * registration below simply no-ops in a process without the runtime. */
+extern Class objc_getClass(const char *name) __attribute__((weak_import));
+extern SEL sel_registerName(const char *name) __attribute__((weak_import));
+extern Method class_getInstanceMethod(Class cls, SEL name) __attribute__((weak_import));
+extern BOOL class_addMethod(Class cls, SEL name, IMP imp, const char *types) __attribute__((weak_import));
+
 /* OneiOS (SM-A175F): iOS 27's QuartzCore sends -setResponsibleTaskIDs:count: to every
  * MTLCommandBuffer it commits (GPU-work attribution to the responsible task); the plug-in's
  * command-buffer class predates the selector, so the render server's first commit raised
@@ -8540,6 +8549,8 @@ oneios_noop_responsible_tasks(id self, SEL _cmd, const void *ids, unsigned long 
 void
 oneios_air_register_missing_selectors(void)
 {
+   if (!objc_getClass || !sel_registerName || !class_getInstanceMethod || !class_addMethod)
+      return; /* no ObjC runtime in this process: nothing to register on */
    os_log_t log = os_log_create("com.oneios.radeonmetal", "metal");
    Class cls = objc_getClass("RedwoodMetalCommandBuffer");
    if (!cls) {
