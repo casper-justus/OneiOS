@@ -293,6 +293,10 @@ pub struct Mali {
     pool_size: u64,
     pool_pa: u64,
     probe: Probe,
+    /// Panfrost GET_PARAM answers by param index (0..44), built from the gpuprops blob at
+    /// open; None answers EINVAL. Params 41 (system timestamp) and 44 (selected coherency)
+    /// are computed at query time instead.
+    params: [Option<u64>; 45],
     log: LogFn,
     errors: AtomicU32,
     stats: Arc<SubStats>,
@@ -670,10 +674,12 @@ impl Mali {
                 let mut rsp = self.rsp(c, req, 16)?;
                 let param = le::u32(req, ccmd::GET_PARAM_PARAM);
                 let (ret, value): (i32, u64) = match param {
-                    PARAM_GPU_PROD_ID => (0, self.probe.product as u64),
                     PARAM_SYSTEM_TIMESTAMP => (0, xh_core::time::monotonic_ns()),
                     PARAM_SELECTED_COHERENCY => (0, COHERENCY_NONE as u64),
-                    _ => (-libc::EINVAL, 0),
+                    _ => match self.params.get(param as usize) {
+                        Some(Some(v)) => (0, *v),
+                        _ => (-libc::EINVAL, 0),
+                    },
                 };
                 le::put_u32(&mut rsp.0, ccmd::GET_PARAM_RSP_RET, ret as u32);
                 le::put_u64(&mut rsp.0, ccmd::GET_PARAM_RSP_VALUE, value);
@@ -1118,6 +1124,40 @@ pub fn open(
             MAX_BO >> 20,
         ),
     );
+    // The Panfrost GET_PARAM table (drm_panfrost_param indices), from the gpuprops blob:
+    // feature words at their blob offsets (mined on the A17's blob and verified against the
+    // original renderer's answers), thread limits as the Bifrost constants they are.
+    // Params not listed stay None (EINVAL), as the original renderer answers them.
+    let prop_u32 = |off: usize| -> u64 {
+        match probe.props.get(off..off + 4) {
+            Some(b) => u32::from_le_bytes(b.try_into().unwrap()) as u64,
+            None => 0,
+        }
+    };
+    let prop_u64 = |off: usize| -> u64 {
+        match probe.props.get(off..off + 8) {
+            Some(b) => u64::from_le_bytes(b.try_into().unwrap()),
+            None => 0,
+        }
+    };
+    let mut params: [Option<u64>; 45] = [None; 45];
+    params[0] = Some(probe.product as u64); // GPU_PROD_ID
+    params[1] = Some(probe.revision as u64); // GPU_REVISION
+    params[2] = Some(prop_u64(0xb5)); // SHADER_PRESENT
+    params[8] = Some(prop_u32(0xe5)); // L2_FEATURES
+    params[10] = Some(prop_u32(0x1a5)); // TILER_FEATURES
+    params[11] = Some(1); // MEM_FEATURES
+    params[12] = Some(prop_u32(0x109)); // MMU_FEATURES
+    params[13] = Some(prop_u32(0x1f5)); // THREAD_FEATURES
+    params[14] = Some(0x400); // MAX_THREADS
+    params[15] = Some(0x200); // THREAD_MAX_WORKGROUP_SZ
+    params[18] = Some(prop_u32(0x2e)); // TEXTURE_FEATURES0
+    params[19] = Some(prop_u32(0x36)); // TEXTURE_FEATURES1
+    params[20] = Some(prop_u32(0x3e)); // TEXTURE_FEATURES2
+    params[21] = Some(prop_u32(0x46)); // TEXTURE_FEATURES3
+    params[39] = Some(0x400); // THREAD_TLS_ALLOC
+    params[40] = Some(0); // AFBC_FEATURES
+    params[43] = Some(3); // ALLOWED_JM_CTX_PRIORITIES
     Ok(Box::new(Mali {
         ram_fd,
         ram_phys,
@@ -1127,6 +1167,7 @@ pub fn open(
         pool_size,
         pool_pa,
         probe,
+        params,
         log,
         errors: AtomicU32::new(0),
         stats: Arc::new(SubStats::default()),
