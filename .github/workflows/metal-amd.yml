@@ -161,7 +161,7 @@ jobs:
             -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dplatforms= \
             -Dllvm=enabled -Dmesa-clc=enabled -Dprecomp-compiler=auto -Dshader-cache=disabled \
             -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Degl=disabled -Dgbm=disabled -Dglx=disabled -Dtools=
-          ninja -C wd/clc-build -j "$(nproc)" src/compiler/clc/mesa_clc src/panfrost/clc/panfrost_compile
+          ninja -C wd/clc-build -j "$(nproc)" src/compiler/clc/mesa_clc src/panfrost/clc/panfrost_compile src/compiler/spirv/vtn_bindgen2
           ls wd/clc-build/src/compiler/clc/mesa_clc wd/clc-build/src/panfrost/clc/panfrost_compile
       - name: Cross file and Mesa setup
         env:
