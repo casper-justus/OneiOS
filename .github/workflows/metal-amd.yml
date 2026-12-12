@@ -100,7 +100,7 @@ jobs:
           curl -sL "$url" -o wd/dl/libdrm.tar.xz
           tar -xf wd/dl/libdrm.tar.xz -C wd
           mv wd/libdrm-2.4.133 wd/libdrm
-          ls wd/libdrm/include/libdrm/dr.h
+          ls wd/libdrm/xf86drm.h wd/libdrm/include/drm/drm.h
       - name: Cross file and Mesa setup
         run: |
           set -euo pipefail
