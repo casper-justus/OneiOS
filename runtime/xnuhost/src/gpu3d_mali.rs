@@ -22,10 +22,7 @@ use uapi::*;
 pub const NODE: &str = "/dev/mali0";
 /// The largest BO one import carries here (the 64 MiB kernel cap; udmabufs never exceeds it).
 const MAX_BO: u64 = 64 << 20;
-/// The response header size in the shmem (style of the other renderers' RSP consts).
-const RSP: usize = 8;
 /// Panfrost GET_PARAM keys this renderer answers.
-const PARAM_GPU_PROD_ID: u32 = 0;
 const PARAM_SYSTEM_TIMESTAMP: u32 = 41;
 const PARAM_SELECTED_COHERENCY: u32 = 44;
 /// DRM_PANFROST_GPU_COHERENCY_NONE.
