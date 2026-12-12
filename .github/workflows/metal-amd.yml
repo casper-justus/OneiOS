@@ -58,7 +58,7 @@ jobs:
           ls out/ios-toolchain/cctools/bin/ld
       - name: Mesa sources (pinned clone through get-references)
         run: scripts/setup/get-references.sh mesa-droidvm
-      - name: Mesa tree: patches, canonical AIR, options hunk
+      - name: Mesa tree - patches, canonical AIR, options hunk
         run: |
           set -euo pipefail
           mkdir -p wd
