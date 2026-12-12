@@ -2518,7 +2518,7 @@ static void rw_dl_fps(id self, SEL sel, long asked)
 	rw_dl_fps_orig(self, sel, asked);
 }
 
-static void rw_dl_range(id self, SEL sel, rw_dl_range asked)
+static void rw_dl_range_set(id self, SEL sel, rw_dl_range asked)
 {
 	BOOL fallback = rw_dl_springboard_unclassified(self) && asked.minimum >= 20.0f && asked.preferred >= 30.0f &&
 			 asked.preferred < 120.0f && asked.minimum < asked.maximum &&
@@ -2560,7 +2560,7 @@ __attribute__((constructor)) static void rw_dl_install(void)
 		return;
 	}
 	rw_dl_fps_orig = (void (*)(id, SEL, long))method_setImplementation(f, (IMP)rw_dl_fps);
-	rw_dl_range_orig = (void (*)(id, SEL, rw_dl_range))method_setImplementation(r, (IMP)rw_dl_range);
+	rw_dl_range_orig = (void (*)(id, SEL, rw_dl_range))method_setImplementation(r, (IMP)rw_dl_range_set);
 	if (m) rw_dl_made_orig = (id (*)(id, SEL, id, SEL))method_setImplementation(m, (IMP)rw_dl_made);
 	if (d)
 		rw_dl_with_display_orig =
