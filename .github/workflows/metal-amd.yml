@@ -101,9 +101,19 @@ jobs:
           tar -xf wd/dl/libdrm.tar.xz -C wd
           mv wd/libdrm-2.4.133 wd/libdrm
           ls wd/libdrm/xf86drm.h wd/libdrm/include/drm/drm.h
+      - name: SPIRV-LLVM-Translator (mesa-clc's LLVMSPIRVLib dependency)
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 --branch llvm-release-180 https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git wd-spirv
+          cmake -S wd-spirv -B wd-spirv/build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/wd/prefix" -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm >/dev/null
+          cmake --build wd-spirv/build -j "$(nproc)" >/dev/null
+          cmake --install wd-spirv/build >/dev/null
+          ls wd/prefix/lib/pkgconfig/LLVMSPIRVLib.pc
       - name: Host CLC tools (mesa-clc + panfrost_compile for the cross build)
         run: |
           set -euo pipefail
+          export PKG_CONFIG_PATH="$PWD/wd/prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
           meson setup wd/clc-build wd/mesa --buildtype=release \
             -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dplatforms= \
             -Dllvm=enabled -Dmesa-clc=enabled -Dprecomp-compiler=auto -Dshader-cache=disabled \
