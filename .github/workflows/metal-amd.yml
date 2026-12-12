@@ -130,6 +130,8 @@ jobs:
           IOS_SDK: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk
           IOS_TBD: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk/usr/lib
           IOS_LD: ${{ github.workspace }}/out/ios-toolchain/cctools/bin/ld
+          IOS_TARGET: arm64e-apple-ios27.0
+          IOS_MIN: '27.0'
         run: |
           set -uo pipefail
           # macho-check expects arm64 (its iOS 16.5 default); the guest dylib is arm64e.

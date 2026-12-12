@@ -96,15 +96,16 @@ ios_env() {
   [ -z "${IOS_TBD:-}" ] && [ -d "$main/out/ios16-tbd" ] && IOS_TBD=$main/out/ios16-tbd
   [ -z "${IOS_LD:-}" ] && [ -x "$ROOT/out/ios-toolchain/cctools/bin/ld" ] && IOS_LD=$ROOT/out/ios-toolchain/cctools/bin/ld
   [ -z "${IOS_LD:-}" ] && [ -x "$main/out/ios-toolchain/cctools/bin/ld" ] && IOS_LD=$main/out/ios-toolchain/cctools/bin/ld
-  export IOS_TBD IOS_MIN=16.5 IOS_TARGET=arm64-apple-ios16.5
+  # The A17 (iOS 27) guest needs arm64e/IOS_MIN=27.0 from the caller; the A56 default is 16.5.
+  export IOS_TBD IOS_MIN=${IOS_MIN:-16.5} IOS_TARGET=${IOS_TARGET:-arm64-apple-ios16.5}
   [ -z "${IOS_LD:-}" ] || export IOS_LD
   [ -f "$IOS_TBD/usr/lib/libSystem.B.tbd" ] || { echo "metal-amd: no 20F66 stubs at $IOS_TBD (oneios-tool ios tbds; docs/building.md)" >&2; exit 1; }
   . "$ROOT/scripts/ios/env.sh"
   BIN=$OUT/ios16-bin
   mkdir -p "$BIN"
   for t in clang clang++; do
-    printf '#!/bin/sh\nIOS_TBD=%s IOS_LD=%s IOS_MIN=16.5 IOS_TARGET=arm64-apple-ios16.5 exec %s "$@"\n' \
-      "$IOS_TBD" "$IOS_LD" "$ROOT/scripts/ios/ios-$t" > "$BIN/$t"
+    printf '#!/bin/sh\nIOS_TBD=%s IOS_LD=%s IOS_MIN=%s IOS_TARGET=%s exec %s "$@"\n' \
+      "$IOS_TBD" "$IOS_LD" "$IOS_MIN" "$IOS_TARGET" "$ROOT/scripts/ios/ios-$t" > "$BIN/$t"
     chmod +x "$BIN/$t"
   done
 }
@@ -184,7 +185,9 @@ plugin() {
   "$BIN/clang" -O2 -fno-objc-arc -framework Foundation -framework IOKit -framework Metal -framework MetalFX -lobjc \
     -o "$OUT/metal_caps" "$P/metal_caps.m"
   "$ONEIOS_TOOL" ios sign "$OUT/metal_caps"
-  "$ONEIOS_TOOL" ios macho-check --arch arm64 --tbd "$IOS_TBD" --local "$bundle/libOneiOSRadeonAir.dylib" \
+  local check_arch=arm64
+  case "$IOS_TARGET" in *arm64e*) check_arch=arm64e;; esac
+  "$ONEIOS_TOOL" ios macho-check --arch "$check_arch" --tbd "$IOS_TBD" --local "$bundle/libOneiOSRadeonAir.dylib" \
     "$bundle/OneiOSRadeonMetal" "$bundle/libOneiOSRadeonAir.dylib" | tee "$OUT/OneiOSRadeonMetal.check.txt"
   say "bundle $bundle (libOneiOSRadeonAir.dylib from $mesa_build)"
   addon
