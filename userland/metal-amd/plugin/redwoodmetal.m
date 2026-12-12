@@ -4298,18 +4298,29 @@ rm_offered(const char *process, char *why, size_t why_size)
 - (uint64_t)halfFPConfig   { return 0; }
 - (uint64_t)doubleFPConfig { return 0; }
 
+/* OneiOS (SM-A175F): Panfrost's linear pitch alignment is 64, not the A56's 256 (below): the
+ * 128 MiB workspace and render targets import in place only at their backend's alignment, and
+ * CoreAnimation pads IOSurface rows to the answer, so a flat 256 here made its surfaces
+ * unimportable on Panfrost ("not 256 aligned" refusals in backboardd). The screen's name is the
+ * discriminator the plug-in already carries (rwa_device_name). */
+static BOOL rwa_is_panfrost(struct rwa_device *mesa)
+{
+	return mesa != NULL && mesa.device_name != NULL && mesa.device_name(mesa) != NULL &&
+	       strstr(mesa.device_name(mesa), "Panfrost") != NULL;
+}
+
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)format
 {
 	(void)format;
 	/* OneiOS, the A56 (RDNA3 = gfx11): a linear image's rows at 256 bytes (Mesa's ac_surface.c,
 	 * ac_surface_get_pitch_align: 256 / bpe elements on gfx9 to gfx11, what an import is checked
-	 * against). Jesvi-iOS answered Panfrost's 64 (pan_layout.c). */
-	return 256;
+	 * against). Jesvi-iOS answered Panfrost's 64 (pan_layout.c); the A17 answers 64, the A56 256. */
+	return rwa_is_panfrost(_mesa) ? 64 : 256;
 }
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(NSUInteger)format
 {
 	(void)format;
-	return 256;   /* OneiOS: the same rule as above (gfx9-gfx11 linear pitch, 256 bytes); Jesvi: 64 */
+	return rwa_is_panfrost(_mesa) ? 64 : 256;   /* OneiOS: the same rule as above */
 }
 
 /*
@@ -4321,8 +4332,8 @@ rm_offered(const char *process, char *why, size_t why_size)
 /* OneiOS: 256 on the A56 (radeonsi's linear pitch, above), so the surfaces CoreAnimation makes for this
  * device could be imported in place once the A56 has an IOSurface import (docs/a56-gpu.md section 4: today
  * every surface is served as a copy, whatever its rows). Jesvi: 64. */
-- (NSUInteger)iosurfaceTextureAlignmentBytes         { return 256; }
-- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return 256; }
+- (NSUInteger)iosurfaceTextureAlignmentBytes         { return rwa_is_panfrost(_mesa) ? 64 : 256; }
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return rwa_is_panfrost(_mesa) ? 64 : 256; }
 
 /* Heaps are suballocation of one big allocation, and nothing here suballocates yet. Metal's
  * contract allows nil and a zero size-and-align, so these decline rather than lie. */
