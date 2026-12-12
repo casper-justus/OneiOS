@@ -277,6 +277,10 @@ struct Totals {
 struct State {
     ctx: HashMap<u32, Context>,
     res: HashMap<u32, Res>,
+    /// (context, guest blob_id) -> virtio resource id, from CREATE_BLOB: the CREATE_BO ccmd
+    /// names the guest's blob_id, while everything else (GET_BO_OFFSET, SUBMIT payloads)
+    /// names the virtio resource id.
+    blob_res: HashMap<(u32, u64), u32>,
     pool: crate::gpu3d::Pool,
     t: Totals,
     since: u64,
@@ -666,6 +670,7 @@ impl Mali {
                     return Err(refuse("guest pages do not cover the blob"));
                 }
                 st.res.insert(res, Res { kind: Kind::Pages(pages), first_addr, exec: false });
+                st.blob_res.insert((ctx_id, blob_id), res);
                 Ok(())
             }
             _ => Err(refuse("blob memory this renderer does not serve")),
@@ -694,7 +699,13 @@ impl Mali {
                 // The BO was made as a virtio resource (create_blob with its guest pages); the ccmd
                 // asks for it in this context. Import it now so GET_BO_OFFSET and submits see it.
                 let blob_id = le::u64(req, ccmd::CREATE_BO_BLOB_ID);
-                let res = blob_id as u32;
+                let res = match st.blob_res.get(&(ctx_id, blob_id)) {
+                    Some(r) => *r,
+                    None => {
+                        err!(self, "gpu: mali: context {ctx_id}: CREATE_BO blob_id {blob_id} in no created blob");
+                        return Err(Errno(libc::EINVAL));
+                    }
+                };
                 drop(c);
                 self.object_for(st, ctx_id, res).map_err(|e| {
                     err!(self, "gpu: mali: context {ctx_id}: CREATE_BO blob {res}: {e}");
@@ -1083,6 +1094,7 @@ impl Gpu3d for Mali {
         let mut guard = self.st();
         let st = &mut *guard;
         let Some(r) = st.res.remove(&res) else { return };
+        st.blob_res.retain(|_, v| *v != res);
         for c in st.ctx.values_mut() {
             if let Some(o) = c.objects.remove(&res) {
                 let fd = c.fd.as_raw_fd();
@@ -1179,6 +1191,7 @@ pub fn open(
         st: Mutex::new(State {
             ctx: HashMap::new(),
             res: HashMap::new(),
+            blob_res: HashMap::new(),
             pool: crate::gpu3d::Pool::new(pool_size),
             t: Totals::default(),
             since: now_us(),
