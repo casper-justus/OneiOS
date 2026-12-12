@@ -39,11 +39,22 @@ jobs:
             ~/.cache/pip
             ${{ github.workspace }}/tools/oneios-tool/target
             ${{ github.workspace }}/wd/prefix
-            ${{ github.workspace }}/wd/clc-build
             ${{ github.workspace }}/wd-libdispatch/build
           key: metal-amd-deps-v1-${{ runner.os }}
           restore-keys: |
             metal-amd-deps-v1-
+      # The patched Mesa tree + both build dirs, keyed on the patch set and canonical
+      # AIR sources: an exact hit skips clone/patch/CLC/cross-setup entirely (ninja
+      # then no-ops), a miss rebuilds from scratch and re-saves. No restore-keys: a
+      # stale tree must never be reused.
+      - name: Cache Mesa tree and builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/wd/mesa
+            ${{ github.workspace }}/wd/clc-build
+            ${{ github.workspace }}/wd/build-ios
+          key: mesa-tree-v1-${{ runner.os }}-${{ hashFiles('userland/metal-amd/patches/mesa/*.patch', 'userland/metal-amd/air/*.c', 'userland/metal-amd/air/*.h', 'userland/metal-amd/air/meson.build', '.github/workflows/metal-amd.yml') }}
       - name: Host tools
         run: |
           sudo apt-get update -qq
@@ -105,24 +116,33 @@ jobs:
           fi
           ls out/ios-toolchain/cctools/bin/ld
       - name: Mesa sources (pinned clone through get-references)
-        run: scripts/setup/get-references.sh mesa-droidvm
+        run: |
+          if [ -f wd/mesa/src/gallium/targets/oneios-panfrost/meson.build ]; then
+            echo "mesa tree restored from cache"
+          else
+            scripts/setup/get-references.sh mesa-droidvm
+          fi
       - name: Mesa tree - patches, canonical AIR, options hunk
         run: |
           set -euo pipefail
-          mkdir -p wd
-          git clone -q --shared external/mesa-droidvm wd/mesa
-          git -C wd/mesa checkout -q cecc0e9
-          for p in userland/metal-amd/patches/mesa/*.patch; do
-            case "$p" in *5010-*) continue;; esac
-            git -C wd/mesa apply "$PWD/$p"
-            echo "applied $(basename "$p")"
-          done
-          mkdir -p wd/mesa/src/compiler/air
-          cp userland/metal-amd/air/*.c userland/metal-amd/air/*.h userland/metal-amd/air/meson.build wd/mesa/src/compiler/air/
-          awk '/^diff --git a\/meson.options/,/^diff --git a\/src\/compiler\/air\/air_to_nir.c/' \
-            userland/metal-amd/patches/mesa/5010-air-panfrost-screen.patch | sed '$d' > wd/options.patch
-          git -C wd/mesa apply "$PWD/wd/options.patch"
-          grep -c "panfrost" wd/mesa/meson.options
+          if [ -f wd/mesa/src/gallium/targets/oneios-panfrost/meson.build ]; then
+            echo "mesa tree restored from cache (patch set unchanged)"
+          else
+            mkdir -p wd
+            git clone -q --shared external/mesa-droidvm wd/mesa
+            git -C wd/mesa checkout -q cecc0e9
+            for p in userland/metal-amd/patches/mesa/*.patch; do
+              case "$p" in *5010-*) continue;; esac
+              git -C wd/mesa apply "$PWD/$p"
+              echo "applied $(basename "$p")"
+            done
+            mkdir -p wd/mesa/src/compiler/air
+            cp userland/metal-amd/air/*.c userland/metal-amd/air/*.h userland/metal-amd/air/meson.build wd/mesa/src/compiler/air/
+            awk '/^diff --git a\/meson.options/,/^diff --git a\/src\/compiler\/air\/air_to_nir.c/' \
+              userland/metal-amd/patches/mesa/5010-air-panfrost-screen.patch | sed '$d' > wd/options.patch
+            git -C wd/mesa apply "$PWD/wd/options.patch"
+            grep -c "panfrost" wd/mesa/meson.options
+          fi
       - name: libdrm headers (the Mesa wrap's pin)
         run: |
           set -euo pipefail
@@ -193,7 +213,7 @@ jobs:
           objc_args = ['-D_DARWIN_C_SOURCE']
           EOF
           export PATH="$PWD/wd/clc-build/src/compiler/clc:$PWD/wd/clc-build/src/compiler/spirv:$PWD/wd/clc-build/src/panfrost/clc:$PATH"
-          meson setup wd/build-ios wd/mesa --cross-file wd/ios.cross --buildtype=release \
+          [ -f wd/build-ios/build.ninja ] || meson setup wd/build-ios wd/mesa --cross-file wd/ios.cross --buildtype=release \
             -Dgallium-drivers=panfrost,softpipe -Dvulkan-drivers= -Dplatforms= \
             -Dpanfrost-virtio=true -Doneios-air=true -Doneios-air-screen=panfrost \
             -Doneios-panfrost-screen=true -Doneios-libdrm-dir="$PWD/wd/libdrm" \
