@@ -52,17 +52,6 @@ index 5381229..2efdec1 100644
  option(
    'oneios-radeonsi-screen',
    type : 'boolean',
-@@ -937,8 +953,8 @@ option(
-   'oneios-air-screen',
-   type : 'combo',
-   value : 'none',
--  choices : ['none', 'radeonsi'],
--  description : 'OneiOS: the screen of the AIR Metal library (src/gallium/targets/air-metal): none (only RWA_SOFTWARE=1 softpipe, the host test) or radeonsi (oneios_radeonsi_screen_create, the Galaxy A56)',
-+  choices : ['none', 'radeonsi', 'panfrost'],
-+  description : 'OneiOS: the screen of the AIR Metal library (src/gallium/targets/air-metal): none (only RWA_SOFTWARE=1 softpipe, the host test), radeonsi (oneios_radeonsi_screen_create, the Galaxy A56) or panfrost (oneios_panfrost_screen_create, the Galaxy A17)',
- )
- 
- option(
 diff --git a/src/virtio/virtio-gpu/drm_hw.h b/src/virtio/virtio-gpu/drm_hw.h
 index 9f7244c..3a4f35f 100644
 --- a/src/virtio/virtio-gpu/drm_hw.h

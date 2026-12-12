@@ -2990,14 +2990,43 @@ arg_build_agg(struct air_ctx *c, const struct air_type *t, unsigned *pidx)
    return air_val_ssa(c, nir_load_param(&c->b, (*pidx)++));
 }
 
+/* One undef field of an aggregate argument: one nir_undef per scalar leaf, the
+ * same answer EXTRACTVAL gives a field of an undef aggregate. */
 static bool
-arg_flatten_defs(struct air_ctx *c, struct air_val *v, nir_call_instr *call, unsigned *idx,
-                 unsigned argi, const char *name)
+arg_flatten_undef(struct air_ctx *c, const struct air_type *t, nir_call_instr *call, unsigned *idx)
+{
+   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)t->count;
+      for (unsigned i = 0; i < n; i++) {
+         if (!arg_flatten_undef(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem, call, idx))
+            return false;
+      }
+      return true;
+   }
+   call->params[(*idx)++] =
+      nir_src_for_ssa(nir_undef(&c->b, air_nir_components(t), air_nir_bit_size(c, t)));
+   return !c->error[0];
+}
+
+static bool
+arg_flatten_defs(struct air_ctx *c, const struct air_type *t, struct air_val *v, nir_call_instr *call,
+                 unsigned *idx, unsigned argi, const char *name)
 {
    if (v->kind == AIR_VAL_AGG) {
       for (unsigned i = 0; i < v->num_elems; i++) {
-         if (!v->elems[i] ||
-             !arg_flatten_defs(c, v->elems[i], call, idx, argi, name))
+         if (!v->elems[i]) {
+            /* an undef aggregate's field (a wrapper entry point passing
+             * `[8 x i8] undef` to its base: variable_blur_clamp_downsample_frag
+             * in backboardd, refused at (block 0, instruction 0) with no reason
+             * because this returned false silently) */
+            const struct air_type *et =
+               t && t->kind == AIR_TYPE_STRUCT ? t->members[i] : t ? t->elem : NULL;
+            if (!et || !arg_flatten_undef(c, et, call, idx))
+               return false;
+            continue;
+         }
+         const struct air_type *et = t && t->kind == AIR_TYPE_STRUCT ? t->members[i] : t ? t->elem : NULL;
+         if (!arg_flatten_defs(c, et, v->elems[i], call, idx, argi, name))
             return false;
       }
       return true;
@@ -3317,7 +3346,7 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
          continue;
       if (arg_is_aggregate(f->args[i].type)) {
          struct air_val *v = air_get(c, in->operands[i + 1]);
-         if (!v || !arg_flatten_defs(c, v, call, &idx, i, name))
+         if (!v || !arg_flatten_defs(c, f->args[i].type, v, call, &idx, i, name))
             return false;
          continue;
       }
