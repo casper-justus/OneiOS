@@ -318,8 +318,9 @@ fn probe_imports(log: LogFn) {
             Err(e) => log(1, &format!("gpu: self-test: probe: udmabuf {mib} MiB: errno {}", e.0)),
         }
     }
-    // Fragmented like a guest BO's entries: 128 MiB as 8192 runs of 16 KiB.
-    let frag: Vec<Entry> = (0..8192u64).map(|i| Entry::new(i * 16384, 16384)).collect();
+    // Fragmented like a guest BO's entries: 128 MiB as 8192 disjoint 16 KiB runs
+    // (stride 32 KiB: contiguous runs would join into one inside udmabufs_at).
+    let frag: Vec<Entry> = (0..8192u64).map(|i| Entry::new(i * 32768, 16384)).collect();
     match crate::gpu3d::udmabufs_at(fd.as_raw_fd(), 0, total, &frag, 128 << 20, 8192) {
         Ok(chunks) => {
             log(1, &format!("gpu: self-test: probe: udmabuf fragmented 128 MiB ok ({} chunks)", chunks.len()))
@@ -340,7 +341,8 @@ fn probe_imports(log: LogFn) {
         | super::uapi::BASE_MEM_PROT_GPU_WR
         | super::uapi::BASE_MEM_IMPORT_SHARED
         | super::uapi::BASE_MEM_COHERENT_SYSTEM;
-    let mut imported: Vec<(u64, usize, u64)> = Vec::new(); // (cookie, map ptr, size)
+    // (cookie, map ptr, size, chunk kept alive until cleanup below)
+    let mut imported: Vec<(u64, usize, u64, crate::gpu3d::Chunk)> = Vec::new();
     for (off, mib) in [(0u64, 16u64), (16 << 20, 16), (192 << 20, 64)] {
         let bytes = mib << 20;
         let Ok(mut chunks) =
@@ -349,7 +351,8 @@ fn probe_imports(log: LogFn) {
             log(1, &format!("gpu: self-test: probe: udmabuf {mib} MiB at {off} refused"));
             continue;
         };
-        let dmabuf = chunks.pop().expect("one chunk").fd.as_raw_fd();
+        let chunk = chunks.pop().expect("one chunk");
+        let dmabuf = chunk.fd.as_raw_fd();
         let mut mi = super::uapi::KbaseMemImport::new_in(
             flags,
             (&dmabuf as *const _) as u64,
@@ -379,9 +382,9 @@ fn probe_imports(log: LogFn) {
                 mi.out_flags()
             ),
         );
-        imported.push((cookie, if p == libc::MAP_FAILED { 0 } else { p as usize }, bytes));
+        imported.push((cookie, if p == libc::MAP_FAILED { 0 } else { p as usize }, bytes, chunk));
     }
-    for (cookie, ptr, bytes) in imported {
+    for (cookie, ptr, bytes, _chunk) in imported {
         if ptr != 0 {
             // SAFETY: the mapping made above, of the same size.
             unsafe { libc::munmap(ptr as *mut u8 as *mut libc::c_void, bytes as usize) };
