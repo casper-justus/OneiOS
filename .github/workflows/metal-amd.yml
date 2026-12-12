@@ -35,6 +35,9 @@ jobs:
           path: |
             /usr/local/lib/android/sdk/ndk/28.2.13676358
             ~/.rustup
+            ~/.cargo/registry
+            ~/.cache/pip
+            ${{ github.workspace }}/tools/oneios-tool/target
             ${{ github.workspace }}/wd/prefix
             ${{ github.workspace }}/wd/clc-build
             ${{ github.workspace }}/wd-libdispatch/build
