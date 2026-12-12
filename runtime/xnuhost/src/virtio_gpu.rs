@@ -1778,10 +1778,14 @@ impl Gpu {
                 }
                 let b = b?;
                 b.hint(h.ctx, h.pad); // the submitting task's role, QoS and frame deadline
-                if b.submit(h.ctx, &body[8..8 + size]).is_err() {
-                    RESP_ERR_UNSPEC
-                } else {
-                    RESP_OK_NODATA
+                                      // ENOENT from a renderer (a BO its slow lane has not created yet) answers
+                                      // INVALID_RESOURCE_ID, which the fast lane retries once the slow lane drains
+                                      // (work()); ENOMEM keeps its own response, as elsewhere.
+                match b.submit(h.ctx, &body[8..8 + size]) {
+                    Err(e) if e.0 == libc::ENOENT => RESP_ERR_INVALID_RESOURCE_ID,
+                    Err(e) if e.0 == libc::ENOMEM => RESP_ERR_OUT_OF_MEMORY,
+                    Err(_) => RESP_ERR_UNSPEC,
+                    Ok(()) => RESP_OK_NODATA,
                 }
             }
             CMD_RESOURCE_CREATE_BLOB => return Some(self.create_blob(c, h, body, None)),

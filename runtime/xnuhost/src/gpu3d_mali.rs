@@ -606,7 +606,11 @@ impl Mali {
             }
         }
         let (pages, first_addr, exec) = {
-            let r = st.res.get(&res).ok_or(Errno(libc::EINVAL))?;
+            // ENOENT (not EINVAL): the blob may simply not be created yet — its
+            // RESOURCE_CREATE_BLOB is still on virtio-gpu's slow lane while this SUBMIT_3D
+            // came in on the fast lane. virtio_gpu maps ENOENT to INVALID_RESOURCE_ID,
+            // whose fast-lane retry waits for the slow lane and runs the command again.
+            let r = st.res.get(&res).ok_or(Errno(libc::ENOENT))?;
             let Kind::Pages(pages) = &r.kind else { return Err(Errno(libc::EINVAL)) };
             (Self::dup_pages(pages)?, r.first_addr, r.exec)
         };
@@ -782,6 +786,10 @@ impl Mali {
                         le::put_u32(&mut rsp.0, ccmd::GET_BO_OFFSET_RSP_RET, 0);
                         le::put_u64(&mut rsp.0, ccmd::GET_BO_OFFSET_RSP_OFFSET, va);
                     }
+                    // Not created yet (slow lane): fail the SUBMIT_3D retryably (ENOENT ->
+                    // INVALID_RESOURCE_ID) instead of answering an in-shmem error the guest
+                    // treats as fatal. Other failures keep the in-shmem ret.
+                    Err(e) if e.0 == libc::ENOENT => return Err(e),
                     Err(e) => le::put_u32(&mut rsp.0, ccmd::GET_BO_OFFSET_RSP_RET, -e.0 as u32),
                 }
                 Ok(Some(rsp))
@@ -794,6 +802,7 @@ impl Mali {
                         le::put_u32(&mut rsp.0, ccmd::MMAP_BO_RSP_RET, 0);
                         le::put_u64(&mut rsp.0, ccmd::MMAP_BO_RSP_OFFSET, va);
                     }
+                    Err(e) if e.0 == libc::ENOENT => return Err(e),
                     Err(e) => le::put_u32(&mut rsp.0, ccmd::MMAP_BO_RSP_RET, -e.0 as u32),
                 }
                 Ok(Some(rsp))
