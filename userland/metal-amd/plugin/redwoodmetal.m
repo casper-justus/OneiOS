@@ -4303,10 +4303,10 @@ rm_offered(const char *process, char *why, size_t why_size)
  * CoreAnimation pads IOSurface rows to the answer, so a flat 256 here made its surfaces
  * unimportable on Panfrost ("not 256 aligned" refusals in backboardd). The screen's name is the
  * discriminator the plug-in already carries (rwa_device_name). */
-static BOOL rwa_is_panfrost(struct rwa_device *mesa)
+static BOOL rwa_is_panfrost(struct rwa_device *dev)
 {
-	return mesa != NULL && mesa.device_name != NULL && mesa.device_name(mesa) != NULL &&
-	       strstr(mesa.device_name(mesa), "Panfrost") != NULL;
+	return dev != NULL && mesa.device_name != NULL && mesa.device_name(dev) != NULL &&
+	       strstr(mesa.device_name(dev), "Panfrost") != NULL;
 }
 
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)format
