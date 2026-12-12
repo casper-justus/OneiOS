@@ -8,7 +8,7 @@ pub mod uapi;
 
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use xh_core::bytes::le;
 
@@ -190,6 +190,15 @@ struct Atom {
     stamped: bool,
     completed: bool,
     ranges: Vec<SyncRange>,
+    submitted_us: u64,
+}
+
+/// Submission counters for the periodic report (submit -> retire latency).
+#[derive(Default)]
+struct SubStats {
+    n: AtomicU64,
+    sum_us: AtomicU64,
+    max_us: AtomicU64,
 }
 
 /// What the reader thread shares with the submit path of one context.
@@ -202,6 +211,7 @@ struct CtxShared {
     wake: Condvar,
     retire: Option<Retire>,
     log: LogFn,
+    stats: Arc<SubStats>,
 }
 
 #[derive(Default)]
@@ -285,6 +295,7 @@ pub struct Mali {
     probe: Probe,
     log: LogFn,
     errors: AtomicU32,
+    stats: Arc<SubStats>,
     st: Mutex<State>,
     retire: OnceLock<Retire>,
 }
@@ -573,10 +584,13 @@ impl Mali {
             return;
         }
         st.since = now;
+        let subs = self.stats.n.swap(0, Ordering::Relaxed);
+        let sub_sum = self.stats.sum_us.swap(0, Ordering::Relaxed);
+        let sub_max = self.stats.max_us.swap(0, Ordering::Relaxed);
         (self.log)(
             1,
             &format!(
-                "gpu: 10 s: host blobs {} ({} MiB), made +{} unref'd +{}, refused {}",
+                "gpu: 10 s: host blobs {} ({} MiB), made +{} unref'd +{}, refused {}; submissions +{} (submit->retire mean {} us max {} us)",
                 st.res.len(),
                 st.res
                     .values()
@@ -589,6 +603,9 @@ impl Mali {
                 st.t.blob_n,
                 st.t.blob_sum,
                 self.errors.load(Ordering::Relaxed),
+                subs,
+                if subs > 0 { sub_sum / subs } else { 0 },
+                sub_max,
             ),
         );
         st.t.blob_n = 0;
@@ -766,6 +783,7 @@ impl Mali {
         // Record the atom to sync and retire when its completion event arrives (reader
         // thread, matched by tag), then signal the reader: its poll for this job's events
         // starts now, after the submit (see signal_submit).
+        shared.stats.n.fetch_add(1, Ordering::Relaxed);
         shared.pending.lock().unwrap_or_else(|e| e.into_inner()).push_back(Atom {
             tag,
             ring: 0,
@@ -773,6 +791,7 @@ impl Mali {
             stamped: false,
             completed: false,
             ranges,
+            submitted_us: now_us(),
         });
         shared.signal_submit();
         Ok(None)
@@ -808,6 +827,11 @@ fn reader_loop(ctx_id: u32, shared: Arc<CtxShared>) {
                     );
                 }
             }
+            if atom.submitted_us != 0 {
+                let lat = now_us().saturating_sub(atom.submitted_us);
+                shared.stats.sum_us.fetch_add(lat, Ordering::Relaxed);
+                shared.stats.max_us.fetch_max(lat, Ordering::Relaxed);
+            }
             if let Some(retire) = &shared.retire {
                 retire(ctx_id, atom.ring, atom.fence);
             }
@@ -820,7 +844,9 @@ fn reader_loop(ctx_id: u32, shared: Arc<CtxShared>) {
         if has_incomplete {
             // One event per readiness, exactly 24 bytes (a wider read could swallow the next
             // job's event). The fd stays blocking; poll readability means the read is at once.
-            let r = unsafe { libc::poll(&mut pfd, 1, 20) };
+            // Short slices: a settled poller can miss the wakeup on this DDK (measured), so
+            // the timeout bounds how long a completion waits to be noticed.
+            let r = unsafe { libc::poll(&mut pfd, 1, 2) };
             if r > 0 {
                 let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
                 if n == 24 {
@@ -902,6 +928,7 @@ impl Gpu3d for Mali {
             wake: Condvar::new(),
             retire: self.retire.get().cloned(),
             log: self.log,
+            stats: self.stats.clone(),
         });
         let sh = shared.clone();
         std::thread::spawn(move || reader_loop(id, sh));
@@ -987,7 +1014,15 @@ impl Gpu3d for Mali {
                 a.fence = fence;
                 a.stamped = true;
             } else {
-                pend.push_back(Atom { tag: 0, ring, fence, stamped: true, completed: true, ranges: Vec::new() });
+                pend.push_back(Atom {
+                    tag: 0,
+                    ring,
+                    fence,
+                    stamped: true,
+                    completed: true,
+                    ranges: Vec::new(),
+                    submitted_us: 0,
+                });
             }
         }
         shared.signal_stamp();
@@ -1094,6 +1129,7 @@ pub fn open(
         probe,
         log,
         errors: AtomicU32::new(0),
+        stats: Arc::new(SubStats::default()),
         st: Mutex::new(State {
             ctx: HashMap::new(),
             res: HashMap::new(),
