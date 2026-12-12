@@ -145,8 +145,9 @@ jobs:
           fi
           if [ ! -d wd/prefix/lib/cmake/SPIRV-Tools ]; then
             git clone -q --depth 1 https://github.com/KhronosGroup/SPIRV-Tools.git wd-spirvtools
+            git clone -q --depth 1 https://github.com/KhronosGroup/SPIRV-Headers.git wd-spirvtools/external/spirv-headers
             cmake -S wd-spirvtools -B wd-spirvtools/build -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_INSTALL_PREFIX="$PWD/wd/prefix" -DSPIRV_SKIP_EXECUTABLES=ON >/dev/null
+              -DCMAKE_INSTALL_PREFIX="$PWD/wd/prefix" -DSPIRV_SKIP_EXECUTABLES=ON -DSPIRV_SKIP_TESTS=ON >/dev/null
             cmake --build wd-spirvtools/build -j "$(nproc)" >/dev/null
             cmake --install wd-spirvtools/build >/dev/null
           fi
