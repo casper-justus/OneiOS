@@ -135,6 +135,12 @@ struct rwa_device {
    struct pipe_screen *screen;
    struct pipe_context *pipe;
 
+   /* The fence of the last dispatch, deferred (rwa_dispatch): waited by the next
+    * finish (rwa_finish, a synchronous draw/clear, or the next dispatch), and
+    * released without a wait when rwa_submit's flush fence supersedes it.
+    * Guarded by the library lock like every other call here. */
+   struct pipe_fence_handle *pending_fence;
+
    /* NIR's options for this screen, asked once: the translator needs them to know what
     * the consumer can be handed (what it may leave for the backend to lower).
     */
@@ -3683,6 +3689,23 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3],
    return cso;
 }
 
+/* Wait out a deferred dispatch's fence, if one is outstanding. */
+static int
+wait_pending_fence(struct rwa_device *device, const char *what, char *why, size_t why_size)
+{
+   struct pipe_fence_handle *fence = device->pending_fence;
+   if (!fence)
+      return 0;
+   device->pending_fence = NULL;
+   bool done = device->screen->fence_finish(device->screen, NULL, fence, RWA_FENCE_TIMEOUT_NS);
+   device->screen->fence_reference(device->screen, &fence, NULL);
+   if (!done) {
+      say(why, why_size, "the GPU did not finish the deferred %s within two seconds", what);
+      return -1;
+   }
+   return 0;
+}
+
 /* Wait for the work, and say so when it does not come.
  *
  * This matters more than it looks. On 20 October a dispatch hung the GPU -- our own
@@ -3703,6 +3726,8 @@ static int
 finish_or_say_why(struct rwa_device *device, bool required, const char *what,
                   char *why, size_t why_size)
 {
+   if (wait_pending_fence(device, what, why, why_size) != 0)
+      return -1;
    struct pipe_fence_handle *fence = NULL;
    device->pipe->flush(device->pipe, &fence, 0);
    if (!fence) {
@@ -4807,15 +4832,21 @@ rwa_dispatch_tg(struct rwa_compute *compute, const struct rwa_bindings *bindings
    };
    pipe->launch_grid(pipe, &grid);
 
-   /* Waited for here, and not left to rwa_finish, because this is the call that can
-    * say which dispatch did not come back -- and because the buffers are mapped the
-    * whole time, so a caller that read them before the fence would read what it wrote
-    * and call it a result. rwa_finish is for a caller that wants to wait again, or to
-    * wait for work dispatched through another pipeline of the same device.
-    */
-   int rc = finish_or_say_why(device, true, "dispatch", why, why_size);
+   /* Deferred: the batch is flushed so it is submitted, and its fence is kept for the
+    * next finish (rwa_finish waits it, as do the synchronous draw/clear paths and
+    * rwa_submit's superseding flush fence). Waiting here serialized every compute
+    * dispatch in a frame on the recording thread (CA blurs). One fence is outstanding
+    * at a time: a second dispatch waits the first out. A driver that hands over no
+    * fence keeps the old rule and is waited for here, by name. */
+   if (device->pending_fence && wait_pending_fence(device, "dispatch", why, why_size) != 0) {
+      unbind_stage(device, MESA_SHADER_COMPUTE, &bound);
+      return -1;
+   }
+   device->pipe->flush(device->pipe, &device->pending_fence, 0);
    unbind_stage(device, MESA_SHADER_COMPUTE, &bound);
-   return rc;
+   if (!device->pending_fence)
+      return finish_or_say_why(device, true, "dispatch", why, why_size);
+   return 0;
 }
 
 int
@@ -4838,6 +4869,9 @@ rwa_submit(struct rwa_device *device)
    RWA_GUARD();
    struct pipe_fence_handle *fence = NULL;
    device->pipe->flush(device->pipe, &fence, 0);
+   /* the flush fence covers the deferred dispatch too: its handle is superseded */
+   if (device->pending_fence)
+      device->screen->fence_reference(device->screen, &device->pending_fence, NULL);
    return fence;
 }
 

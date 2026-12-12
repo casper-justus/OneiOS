@@ -6255,8 +6255,11 @@ rw_mps_facts(id commandBuffer, id device)
  * completions come in commit order, as Metal's do): the scheduled handlers now, then the fence,
  * the status, the GPU-wait statistic, and the completed handlers.
  */
-- (void)redwoodAsyncComplete:(void *)fence submitted:(uint64_t)submitted
+- (void)redwoodAsyncComplete:(void *)fence submitted:(uint64_t)submitted writeBacks:(NSArray *)writeBacks
+    copyBacks:(NSArray *)copyBacks
 {
+	[writeBacks retain];	/* the fence block releases both after the copies (or the failed fence) */
+	[copyBacks retain];
 	dispatch_queue_t fences = [_queue redwoodFenceQueue];
 	NSArray *scheduled = _scheduled, *completed = _completed;
 	qos_class_t committed_qos = qos_class_self();   /* (the slow-completion record says it) */
@@ -6298,8 +6301,19 @@ rw_mps_facts(id commandBuffer, id device)
 							      [NSString stringWithUTF8String:why] }] retain];
 			_status = RW_CB_ERROR;
 		} else {
+			/* mirrored buffers back to their callers' pages, then the copied surfaces
+			 * this buffer wrote, refreshed here on the fence thread: the committing
+			 * thread no longer waits for the GPU or the readback */
+			for (id b in copyBacks) {
+				[b redwoodCopyBackToUser];
+			}
+			for (id t in writeBacks) {
+				[t redwoodWriteBackCopy];
+			}
 			_status = RW_CB_COMPLETED;
 		}
+		[writeBacks release];
+		[copyBacks release];
 		/* "GPU wait" is the fence alone: from when this completion's turn came to the fence */
 		signalled = rw_now_ns();
 		pthread_mutex_lock(&rw_stats_lock);
@@ -6587,9 +6601,10 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 	}
 	_status = RW_CB_COMMITTED;
 	/* copied surfaces this command buffer writes (a dispatch's ShaderWrite textures, a pass's
-	 * colour attachments): written back after the GPU is done, so such a buffer is waited for
-	 * here rather than completed on the fence thread (-redwoodWriteBackCopy) */
+	 * colour attachments): written back after the GPU is done, on the fence thread of the
+	 * asynchronous completion (-redwoodWriteBackCopy), or here on the synchronous paths */
 	NSMutableArray *writeBacks = nil;
+	NSMutableArray *copyBacks = nil;   /* mirrored buffers to copy back after the commit's fence */
 	for (RedwoodMetalWork *w in _work) {
 		if (w->blit != nil) {
 			continue;
@@ -6720,10 +6735,13 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 			_status = RW_CB_ERROR;
 			goto done;
 		}
-		/* a kernel may have written a mirrored buffer: the caller reads its own pages */
+		/* a kernel may have written a mirrored buffer: the caller reads its own pages.
+		 * Collected, not copied here: rwa_dispatch no longer waits, so the copyback runs
+		 * after the commit's fence (the fence thread, or the synchronous finish below). */
 		for (unsigned i = 0; i < work->count; i++) {
 			if ([work->buffers[i] isKindOfClass:[RedwoodMetalBuffer class]]) {
-				[(RedwoodMetalBuffer *)work->buffers[i] redwoodCopyBackToUser];
+				if (copyBacks == nil) copyBacks = [NSMutableArray array];
+				if (![copyBacks containsObject:work->buffers[i]]) [copyBacks addObject:work->buffers[i]];
 			}
 		}
 		/* RWM_PROBE_DISPATCH=1: every texture a kernel can write, its first texel after the
@@ -6734,6 +6752,9 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 			probe_dispatch = getenv("RWM_PROBE_DISPATCH") != NULL;
 		}
 		if (probe_dispatch && mesa.texture_read != NULL) {
+		/* the probe reads texels the dispatch wrote: wait for it (diagnostic path only);
+		 * a committed buffer after this point still completes through its own fence */
+		if (mesa.finish != NULL) mesa.finish([[_queue device] mesaDevice], why, sizeof(why));
 			for (unsigned i = 0; i < work->textureCount; i++) {
 				RedwoodMetalTexture *t = work->textures[i];
 				uint8_t px[16] = { 0 };
@@ -6758,8 +6779,7 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 	 * while the GPU draws this one (until 25 October -commit waited for the GPU every time: 3-9 ms
 	 * of each commit, the processor and the GPU taking turns). RWM_SYNC=1: the old way.
 	 */
-	if (queued && writeBacks == nil && mesa.submit != NULL && mesa.fence_wait != NULL && !_tracing &&
-	    !rw_sync_commits()) {
+	if (queued && mesa.submit != NULL && mesa.fence_wait != NULL && !_tracing && !rw_sync_commits()) {
 		void *fence = mesa.submit([[_queue device] mesaDevice]);
 		uint64_t t_end = rw_now_ns();
 
@@ -6767,7 +6787,7 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 		_status = RW_CB_SCHEDULED;
 		[self redwoodMaybeSnap];
 		[self redwoodReturnSlot];
-		[self redwoodAsyncComplete:fence submitted:t_end];
+		[self redwoodAsyncComplete:fence submitted:t_end writeBacks:writeBacks copyBacks:copyBacks];
 		return;
 	}
 	/* the draws and clears were queued (rwa_draw.deferred): one flush and one wait for all */
@@ -6784,6 +6804,9 @@ rw_commit_report(uint64_t draws, uint64_t commit_ns, uint64_t wait_ns,
 		rw_commit_report(draws, t_end - t_start, t_end - t_wait, top, topn, ntop);
 	}
 	if (_status != RW_CB_ERROR) {
+		for (RedwoodMetalBuffer *b in copyBacks) {
+			[b redwoodCopyBackToUser];
+		}
 		for (RedwoodMetalTexture *t in writeBacks) {
 			[t redwoodWriteBackCopy];
 		}
