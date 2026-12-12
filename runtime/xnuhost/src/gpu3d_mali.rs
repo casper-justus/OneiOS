@@ -71,11 +71,13 @@ pub fn available() -> bool {
 
 /// Opens the kbase node and checks the driver version (11.x here).
 pub fn open_node() -> Result<OwnedFd, String> {
-    let fd = unsafe { OwnedFd::from_raw_fd(libc::open(c"/dev/mali0".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC)) };
-    if fd.as_raw_fd() < 0 {
+    // Check before from_raw_fd: its debug assertion panics on -1, and probe() must
+    // answer Err on hosts with no Mali (CI qemu machine-check has no /dev/mali0).
+    let raw = unsafe { libc::open(c"/dev/mali0".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if raw < 0 {
         return Err(format!("{NODE}: {}", std::io::Error::last_os_error()));
     }
-    Ok(fd)
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
 fn kbase_init(fd: RawFd) -> Result<(), String> {
