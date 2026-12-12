@@ -252,7 +252,93 @@ pub fn run(log: LogFn) -> Result<(), String> {
         );
     }
 
+    probe_imports(log);
+
     g.ctx_destroy(7);
     drop(g);
     Ok(())
+}
+
+/// Import-placement probe (lasting diagnostic; `gpuctl mali` on the phone, no session):
+/// which single-udmabuf sizes the kernel accepts in this domain, and where successive
+/// 16 MiB cookie mmaps land. Multi-chunk BO imports depend on that placement being
+/// adjacent; when large udmabufs refuse ENOMEM the chunks halve to 16 MiB and the
+/// placement gaps refuse every submit naming the BO (measured on the SM-A175F).
+/// Results are logged, never fail the self-test.
+fn probe_imports(log: LogFn) {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: plain syscalls; the fd is owned below and closed on drop.
+    let fd = unsafe { libc::memfd_create(c"gpuctl-probe".as_ptr(), 0) };
+    if fd < 0 {
+        log(1, &format!("gpu: self-test: probe: memfd_create: {}", std::io::Error::last_os_error()));
+        return;
+    }
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let total: u64 = 256 << 20;
+    // SAFETY: ftruncate on our own memfd.
+    if unsafe { libc::ftruncate(fd.as_raw_fd(), total as libc::off_t) } != 0 {
+        log(1, &format!("gpu: self-test: probe: ftruncate: {}", std::io::Error::last_os_error()));
+        return;
+    }
+    for mib in [4u64, 16, 32, 64, 128, 256] {
+        let bytes = mib << 20;
+        match crate::gpu3d::udmabufs_at(fd.as_raw_fd(), 0, total, &[Entry::new(0, bytes as u32)], bytes, 1 << 20) {
+            Ok(chunks) => log(1, &format!("gpu: self-test: probe: udmabuf {mib} MiB ok ({} chunks)", chunks.len())),
+            Err(e) => log(1, &format!("gpu: self-test: probe: udmabuf {mib} MiB: errno {}", e.0)),
+        }
+    }
+    let Ok(node) = super::open_node() else {
+        log(1, "gpu: self-test: probe: open_node failed");
+        return;
+    };
+    if super::kbase_init(node.as_raw_fd()).is_err() {
+        log(1, "gpu: self-test: probe: kbase_init failed");
+        return;
+    }
+    let flags = super::uapi::BASE_MEM_PROT_CPU_RD
+        | super::uapi::BASE_MEM_PROT_CPU_WR
+        | super::uapi::BASE_MEM_PROT_GPU_RD
+        | super::uapi::BASE_MEM_PROT_GPU_WR
+        | super::uapi::BASE_MEM_IMPORT_SHARED
+        | super::uapi::BASE_MEM_COHERENT_SYSTEM;
+    let mut imported: Vec<(u64, usize, u64)> = Vec::new(); // (cookie, map ptr, size)
+    for (off, mib) in [(0u64, 16u64), (16 << 20, 16), (256u64 << 20 - (64 << 20), 64)] {
+        let bytes = mib << 20;
+        let Ok(mut chunks) =
+            crate::gpu3d::udmabufs_at(fd.as_raw_fd(), 0, total, &[Entry::new(off, bytes as u32)], bytes, 1 << 20)
+        else {
+            log(1, &format!("gpu: self-test: probe: udmabuf {mib} MiB at {off} refused"));
+            continue;
+        };
+        let dmabuf = chunks.pop().expect("one chunk").fd.as_raw_fd();
+        let mut mi = super::uapi::KbaseMemImport::new_in(flags, (&dmabuf as *const _) as u64, super::uapi::BASE_MEM_IMPORT_TYPE_UMM);
+        if super::uapi::call(node.as_raw_fd(), super::uapi::KBASE_IOCTL_MEM_IMPORT, &mut mi).is_err() {
+            log(1, &format!("gpu: self-test: probe: MEM_IMPORT {mib} MiB at {off} failed"));
+            continue;
+        }
+        let cookie = mi.out_gpu_va();
+        // SAFETY: a shared map of the import at its cookie offset, unmapped below.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                node.as_raw_fd(),
+                cookie as libc::off_t,
+            )
+        };
+        let va = if p == libc::MAP_FAILED { cookie } else { p as u64 };
+        log(1, &format!("gpu: self-test: probe: import {mib} MiB at {off}: cookie {cookie:#x} va {va:#x} flags_out {:#x}", mi.out_flags()));
+        imported.push((cookie, if p == libc::MAP_FAILED { 0 } else { p as usize }, bytes));
+    }
+    for (cookie, ptr, bytes) in imported {
+        if ptr != 0 {
+            // SAFETY: the mapping made above, of the same size.
+            unsafe { libc::munmap(ptr as *mut u8 as *mut libc::c_void, bytes as usize) };
+        }
+        let mut fr = super::uapi::KbaseMemFree { gpu_addr: cookie };
+        let _ = super::uapi::call(node.as_raw_fd(), super::uapi::KBASE_IOCTL_MEM_FREE, &mut fr);
+    }
 }
