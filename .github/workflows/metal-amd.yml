@@ -166,7 +166,7 @@ jobs:
       - name: Cross file and Mesa setup
         env:
           IOS_SDK: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk
-          IOS_TBD: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk/usr/lib
+          IOS_TBD: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk
           IOS_LD: ${{ github.workspace }}/out/ios-toolchain/cctools/bin/ld
           IOS_TARGET: arm64e-apple-ios27.0
           IOS_MIN: '27.0'
@@ -202,7 +202,7 @@ jobs:
       - name: Build the AIR library
         env:
           IOS_SDK: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk
-          IOS_TBD: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk/usr/lib
+          IOS_TBD: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk
           IOS_TARGET: arm64e-apple-ios27.0
           IOS_MIN: '27.0'
         run: |
@@ -211,7 +211,7 @@ jobs:
       - name: Plug-in bundle and gpuaddon
         env:
           IOS_SDK: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk
-          IOS_TBD: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk/usr/lib
+          IOS_TBD: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk
           IOS_LD: ${{ github.workspace }}/out/ios-toolchain/cctools/bin/ld
           IOS_TARGET: arm64e-apple-ios27.0
           IOS_MIN: '27.0'
