@@ -281,6 +281,29 @@ fn probe_imports(log: LogFn) {
         log(1, &format!("gpu: self-test: probe: ftruncate: {}", std::io::Error::last_os_error()));
         return;
     }
+    // Fault every page in first (the renderer's RAM memfd is prefaulted+locked; a
+    // sparse memfd's untouched pages make MEM_IMPORT pinning fail differently).
+    // SAFETY: a private RW map of our own memfd, unmapped before returning.
+    let map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            total as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd.as_raw_fd(),
+            0,
+        )
+    };
+    if map == libc::MAP_FAILED {
+        log(1, &format!("gpu: self-test: probe: mmap: {}", std::io::Error::last_os_error()));
+        return;
+    }
+    for off in (0..total).step_by(4096) {
+        // SAFETY: inside the map just made, one volatile byte per page.
+        unsafe { std::ptr::write_volatile(map.add(off as usize), 1) };
+    }
+    // SAFETY: the mapping made above, of the same size.
+    unsafe { libc::munmap(map, total as usize) };
     // udmabuf_create_list refuses an unsealed memfd (EINVAL): seal shrink+grow like the RAM memfd.
     // SAFETY: F_ADD_SEALS on our own just-created memfd, this fd only.
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK | libc::F_SEAL_GROW) } != 0 {
@@ -293,6 +316,14 @@ fn probe_imports(log: LogFn) {
             Ok(chunks) => log(1, &format!("gpu: self-test: probe: udmabuf {mib} MiB ok ({} chunks)", chunks.len())),
             Err(e) => log(1, &format!("gpu: self-test: probe: udmabuf {mib} MiB: errno {}", e.0)),
         }
+    }
+    // Fragmented like a guest BO's entries: 128 MiB as 8192 runs of 16 KiB.
+    let frag: Vec<Entry> = (0..8192u64).map(|i| Entry::new(i * 16384, 16384)).collect();
+    match crate::gpu3d::udmabufs_at(fd.as_raw_fd(), 0, total, &frag, 128 << 20, 8192) {
+        Ok(chunks) => {
+            log(1, &format!("gpu: self-test: probe: udmabuf fragmented 128 MiB ok ({} chunks)", chunks.len()))
+        }
+        Err(e) => log(1, &format!("gpu: self-test: probe: udmabuf fragmented 128 MiB: errno {}", e.0)),
     }
     let Ok(node) = super::open_node() else {
         log(1, "gpu: self-test: probe: open_node failed");
@@ -323,8 +354,8 @@ fn probe_imports(log: LogFn) {
             (&dmabuf as *const _) as u64,
             super::uapi::BASE_MEM_IMPORT_TYPE_UMM,
         );
-        if super::uapi::call(node.as_raw_fd(), super::uapi::KBASE_IOCTL_MEM_IMPORT, &mut mi).is_err() {
-            log(1, &format!("gpu: self-test: probe: MEM_IMPORT {mib} MiB at {off} failed"));
+        if let Err(e) = super::uapi::call(node.as_raw_fd(), super::uapi::KBASE_IOCTL_MEM_IMPORT, &mut mi) {
+            log(1, &format!("gpu: self-test: probe: MEM_IMPORT {mib} MiB at {off} failed: errno {}", e.0));
             continue;
         }
         let cookie = mi.out_gpu_va();
