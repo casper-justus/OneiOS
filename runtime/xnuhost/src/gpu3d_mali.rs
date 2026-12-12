@@ -42,19 +42,25 @@ macro_rules! err {
     }};
 }
 
-/// Raises the kernel's udmabuf run limit (1024 by default, reset at reboot) so a fragmented guest
-/// BO imports as one chunk: a 1440x1568 render target arrives as ~2000 runs, and at 1024 the import
-/// split into chunks the one-range MEM_IMPORT then refused. Best effort (sysfs, as root); the cached
-/// limits are dropped so the next udmabuf_limits() re-reads the parameters.
+/// Raises the kernel's udmabuf limits (1024 runs / 64 MiB by default, reset at reboot) so a guest
+/// BO imports as one chunk: a fragmented 1440x1568 render target arrives as ~2000 runs, and at
+/// 1024 the import split into chunks the one-range MEM_IMPORT then refused; the guest's 128 MiB
+/// workspace BO likewise needs the size raised (MEM_IMPORT itself takes it in one import,
+/// measured). Best effort (sysfs, as root); the cached limits are dropped so the next
+/// udmabuf_limits() re-reads the parameters.
 pub fn raise_udmabuf_list_limit() {
-    let path = "/sys/module/udmabuf/parameters/list_limit";
-    if let Ok(cur) = std::fs::read_to_string(path) {
-        if let Ok(n) = cur.trim().parse::<u64>() {
-            if n < (1 << 20) {
-                let _ = std::fs::write(path, "1048576");
+    let raise = |name: &str, want: u64| {
+        let path = format!("/sys/module/udmabuf/parameters/{name}");
+        if let Ok(cur) = std::fs::read_to_string(&path) {
+            if let Ok(n) = cur.trim().parse::<u64>() {
+                if n < want {
+                    let _ = std::fs::write(&path, want.to_string());
+                }
             }
         }
-    }
+    };
+    raise("list_limit", 1 << 20);
+    raise("size_limit_mb", 256);
     crate::gpu3d::udmabuf_set_limits(0, 0);
 }
 
@@ -402,7 +408,10 @@ impl Mali {
         // "needs 3 udmabufs" and CA aborted on the refusal). Try the full chunk here, halving locally
         // per import on ENOMEM instead of poisoning the process limit.
         let (_, max_runs) = crate::gpu3d::udmabuf_limits();
-        let mut max_bytes = MAX_BO;
+        // One chunk for the whole BO where the kernel allows it (size_limit_mb raised to
+        // 256 at session start; MEM_IMPORT takes 128 MiB in one import, measured): a single
+        // import needs no adjacency story. Halving below only on ENOMEM.
+        let mut max_bytes = 256u64 << 20;
         loop {
             match crate::gpu3d::udmabufs_at(self.ram_fd, self.ram_phys, self.ram_size, entries, max_bytes, max_runs) {
                 Ok(chunks) => return Ok(Pages::Udma(chunks)),
