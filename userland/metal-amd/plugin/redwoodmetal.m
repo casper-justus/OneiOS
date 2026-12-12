@@ -2404,6 +2404,173 @@ rw_fc_install(void)
 	    rw_lib_descriptor ? "descriptor " : "", rw_lib_descriptor_async ? "descriptor-async" : "");
 }
 
+/* ---- CADisplayLink rate promotion: UIKit's in-process animations at the panel's rate.
+ * Ported from userland/metal/DisplayLinks.inc (the Adreno plug-in's; UniXNU-zizhan's
+ * display_link_rates via hakios): AnimationKit's manager asks 20..120/s with 30
+ * preferred, so light animations ticked at ~30 Hz on a panel that refreshes at the
+ * panel rate whatever is drawn. The manager's links (matched by "AnimationManager"
+ * anywhere in the target's class hierarchy) and, in SpringBoard, unclassified
+ * interactive links are rewritten to the display's own rate (CAFrameRateRangeDefault);
+ * idle clock ranges (10..120/10, 15..120/15), fixed low-rate links and known
+ * non-manager targets keep their asked rate. backboardd runs no UIKit animations and
+ * is skipped. Switch: oneios-dl-full=0 in the boot args. Written in plain C because
+ * this file compiles as Objective-C, not Objective-C++. */
+typedef struct {
+	float minimum, maximum, preferred;
+} rw_dl_range;
+
+static id (*rw_dl_made_orig)(id, SEL, id, SEL);
+static id (*rw_dl_screen_made_orig)(id, SEL, id, SEL);
+static id (*rw_dl_with_display_orig)(id, SEL, id, id, SEL);
+static void (*rw_dl_fps_orig)(id, SEL, long);
+static void (*rw_dl_range_orig)(id, SEL, rw_dl_range);
+static char rw_dl_full_key, rw_dl_class_key;
+static volatile unsigned rw_dl_said, rw_dl_said_fallback, rw_dl_said_fps_fallback, rw_dl_kept;
+
+static BOOL rw_dl_full(id link) { return link && objc_getAssociatedObject(link, &rw_dl_full_key) != nil; }
+
+static BOOL rw_dl_springboard(void) { return !strcmp(getprogname(), "SpringBoard"); }
+
+static BOOL rw_dl_animation_manager(id target)
+{
+	if (!target) return NO;
+	for (Class cls = object_getClass(target); cls != Nil; cls = class_getSuperclass(cls)) {
+		const char *name = class_getName(cls);
+
+		if (name && strstr(name, "AnimationManager")) return YES;
+	}
+	return NO;
+}
+
+static BOOL rw_dl_springboard_unclassified(id link)
+{
+	return link && rw_dl_springboard() && objc_getAssociatedObject(link, &rw_dl_class_key) == nil;
+}
+
+static void rw_dl_say_first(rw_dl_range asked)
+{
+	if (__sync_lock_test_and_set(&rw_dl_said, 1)) return;
+	m2m_log('I', "DLINK", "OneiOS display links: %s in-process animation link at the panel's rate (asked %.0f..%.0f, %.0f)\n",
+	    getprogname(), asked.minimum, asked.maximum, asked.preferred);
+}
+
+static void rw_dl_say_fallback(rw_dl_range asked)
+{
+	if (__sync_lock_test_and_set(&rw_dl_said_fallback, 1)) return;
+	m2m_log('I', "DLINK", "OneiOS display links: %s interactive fallback at the panel's rate (asked %.0f..%.0f, %.0f)\n",
+	    getprogname(), asked.minimum, asked.maximum, asked.preferred);
+}
+
+static void rw_dl_say_fps_fallback(long asked)
+{
+	if (__sync_lock_test_and_set(&rw_dl_said_fps_fallback, 1)) return;
+	m2m_log('I', "DLINK", "OneiOS display links: %s interactive fallback at the panel's rate (fps asked %ld)\n",
+	    getprogname(), asked);
+}
+
+static void rw_dl_say_kept(id link, rw_dl_range asked)
+{
+	BOOL low = (asked.maximum > 0 && asked.maximum < 120) || (asked.preferred > 0 && asked.preferred < 120);
+
+	if (!low) return;
+	if (__sync_fetch_and_add(&rw_dl_kept, 1) >= 4) return;
+	Class of = (Class)objc_getAssociatedObject(link, &rw_dl_class_key);
+
+	m2m_log('I', "DLINK", "OneiOS display links: %s kept: %s asks %.0f..%.0f, %.0f\n", getprogname(),
+	    of ? class_getName(of) : "(made before the plug-in)", asked.minimum, asked.maximum, asked.preferred);
+}
+
+static id rw_dl_mark(id link, id target)
+{
+	if (!link || !target) return link;
+	objc_setAssociatedObject(link, &rw_dl_class_key, (id)object_getClass(target), OBJC_ASSOCIATION_ASSIGN);
+	if (rw_dl_animation_manager(target))
+		objc_setAssociatedObject(link, &rw_dl_full_key, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+	return link;
+}
+
+static id rw_dl_made(id self, SEL sel, id target, SEL action)
+{
+	return rw_dl_mark(rw_dl_made_orig(self, sel, target, action), target);
+}
+
+static id rw_dl_with_display(id self, SEL sel, id display, id target, SEL action)
+{
+	return rw_dl_mark(rw_dl_with_display_orig(self, sel, display, target, action), target);
+}
+
+static id rw_dl_screen_made(id self, SEL sel, id target, SEL action)
+{
+	return rw_dl_mark(rw_dl_screen_made_orig(self, sel, target, action), target);
+}
+
+static void rw_dl_fps(id self, SEL sel, long asked)
+{
+	if (rw_dl_full(self)) {
+		rw_dl_say_first((rw_dl_range){(float)asked, (float)asked, (float)asked});
+		asked = 0;
+	} else if (rw_dl_springboard_unclassified(self) && asked >= 40 && asked < 120) {
+		rw_dl_say_fps_fallback(asked);
+		asked = 0;
+	} else {
+		rw_dl_say_kept(self, (rw_dl_range){(float)asked, (float)asked, (float)asked});
+	}
+	rw_dl_fps_orig(self, sel, asked);
+}
+
+static void rw_dl_range(id self, SEL sel, rw_dl_range asked)
+{
+	BOOL fallback = rw_dl_springboard_unclassified(self) && asked.minimum >= 20.0f && asked.preferred >= 30.0f &&
+			 asked.preferred < 120.0f && asked.minimum < asked.maximum &&
+			 asked.minimum <= asked.preferred && asked.preferred <= asked.maximum;
+
+	if (rw_dl_full(self)) {
+		rw_dl_say_first(asked);
+		asked = (rw_dl_range){0, 0, 0};   /* CAFrameRateRangeDefault: the display's own rate */
+	} else if (fallback) {
+		rw_dl_say_fallback(asked);
+		asked = (rw_dl_range){0, 0, 0};
+	} else {
+		rw_dl_say_kept(self, asked);
+	}
+	rw_dl_range_orig(self, sel, asked);
+}
+
+__attribute__((constructor)) static void rw_dl_install(void)
+{
+	if (!strcmp(getprogname(), "backboardd")) return;
+	char args[1024] = {};
+	size_t size = sizeof(args) - 1;
+
+	if (!sysctlbyname("kern.bootargs", args, &size, NULL, 0) && strstr(args, "oneios-dl-full=0")) return;
+	Class link = objc_getClass("CADisplayLink");
+
+	if (!link) return;
+	Method f = class_getInstanceMethod(link, sel_registerName("setPreferredFramesPerSecond:"));
+	Method r = class_getInstanceMethod(link, sel_registerName("setPreferredFrameRateRange:"));
+	Method m = class_getClassMethod(link, sel_registerName("displayLinkWithTarget:selector:"));
+	Method d = class_getClassMethod(link, sel_registerName("displayLinkWithDisplay:target:selector:"));
+	Class display = objc_getClass("CADisplay");
+	Method s = display ? class_getInstanceMethod(display, sel_registerName("displayLinkWithTarget:selector:")) : NULL;
+	int makers = (m != NULL) + (d != NULL) + (s != NULL);
+
+	if (!f || !r || !makers) {
+		m2m_log('W', "DLINK", "OneiOS display links: not hooked (made %d fps %d range %d)\n", makers, f != NULL,
+		    r != NULL);
+		return;
+	}
+	rw_dl_fps_orig = (void (*)(id, SEL, long))method_setImplementation(f, (IMP)rw_dl_fps);
+	rw_dl_range_orig = (void (*)(id, SEL, rw_dl_range))method_setImplementation(r, (IMP)rw_dl_range);
+	if (m) rw_dl_made_orig = (id (*)(id, SEL, id, SEL))method_setImplementation(m, (IMP)rw_dl_made);
+	if (d)
+		rw_dl_with_display_orig =
+		    (id (*)(id, SEL, id, id, SEL))method_setImplementation(d, (IMP)rw_dl_with_display);
+	if (s)
+		rw_dl_screen_made_orig =
+		    (id (*)(id, SEL, id, SEL))method_setImplementation(s, (IMP)rw_dl_screen_made);
+	m2m_log('I', "DLINK", "OneiOS display links: hooked (made %d fps 1 range 1)\n", makers);
+}
+
 /* The constant-values object a function was made with, however Metal kept it. */
 static id
 rw_fc_values_of(id function, const char **how)
