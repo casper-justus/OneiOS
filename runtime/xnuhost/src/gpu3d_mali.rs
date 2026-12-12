@@ -415,10 +415,15 @@ impl Mali {
         // every BO over the floor for the rest of the session (backboardd's 9031680-byte render target
         // "needs 3 udmabufs" and CA aborted on the refusal). Try the full chunk here, halving locally
         // per import on ENOMEM instead of poisoning the process limit.
-        let (_, max_runs) = crate::gpu3d::udmabuf_limits();
         // One chunk for the whole BO where the kernel allows it (size_limit_mb raised to
         // 256 at session start; MEM_IMPORT takes 128 MiB in one import, measured): a single
-        // import needs no adjacency story. Halving below only on ENOMEM.
+        // import needs no adjacency story. The run limit is this BO's own entry count, not the
+        // cached kernel default: at the cached 1024 a fragmented BO split into chunks whose
+        // cookie mmaps do not land adjacent (measured on backboardd's workspace BO: chunk at
+        // 0x72a0c00000 under a previous chunk at 0x72abc00000), and every submit naming it was
+        // refused ENOMEM for the rest of the session. The kernel's raised list_limit (1M runs,
+        // raise_udmabuf_list_limit) is the real bound. Halving below only on ENOMEM.
+        let max_runs = entries.len().min(1 << 20) as u32;
         let mut max_bytes = 256u64 << 20;
         loop {
             match crate::gpu3d::udmabufs_at(self.ram_fd, self.ram_phys, self.ram_size, entries, max_bytes, max_runs) {
@@ -507,7 +512,7 @@ impl Mali {
                     if gpu_va + size != pv {
                         err!(
                             self,
-                            "gpu: mali: BO chunk at GPU VA {gpu_va:#x} is not adjacent below the previous chunk ({pv:#x}); refused"
+                            "gpu: mali: BO chunk of {size} bytes at GPU VA {gpu_va:#x} is not adjacent below the previous chunk ({pv:#x}); refused"
                         );
                         parts.push(ObjPart { cookie, same_va, map_ptr, size, chunk: Some(chunk) });
                         self.free_parts(fd, parts);
@@ -543,7 +548,11 @@ impl Mali {
                 off += p.size;
             }
             if bad {
-                err!(self, "gpu: mali: BO chunks do not form one adjacent range from {base_va:#x}; refused");
+                err!(
+                    self,
+                    "gpu: mali: BO of {total} bytes in {} chunks does not form one adjacent range from {base_va:#x}; refused",
+                    parts.len()
+                );
                 self.free_parts(fd, parts);
                 return Err(Errno(libc::ENOMEM));
             }
