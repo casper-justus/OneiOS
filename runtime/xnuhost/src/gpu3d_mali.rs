@@ -644,6 +644,11 @@ impl Mali {
                     return Err(refuse("context already has a shmem"));
                 }
                 let off = st.pool.alloc(size).ok_or(Errno(libc::ENOMEM))?;
+                // The shmem header the guest reads first: seqno (0) and rsp_mem_offset (8,
+                // responses start there). Zero would make the guest refuse the device
+                // ("the host set no response area in the shmem").
+                self.pool_write(off, &0u32.to_le_bytes());
+                self.pool_write(off + 4, &(SHMEM_SIZE as u32).to_le_bytes());
                 c.shmem = Some((res, off, size));
                 st.res
                     .insert(res, Res { kind: Kind::Shmem { off, size }, first_addr: self.pool_pa + off, exec: false });
