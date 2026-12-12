@@ -318,14 +318,43 @@ fn probe_imports(log: LogFn) {
             Err(e) => log(1, &format!("gpu: self-test: probe: udmabuf {mib} MiB: errno {}", e.0)),
         }
     }
-    // Fragmented like a guest BO's entries: 128 MiB as 8192 disjoint 16 KiB runs
-    // (stride 32 KiB: contiguous runs would join into one inside udmabufs_at).
-    let frag: Vec<Entry> = (0..8192u64).map(|i| Entry::new(i * 32768, 16384)).collect();
-    match crate::gpu3d::udmabufs_at(fd.as_raw_fd(), 0, total, &frag, 128 << 20, 8192) {
-        Ok(chunks) => {
-            log(1, &format!("gpu: self-test: probe: udmabuf fragmented 128 MiB ok ({} chunks)", chunks.len()))
+    // Fragmented like a guest BO's entries (disjoint runs: contiguous ones would join
+    // into a single run inside udmabufs_at). Sweep the run count: with list_limit
+    // raised to 1M the kernel still refused 8192 runs of 16 KiB with ENOMEM
+    // (measured), so the effective create_list bound is lower and names the chunk
+    // shape a fragmented BO must take. Page-sized runs mirror a guest BO whose
+    // iovecs are single pages.
+    for (runs, run_bytes, stride) in [
+        (256u64, 16384u64, 32768u64),
+        (512, 16384, 32768),
+        (1024, 16384, 32768),
+        (2048, 16384, 32768),
+        (4096, 16384, 32768),
+        (8192, 16384, 32768),
+        (4096, 4096, 8192),
+        (16384, 4096, 8192),
+        (32768, 4096, 8192),
+    ] {
+        let frag: Vec<Entry> = (0..runs).map(|i| Entry::new(i * stride, run_bytes as u32)).collect();
+        let bytes = runs * run_bytes;
+        match crate::gpu3d::udmabufs_at(fd.as_raw_fd(), 0, total, &frag, bytes, runs as u32) {
+            Ok(chunks) => log(
+                1,
+                &format!(
+                    "gpu: self-test: probe: udmabuf fragmented {runs} runs x {} KiB ok ({} chunks)",
+                    run_bytes >> 10,
+                    chunks.len()
+                ),
+            ),
+            Err(e) => log(
+                1,
+                &format!(
+                    "gpu: self-test: probe: udmabuf fragmented {runs} runs x {} KiB: errno {}",
+                    run_bytes >> 10,
+                    e.0
+                ),
+            ),
         }
-        Err(e) => log(1, &format!("gpu: self-test: probe: udmabuf fragmented 128 MiB: errno {}", e.0)),
     }
     let Ok(node) = super::open_node() else {
         log(1, "gpu: self-test: probe: open_node failed");
@@ -378,8 +407,9 @@ fn probe_imports(log: LogFn) {
         log(
             1,
             &format!(
-                "gpu: self-test: probe: import {mib} MiB at {off}: cookie {cookie:#x} va {va:#x} flags_out {:#x}",
-                mi.out_flags()
+                "gpu: self-test: probe: import {mib} MiB at {off}: cookie {cookie:#x} va {va:#x} flags_out {:#x} va_pages {}",
+                mi.out_flags(),
+                mi.out_va_pages()
             ),
         );
         imported.push((cookie, if p == libc::MAP_FAILED { 0 } else { p as usize }, bytes, chunk));
