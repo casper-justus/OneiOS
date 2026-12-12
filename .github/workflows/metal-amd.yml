@@ -82,7 +82,7 @@ jobs:
           git -C wd/mesa checkout -q cecc0e9
           for p in userland/metal-amd/patches/mesa/*.patch; do
             case "$p" in *5010-*) continue;; esac
-            git -C wd/mesa apply "$p"
+            git -C wd/mesa apply "$PWD/$p"
             echo "applied $(basename "$p")"
           done
           mkdir -p wd/mesa/src/compiler/air
