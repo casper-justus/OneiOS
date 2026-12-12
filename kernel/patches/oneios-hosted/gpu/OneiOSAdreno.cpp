@@ -134,15 +134,17 @@ extern volatile uint32_t oneios_gpu3d_context_type;            // OneiOSGpu.cpp
 static uint32_t acceleratorKind(void)
 {
     if (oneios_gpu_accelerator_decided) return oneios_gpu_accelerator;
-    int metal = -1, amd = -1;
+    int metal = -1, amd = -1, mali = -1;
     uint32_t value = 0;
     if (PE_parse_boot_argn("oneios-gpu-metal", &value, sizeof value) || PE_parse_boot_argn("droidvm-gpu-metal", &value, sizeof value))
         metal = value != 0;
     value = 0;
     if (PE_parse_boot_argn("oneios-gpu-amd", &value, sizeof value)) amd = value != 0;
+    value = 0;
+    if (PE_parse_boot_argn("oneios-gpu-mali", &value, sizeof value)) mali = value != 0;
     unsigned why = 0;
-    const unsigned kind = oneios_gpu_accelerator_choice(oneios_gpu3d_state, oneios_gpu3d_context_type, metal, amd, &why);
-    if (kind == ONEIOS_ACCEL_RADEON && !PE_parse_boot_argn("oneios-gpu-amd-cpu", gCpuList, int(sizeof gCpuList - 1)))
+    const unsigned kind = oneios_gpu_accelerator_choice(oneios_gpu3d_state, oneios_gpu3d_context_type, metal, amd, mali, &why);
+    if ((kind == ONEIOS_ACCEL_RADEON || kind == ONEIOS_ACCEL_PANFROST) && !PE_parse_boot_argn("oneios-gpu-amd-cpu", gCpuList, int(sizeof gCpuList - 1)))
         strlcpy(gCpuList, ONEIOS_GPU_AMD_CPU_DEFAULT, sizeof gCpuList);
     value = 0;
     if (kind == ONEIOS_ACCEL_RADEON && PE_parse_boot_argn("oneios-gpu-amd-gl", &value, sizeof value)) gGl = value != 0;
@@ -174,24 +176,26 @@ bool oneios_gpu_discovery_hidden_here(void);
 void oneios_gpu_context_made(uint32_t context, uint32_t capset);
 }
 static bool radeon(void) {return oneios_gpu_accelerator_decided && oneios_gpu_accelerator == ONEIOS_ACCEL_RADEON;}
+static bool panfrost(void) {return oneios_gpu_accelerator_decided && oneios_gpu_accelerator == ONEIOS_ACCEL_PANFROST;}
 // MetalPluginName and MetalPluginClassName (K3, docs/a56-gpu.md): Metal loads /System/Library/Extensions/<name>.bundle
 // (0031's union shows the Data seed's folder there) and makes the device with [[class alloc] initWithAcceleratorPort:].
-const char *oneios_gpu_metal_plugin(void) {return radeon() ? "OneiOSRadeonMetal" : "NativeAdrenoMetal";}
-const char *oneios_gpu_metal_class(void) {return radeon() ? "OneiOSRadeonMetalDevice" : "NativeAdrenoMetalDevice";}
+const char *oneios_gpu_metal_plugin(void) {return (radeon() || panfrost()) ? "OneiOSRadeonMetal" : "NativeAdrenoMetal";}
+const char *oneios_gpu_metal_class(void) {return (radeon() || panfrost()) ? "OneiOSRadeonMetalDevice" : "NativeAdrenoMetalDevice";}
 // IOGLESBundleName (OneiOSGpuChoice.h oneios_gpu_gles_bundle_for): OneiOSRadeonGL on the A56's accelerator with
 // oneios-gpu-amd-gl=1, else AppleMetalGLRenderer as before.
-const char *oneios_gpu_gles_bundle(void) {return oneios_gpu_gles_bundle_for(radeon() ? ONEIOS_ACCEL_RADEON : ONEIOS_ACCEL_ADRENO, gGl);}
+const char *oneios_gpu_gles_bundle(void) {return oneios_gpu_gles_bundle_for(oneios_gpu_accelerator_decided ? oneios_gpu_accelerator : ONEIOS_ACCEL_ADRENO, gGl);}
 // One property more on the A56's, for the plug-in and for ioreg: the host's DRM driver.
 void oneios_gpu_accelerator_properties(IOService *accelerator)
 {
-    if (radeon() && accelerator) accelerator->setProperty("OneiOSDrmContext", "amdgpu");
+    if (accelerator && radeon()) accelerator->setProperty("OneiOSDrmContext", "amdgpu");
+    if (accelerator && panfrost()) accelerator->setProperty("OneiOSDrmContext", "panfrost");
 }
 // The A56's accelerator serves open type 0x4149 (the virtgpu methods) and the plug-in's progress markers alone: no
 // NativeAdreno GPU core (0x4147, KGSL-shaped, unattached here), no display hand-off (0x4148), no IOGPU device (type 1,
 // iOS 16.5's stock Metal: NativeAdreno refuses it too). The first 16 refusals of a boot are logged.
 bool oneios_gpu_open_refused(uint32_t type)
 {
-    if (!radeon() || oneios_gpu_radeon_open_allowed(type)) return false;
+    if (!(radeon() || panfrost()) || oneios_gpu_radeon_open_allowed(type)) return false;
     static volatile uint32_t refused;
     if (OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&refused)) < 16) {
         char name[33] = {};
@@ -215,12 +219,12 @@ static bool cpuProcess(char (&name)[33])
 bool oneios_gpu_discovery_hidden_here(void)
 {
     char name[33];
-    return radeon() && cpuProcess(name);
+    return (radeon() || panfrost()) && cpuProcess(name);
 }
 bool oneios_gpu_discovery_hidden(const char *key)
 {
     char name[33];
-    if (!radeon() || !oneios_gpu_cpu_hides(key, gGl) || !cpuProcess(name)) return false;
+    if (!(radeon() || panfrost()) || !oneios_gpu_cpu_hides(key, gGl) || !cpuProcess(name)) return false;
     static volatile SInt32 seen[32];
     const int pid = proc_selfpid();
     for (auto &slot : seen) {
@@ -239,7 +243,7 @@ bool oneios_gpu_discovery_hidden(const char *key)
 void oneios_gpu_context_made(uint32_t context, uint32_t capset)
 {
     static volatile uint32_t made;
-    if (!radeon() || OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&made)) >= 32) return;
+    if (!(radeon() || panfrost()) || OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&made)) >= 32) return;
     char name[33] = {};
     proc_selfname(name, sizeof name);
     IOLog("oneios-gpu-amd: %s[%d] DRM context %u on capset %u (the host's context type %u, AMDGPU)\n", name, proc_selfpid(), context,
@@ -1251,6 +1255,9 @@ void oneios_adreno_start(void)
         else if (oneios_gpu_accelerator_why == ONEIOS_WHY_AMD_NOT_AMDGPU)
             IOLog("oneios-gpu-amd: no Metal accelerator: oneios-gpu-amd=1, but gpu state %u and DRM context type %u (the A56's needs "
                   "3D with an AMDGPU capset; never the Adreno one with oneios-gpu-amd=1)\n", oneios_gpu3d_state, oneios_gpu3d_context_type);
+        else if (oneios_gpu_accelerator_why == ONEIOS_WHY_MALI_NOT_PANFROST)
+            IOLog("oneios-gpu-mali: no Metal accelerator: oneios-gpu-mali=1, but gpu state %u and DRM context type %u (the A17's needs "
+                  "3D with a PANFROST capset; never the Adreno one with oneios-gpu-mali=1)\n", oneios_gpu3d_state, oneios_gpu3d_context_type);
         else
             IOLog("oneios-adreno: no Metal accelerator (gpu state %u; oneios-gpu-metal=1 publishes it anyway)\n", oneios_gpu3d_state);
         // The report thread all the same: its oneios-cpu lines are the only per-process CPU figures of a boot, and a
@@ -1260,11 +1267,12 @@ void oneios_adreno_start(void)
         return;
     }
     oneios_adreno_stage = 2;
-    if (radeon())
-        IOLog("oneios-gpu-amd: the A56 accelerator: AGXAccelerator, MetalPluginName %s, MetalPluginClassName %s, open type %#x alone "
-              "(DRM context type %u); IOGLESBundleName %s; kept off Metal: %s%s\n", oneios_gpu_metal_plugin(),
-              oneios_gpu_metal_class(), DROIDVM_VIRTGPU_OPEN_TYPE, oneios_gpu3d_context_type, oneios_gpu_gles_bundle(),
-              gCpuList[0] ? gCpuList : "(none)", gGl > 0 ? " (on OpenGL ES, oneios-gpu-amd-gl=1)" : " (CPU composition)");
+    if (radeon() || panfrost())
+        IOLog("oneios-gpu: the %s accelerator: AGXAccelerator, MetalPluginName %s, MetalPluginClassName %s, open type %#x alone "
+              "(DRM context type %u); IOGLESBundleName %s; kept off Metal: %s%s\n", panfrost() ? "A17 Mali" : "A56",
+              oneios_gpu_metal_plugin(), oneios_gpu_metal_class(), DROIDVM_VIRTGPU_OPEN_TYPE, oneios_gpu3d_context_type,
+              oneios_gpu_gles_bundle(), gCpuList[0] ? gCpuList : "(none)",
+              panfrost() ? "" : gGl > 0 ? " (on OpenGL ES, oneios-gpu-amd-gl=1)" : " (CPU composition)");
     sheng_gpu_power_probe();
     uint32_t test = 0;
     PE_parse_boot_argn("oneios-adreno-selftest", &test, sizeof test);

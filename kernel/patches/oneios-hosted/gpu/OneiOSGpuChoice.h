@@ -5,7 +5,8 @@
 //
 // The host's DRM native context (capset 6, struct virgl_renderer_capset_drm) names its driver in context_type:
 // 1 MSM (the Adreno: xnuhost's drm2kgsl on KGSL, the S24 Ultra), 2 AMDGPU (the Galaxy A56's Xclipse 540: xnuhost's
-// amdgpu renderer). OneiOSGpu.cpp reads it at the start when the host offers 3D (0: not read).
+// amdgpu renderer), 5 PANFROST (the Galaxy A17's Mali-G57: xnuhost's Mali renderer over kbase, docs/a175f.md).
+// OneiOSGpu.cpp reads it at the start when the host offers 3D (0: not read).
 //
 //   ADRENO  NativeAdreno's AGXAccelerator, MetalPluginName NativeAdrenoMetal (Turnip over msm): what every boot had
 //           before. Rule unchanged on an MSM capset (or one not read) and without oneios-gpu-amd=1: published when the
@@ -16,6 +17,10 @@
 //           when, it picks its amdgpu renderer: K5) and an AMDGPU capset. oneios-gpu-metal does not apply to it: that
 //           word is against the Adreno accelerator (iOS 16.5's stock Metal opens it as an IOGPU device, type 1, which
 //           NativeAdreno refuses; roottweak writes =0 into every 20F66 image's xnuhost.conf, which the A56 keeps).
+//   PANFROST the same AGXAccelerator class and user client with MetalPluginName OneiOSRadeonMetal (the plug-in's
+//           Panfrost screen serves it, docs/a175f.md), serving open type 0x4149 alone. Only with
+//           oneios-gpu-mali=1 (xnuhost adds it when, and only when, it picks its Mali renderer) and a PANFROST
+//           capset.
 //   NONE    nothing published.
 // Never ADRENO on a capset whose context type is read and is not MSM (whatever oneios-gpu-metal says): Turnip asks
 // capset 6 for an msm context and fails there, and on iOS 16.5 the published accelerator handed backboardd a Metal
@@ -27,8 +32,9 @@ enum {
     ONEIOS_DRM_CONTEXT_UNKNOWN = 0,   // not read (no 3D, no DRM capset, or the query failed)
     ONEIOS_DRM_CONTEXT_MSM = 1,       // VIRTGPU_DRM_CONTEXT_MSM
     ONEIOS_DRM_CONTEXT_AMDGPU = 2,    // VIRTGPU_DRM_CONTEXT_AMDGPU
+    ONEIOS_DRM_CONTEXT_PANFROST = 5,  // VIRTGPU_DRM_CONTEXT_PANFROST
 };
-enum { ONEIOS_ACCEL_NONE = 0, ONEIOS_ACCEL_ADRENO = 1, ONEIOS_ACCEL_RADEON = 2 };
+enum { ONEIOS_ACCEL_NONE = 0, ONEIOS_ACCEL_ADRENO = 1, ONEIOS_ACCEL_RADEON = 2, ONEIOS_ACCEL_PANFROST = 3 };
 // Why (for the start's log line).
 enum {
     ONEIOS_WHY_3D = 0,               // ADRENO: the host offers 3D (MSM capset or not read)
@@ -37,16 +43,23 @@ enum {
     ONEIOS_WHY_NOT_MSM,              // NONE: the capset's context type is not MSM and there is no oneios-gpu-amd=1
     ONEIOS_WHY_AMD,                  // RADEON: oneios-gpu-amd=1 and an AMDGPU capset
     ONEIOS_WHY_AMD_NOT_AMDGPU,       // NONE: oneios-gpu-amd=1 but no 3D or a capset that is not AMDGPU
+    ONEIOS_WHY_MALI,                 // PANFROST: oneios-gpu-mali=1 and a PANFROST capset
+    ONEIOS_WHY_MALI_NOT_PANFROST,    // NONE: oneios-gpu-mali=1 but no 3D or a capset that is not PANFROST
 };
 
 // gpu_state: oneios_gpu3d_state (3: the 3D device is there). context_type: the capset's, 0 not read. metal: the value
 // of oneios-gpu-metal (else droidvm-gpu-metal), -1 when neither is given. amd: the value of oneios-gpu-amd, -1 when
-// not given (0 is the same as not given).
-static inline unsigned oneios_gpu_accelerator_choice(unsigned gpu_state, unsigned context_type, int metal, int amd, unsigned *why)
+// not given (0 is the same as not given). mali: the value of oneios-gpu-mali, likewise.
+static inline unsigned oneios_gpu_accelerator_choice(unsigned gpu_state, unsigned context_type, int metal, int amd, int mali,
+                                                     unsigned *why)
 {
     unsigned w;
     unsigned kind;
-    if (amd > 0) {
+    if (mali > 0) {
+        const int panfrost = gpu_state == 3 && context_type == ONEIOS_DRM_CONTEXT_PANFROST;
+        kind = panfrost ? ONEIOS_ACCEL_PANFROST : ONEIOS_ACCEL_NONE;
+        w = panfrost ? ONEIOS_WHY_MALI : ONEIOS_WHY_MALI_NOT_PANFROST;
+    } else if (amd > 0) {
         const int amdgpu = gpu_state == 3 && context_type == ONEIOS_DRM_CONTEXT_AMDGPU;
         kind = amdgpu ? ONEIOS_ACCEL_RADEON : ONEIOS_ACCEL_NONE;
         w = amdgpu ? ONEIOS_WHY_AMD : ONEIOS_WHY_AMD_NOT_AMDGPU;
@@ -140,7 +153,7 @@ static inline int oneios_gpu_cpu_hides(const char *key, int gl)
     return 1;
 }
 
-// The RADEON accelerator's open types: 0x4149 (DROIDVM_VIRTGPU_OPEN_TYPE: the virtgpu methods, one DRM context a
+// The RADEON and PANFROST accelerators' open types: 0x4149 (DROIDVM_VIRTGPU_OPEN_TYPE: the virtgpu methods, one DRM context a
 // connection) and NativeAdreno's progress markers 0x4147xxxx (xxxx nonzero: no connection is made; the plug-in's text
 // rows, oneios-gpu-text). Every other type is refused: 0x4147 (NativeAdreno's GPU core, KGSL-shaped), 0x4148 (the
 // display hand-off), 1 (iOS's IOGPU device client), anything else.

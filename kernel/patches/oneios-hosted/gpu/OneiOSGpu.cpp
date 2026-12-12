@@ -101,7 +101,7 @@ void oneios_gpu3d_start(void)
     if (oneios_gpu3d_context_type != 1)
         IOLog("oneios-gpu: DRM capset (%u bytes) context type %u (%s): %s\n", capsetBytes, oneios_gpu3d_context_type,
               oneios_gpu3d_context_type == 2 ? "AMDGPU" : oneios_gpu3d_context_type ? "not MSM" : "not read",
-              oneios_gpu3d_context_type ? "no Adreno accelerator; the A56's with oneios-gpu-amd=1 on AMDGPU"
+              oneios_gpu3d_context_type ? "no Adreno accelerator; RADEON's with oneios-gpu-amd=1 on AMDGPU or oneios-gpu-mali=1 on PANFROST"
                                         : "the accelerator's rule as before");
     DroidVMVirtioGpu::selftest3D();                  // only with vgpu-selftest=1
     if (droidvm_virtgpu_selftest[0])

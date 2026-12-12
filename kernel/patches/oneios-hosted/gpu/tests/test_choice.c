@@ -30,34 +30,49 @@ int main(void)
     for (unsigned state = 0; state <= 3; ++state)
         for (int metal = -1; metal <= 1; ++metal)
             for (int amd = -1; amd <= 0; ++amd) {
-                CHECK(oneios_gpu_accelerator_choice(state, ONEIOS_DRM_CONTEXT_MSM, metal, amd, &why) == before(state, metal));
-                CHECK(oneios_gpu_accelerator_choice(state, ONEIOS_DRM_CONTEXT_UNKNOWN, metal, amd, &why) == before(state, metal));
+                CHECK(oneios_gpu_accelerator_choice(state, ONEIOS_DRM_CONTEXT_MSM, metal, amd, -1, &why) == before(state, metal));
+                CHECK(oneios_gpu_accelerator_choice(state, ONEIOS_DRM_CONTEXT_UNKNOWN, metal, amd, -1, &why) == before(state, metal));
                 // Not offering 3D, the capset is never read; were it, a non-MSM one changes nothing below state 3.
-                if (state != 3) CHECK(oneios_gpu_accelerator_choice(state, ONEIOS_DRM_CONTEXT_AMDGPU, metal, amd, &why) == before(state, metal));
+                if (state != 3) CHECK(oneios_gpu_accelerator_choice(state, ONEIOS_DRM_CONTEXT_AMDGPU, metal, amd, -1, &why) == before(state, metal));
             }
-    CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_MSM, -1, -1, &why) == ONEIOS_ACCEL_ADRENO && why == ONEIOS_WHY_3D);
-    CHECK(oneios_gpu_accelerator_choice(2, ONEIOS_DRM_CONTEXT_UNKNOWN, 1, -1, &why) == ONEIOS_ACCEL_ADRENO && why == ONEIOS_WHY_METAL_ARG);
-    CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_MSM, 0, -1, &why) == ONEIOS_ACCEL_NONE && why == ONEIOS_WHY_METAL_ARG);
-    CHECK(oneios_gpu_accelerator_choice(2, ONEIOS_DRM_CONTEXT_UNKNOWN, -1, -1, &why) == ONEIOS_ACCEL_NONE && why == ONEIOS_WHY_NO_3D);
+    CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_MSM, -1, -1, -1, &why) == ONEIOS_ACCEL_ADRENO && why == ONEIOS_WHY_3D);
+    CHECK(oneios_gpu_accelerator_choice(2, ONEIOS_DRM_CONTEXT_UNKNOWN, 1, -1, -1, &why) == ONEIOS_ACCEL_ADRENO && why == ONEIOS_WHY_METAL_ARG);
+    CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_MSM, 0, -1, -1, &why) == ONEIOS_ACCEL_NONE && why == ONEIOS_WHY_METAL_ARG);
+    CHECK(oneios_gpu_accelerator_choice(2, ONEIOS_DRM_CONTEXT_UNKNOWN, -1, -1, -1, &why) == ONEIOS_ACCEL_NONE && why == ONEIOS_WHY_NO_3D);
 
     // An AMDGPU capset (or any other that is not MSM) without oneios-gpu-amd=1: nothing, whatever oneios-gpu-metal says.
     for (int metal = -1; metal <= 1; ++metal)
         for (int amd = -1; amd <= 0; ++amd) {
-            CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_AMDGPU, metal, amd, &why) == ONEIOS_ACCEL_NONE);
+            CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_AMDGPU, metal, amd, -1, &why) == ONEIOS_ACCEL_NONE);
             CHECK(why == ONEIOS_WHY_NOT_MSM);
-            CHECK(oneios_gpu_accelerator_choice(3, 3, metal, amd, &why) == ONEIOS_ACCEL_NONE);
+            CHECK(oneios_gpu_accelerator_choice(3, 3, metal, amd, -1, &why) == ONEIOS_ACCEL_NONE);
         }
 
     // oneios-gpu-amd=1: the A56 accelerator on an AMDGPU capset, with 20F66's oneios-gpu-metal=0 too; never Adreno.
     for (int metal = -1; metal <= 1; ++metal) {
-        CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_AMDGPU, metal, 1, &why) == ONEIOS_ACCEL_RADEON && why == ONEIOS_WHY_AMD);
-        CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_MSM, metal, 1, &why) == ONEIOS_ACCEL_NONE && why == ONEIOS_WHY_AMD_NOT_AMDGPU);
-        CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_UNKNOWN, metal, 1, &why) == ONEIOS_ACCEL_NONE);
+        CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_AMDGPU, metal, 1, -1, &why) == ONEIOS_ACCEL_RADEON && why == ONEIOS_WHY_AMD);
+        CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_MSM, metal, 1, -1, &why) == ONEIOS_ACCEL_NONE && why == ONEIOS_WHY_AMD_NOT_AMDGPU);
+        CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_UNKNOWN, metal, 1, -1, &why) == ONEIOS_ACCEL_NONE);
         for (unsigned state = 0; state < 3; ++state)
-            CHECK(oneios_gpu_accelerator_choice(state, ONEIOS_DRM_CONTEXT_AMDGPU, metal, 1, &why) == ONEIOS_ACCEL_NONE &&
+            CHECK(oneios_gpu_accelerator_choice(state, ONEIOS_DRM_CONTEXT_AMDGPU, metal, 1, -1, &why) == ONEIOS_ACCEL_NONE &&
                   why == ONEIOS_WHY_AMD_NOT_AMDGPU);
     }
-    CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_AMDGPU, -1, 1, 0) == ONEIOS_ACCEL_RADEON);   // why may be null
+    CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_AMDGPU, -1, 1, -1, 0) == ONEIOS_ACCEL_RADEON);   // why may be null
+
+    // oneios-gpu-mali=1: the A17 accelerator on a PANFROST capset; never Adreno, never RADEON. Without it, a
+    // PANFROST capset is just another non-MSM capset (nothing), whatever oneios-gpu-metal says.
+    for (int metal = -1; metal <= 1; ++metal) {
+        CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_PANFROST, metal, -1, 1, &why) == ONEIOS_ACCEL_PANFROST && why == ONEIOS_WHY_MALI);
+        CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_MSM, metal, -1, 1, &why) == ONEIOS_ACCEL_NONE && why == ONEIOS_WHY_MALI_NOT_PANFROST);
+        CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_UNKNOWN, metal, -1, 1, &why) == ONEIOS_ACCEL_NONE);
+        for (unsigned state = 0; state < 3; ++state)
+            CHECK(oneios_gpu_accelerator_choice(state, ONEIOS_DRM_CONTEXT_PANFROST, metal, -1, 1, &why) == ONEIOS_ACCEL_NONE &&
+                  why == ONEIOS_WHY_MALI_NOT_PANFROST);
+        CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_PANFROST, metal, -1, -1, &why) == ONEIOS_ACCEL_NONE && why == ONEIOS_WHY_NOT_MSM);
+        CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_PANFROST, metal, -1, 0, &why) == ONEIOS_ACCEL_NONE);
+    }
+    CHECK(oneios_gpu_accelerator_choice(3, ONEIOS_DRM_CONTEXT_PANFROST, -1, -1, 1, 0) == ONEIOS_ACCEL_PANFROST);   // why may be null
+    CHECK(!strcmp(oneios_gpu_gles_bundle_for(ONEIOS_ACCEL_PANFROST, 1), "AppleMetalGLRenderer"));   // never the GL bundle's
 
     // The CPU-composition list.
     const char *list = ONEIOS_GPU_AMD_CPU_DEFAULT;
