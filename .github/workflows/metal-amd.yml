@@ -89,7 +89,7 @@ jobs:
           cp userland/metal-amd/air/*.c userland/metal-amd/air/*.h userland/metal-amd/air/meson.build wd/mesa/src/compiler/air/
           awk '/^diff --git a\/meson.options/,/^diff --git a\/src\/compiler\/air\/air_to_nir.c/' \
             userland/metal-amd/patches/mesa/5010-air-panfrost-screen.patch | sed '$d' > wd/options.patch
-          git -C wd/mesa apply wd/options.patch
+          git -C wd/mesa apply "$PWD/wd/options.patch"
           grep -c "panfrost" wd/mesa/meson.options
       - name: libdrm headers (the Mesa wrap's pin)
         run: |
