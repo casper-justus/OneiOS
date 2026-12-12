@@ -422,6 +422,15 @@ impl Mali {
             match crate::gpu3d::udmabufs_at(self.ram_fd, self.ram_phys, self.ram_size, entries, max_bytes, max_runs) {
                 Ok(chunks) => return Ok(Pages::Udma(chunks)),
                 Err(Errno(libc::ENOMEM)) if max_bytes > (4 << 20) => {
+                    // Named because the shape matters: at 16 MiB chunks the cookie
+                    // mmaps land hundreds of MiB apart and adjacency refuses every
+                    // submit naming the BO (measured, boot16 on the SM-A175F).
+                    err!(
+                        self,
+                        "gpu: mali: udmabufs_at ENOMEM at {} MiB chunks for {} entries; halving",
+                        max_bytes >> 20,
+                        entries.len()
+                    );
                     max_bytes = ((max_bytes / 2) & !0xfff).max(4 << 20);
                 }
                 Err(e) => return Err(e),
