@@ -30,14 +30,14 @@ jobs:
           sudo add-apt-repository -y universe
           sudo apt-get update -qq
           apt-cache policy libdispatch-dev | head -4
-          sudo apt-get install -y -qq ninja-build bison flex llvm cmake autoconf automake libtool pkg-config
+          sudo apt-get install -y -qq ninja-build bison flex llvm clang cmake autoconf automake libtool pkg-config
           python3 -m pip install --user meson mako pyyaml
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: libdispatch from source (ld64's tapi needs it; noble has no package)
         run: |
           set -euo pipefail
           git clone -q --depth 1 https://github.com/swiftlang/swift-corelibs-libdispatch.git wd-libdispatch
-          cmake -S wd-libdispatch -B wd-libdispatch/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local >/dev/null
+          CC=clang CXX=clang++ cmake -S wd-libdispatch -B wd-libdispatch/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local >/dev/null
           cmake --build wd-libdispatch/build -j "$(nproc)" >/dev/null
           sudo cmake --install wd-libdispatch/build >/dev/null
           ls /usr/local/include/dispatch/dispatch.h /usr/local/lib/libdispatch.so
