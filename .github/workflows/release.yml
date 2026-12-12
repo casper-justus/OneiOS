@@ -42,8 +42,10 @@ permissions:
   contents: read
 concurrency:
   group: build-${{ github.event_name }}-${{ github.ref }}
-  # Builds of a branch or a pull request give way to a newer push; a release never does.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+  # Pull-request builds give way to a newer push; pushes to main queue instead of
+  # cancelling, so every pushed commit eventually yields a completed run with a
+  # downloadable runtime artifact (plug-and-play phone testing: gh run download).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   plan:
     runs-on: ubuntu-24.04

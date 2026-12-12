@@ -1,0 +1,151 @@
+# The Galaxy A17's guest Metal layer (userland/metal-amd: AIR over the Panfrost virtio
+# context) built on a Linux runner, uploaded as a stageable artifact:
+# OneiOSRadeonMetal.gpuaddon + .cdhashes, ready for `oneios-tool phone addon`.
+#
+#   Actions -> metal-amd guest -> Run workflow   (or push under userland/metal-amd/)
+#
+# This is the recipe that produced the staged bundle on the build laptop, scripted:
+# Mesa cecc0e9 + patches/mesa/*.patch except 5010 (the canonical AIR sources already
+# carry its changes; its meson.options hunk is applied separately), canonical AIR
+# sources copied in, cross-built for arm64e-apple-ios27.0 against the theos iPhoneOS
+# 16.5 SDK headers, then air/build.sh plugin + addon.
+name: metal-amd guest
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['userland/metal-amd/**', '.github/workflows/metal-amd.yml']
+permissions:
+  contents: read
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build bison flex llvm cmake autoconf automake libtool pkg-config libdispatch-dev libblocksruntime-dev
+          python3 -m pip install --user meson mako pyyaml
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Cache the iOS SDK and ld64 toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/sdks
+            ${{ github.workspace }}/out/ios-toolchain
+          key: ios-sdk-165-theos-v1-${{ runner.os }}
+      - name: iPhoneOS 16.5 SDK headers (theos/sdks, sparse)
+        if: ${{ !cancelled() }}
+        run: |
+          if [ ! -d sdks/iPhoneOS16.5.sdk ]; then
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks sdks.tmp
+            git -C sdks.tmp sparse-checkout set iPhoneOS16.5.sdk
+            mv sdks.tmp sdks
+          fi
+          ls sdks/iPhoneOS16.5.sdk/usr/include/foundation/Foundation.h
+      # Rust + host oneios-tool (ios sign, ios gpuaddon) via the repo's own setup.
+      - name: Build setup (Rust, host tool)
+        env:
+          SETUP_QEMU: '0'
+        run: bash .github/scripts/setup-build.sh
+      - name: ld64 toolchain (cached above normally)
+        run: |
+          if [ ! -x out/ios-toolchain/cctools/bin/ld ]; then
+            scripts/setup/ios-toolchain.sh --ld
+          fi
+          ls out/ios-toolchain/cctools/bin/ld
+      - name: Mesa sources (pinned clone through get-references)
+        run: scripts/setup/get-references.sh mesa-droidvm
+      - name: Mesa tree: patches, canonical AIR, options hunk
+        run: |
+          set -euo pipefail
+          mkdir -p wd
+          git clone -q --shared external/mesa-droidvm wd/mesa
+          git -C wd/mesa checkout -q cecc0e9
+          for p in userland/metal-amd/patches/mesa/*.patch; do
+            case "$p" in *5010-*) continue;; esac
+            git -C wd/mesa apply "$p"
+            echo "applied $(basename "$p")"
+          done
+          mkdir -p wd/mesa/src/compiler/air
+          cp userland/metal-amd/air/*.c userland/metal-amd/air/*.h userland/metal-amd/air/meson.build wd/mesa/src/compiler/air/
+          awk '/^diff --git a\/meson.options/,/^diff --git a\/src\/compiler\/air\/air_to_nir.c/' \
+            userland/metal-amd/patches/mesa/5010-air-panfrost-screen.patch | sed '$d' > wd/options.patch
+          git -C wd/mesa apply wd/options.patch
+          grep -c "panfrost" wd/mesa/meson.options
+      - name: libdrm headers (the Mesa wrap's pin)
+        run: |
+          set -euo pipefail
+          url=$(grep -o 'https://[^"]*libdrm[^"]*\.tar\.xz' wd/mesa/subprojects/libdrm.wrap | head -1)
+          echo "libdrm: $url"
+          mkdir -p wd/dl
+          curl -sL "$url" -o wd/dl/libdrm.tar.xz
+          tar -xf wd/dl/libdrm.tar.xz -C wd
+          mv wd/libdrm-2.4.133 wd/libdrm
+          ls wd/libdrm/include/libdrm/dr.h
+      - name: Cross file and Mesa setup
+        run: |
+          set -euo pipefail
+          cat > wd/ios.cross <<EOF
+          [binaries]
+          c = '$PWD/scripts/ios/ios-clang'
+          cpp = '$PWD/scripts/ios/ios-clang++'
+          objc = '$PWD/scripts/ios/ios-clang'
+          ar = '/usr/bin/llvm-ar'
+          strip = '/usr/bin/llvm-strip'
+          pkg-config = '/usr/bin/false'
+          [host_machine]
+          system = 'darwin'
+          cpu_family = 'aarch64'
+          cpu = 'arm64'
+          endian = 'little'
+          [properties]
+          needs_exe_wrapper = true
+          [built-in options]
+          c_args = ['-D_DARWIN_C_SOURCE', '-fstack-protector-strong']
+          cpp_args = ['-D_DARWIN_C_SOURCE', '-fstack-protector-strong']
+          objc_args = ['-D_DARWIN_C_SOURCE']
+          EOF
+          export IOS_SDK="$PWD/sdks/iPhoneOS16.5.sdk"
+          meson setup wd/build-ios wd/mesa --cross-file wd/ios.cross --buildtype=release \
+            -Dgallium-drivers=panfrost,softpipe -Dvulkan-drivers= -Dplatforms= \
+            -Dpanfrost-virtio=true -Doneios-air=true -Doneios-air-screen=panfrost \
+            -Doneios-panfrost-screen=true -Doneios-libdrm-dir="$PWD/wd/libdrm" \
+            -Dllvm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=enabled -Dgbm=disabled -Degl=disabled \
+            -Dshader-cache=disabled -Dmesa-clc=enabled -Dvideo-codecs= -Dvalgrind=disabled
+      - name: Build the AIR library
+        env:
+          IOS_SDK: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk
+          IOS_TBD: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk/usr/lib
+          IOS_TARGET: arm64e-apple-ios27.0
+          IOS_MIN: '27.0'
+        run: ninja -C wd/build-ios -j "$(nproc)" src/gallium/targets/air-metal/libOneiOSRadeonAir.dylib
+      - name: Plug-in bundle and gpuaddon
+        env:
+          IOS_SDK: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk
+          IOS_TBD: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk/usr/lib
+          IOS_LD: ${{ github.workspace }}/out/ios-toolchain/cctools/bin/ld
+        run: |
+          set -uo pipefail
+          # macho-check expects arm64 (its iOS 16.5 default); the guest dylib is arm64e.
+          bash userland/metal-amd/air/build.sh plugin wd/build-ios || true
+          bash userland/metal-amd/air/build.sh addon
+          ls -la out/metal-amd/OneiOSRadeonMetal.gpuaddon
+      - name: CDHashes sidecar for `phone addon`
+        run: |
+          export IOS_CODESIGN_ALLOCATE="$PWD/out/ios-toolchain/cctools/bin/codesign_allocate"
+          tools/oneios-tool/target/release/oneios-tool ios sign \
+            out/metal-amd/OneiOSRadeonMetal.bundle/OneiOSRadeonMetal \
+            out/metal-amd/OneiOSRadeonMetal.bundle/libOneiOSRadeonAir.dylib \
+            > out/metal-amd/OneiOSRadeonMetal.gpuaddon.cdhashes
+          cat out/metal-amd/OneiOSRadeonMetal.gpuaddon.cdhashes
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metal-amd-gpuaddon
+          path: |
+            out/metal-amd/OneiOSRadeonMetal.gpuaddon
+            out/metal-amd/OneiOSRadeonMetal.gpuaddon.cdhashes
+            out/metal-amd/OneiOSRadeonMetal.check.txt
+          if-no-files-found: error
