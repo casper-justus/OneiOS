@@ -30,7 +30,7 @@ jobs:
           sudo add-apt-repository -y universe
           sudo apt-get update -qq
           apt-cache policy libdispatch-dev | head -4
-          sudo apt-get install -y -qq ninja-build bison flex llvm clang cmake autoconf automake libtool pkg-config patchelf
+          sudo apt-get install -y -qq ninja-build bison flex llvm llvm-dev clang cmake autoconf automake libtool pkg-config patchelf
           python3 -m pip install --user meson mako pyyaml
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: libdispatch from source (ld64's tapi needs it; noble has no package)
@@ -101,7 +101,22 @@ jobs:
           tar -xf wd/dl/libdrm.tar.xz -C wd
           mv wd/libdrm-2.4.133 wd/libdrm
           ls wd/libdrm/xf86drm.h wd/libdrm/include/drm/drm.h
+      - name: Host CLC tools (mesa-clc + panfrost_compile for the cross build)
+        run: |
+          set -euo pipefail
+          meson setup wd/clc-build wd/mesa --buildtype=release \
+            -Dgallium-drivers=panfrost -Dvulkan-drivers= -Dplatforms= \
+            -Dllvm=enabled -Dmesa-clc=enabled -Dprecomp-compiler=auto -Dshader-cache=disabled \
+            -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Degl=disabled -Dgbm=disabled -Dglx=disabled -Dtools=
+          ninja -C wd/clc-build -j "$(nproc)" src/compiler/clc/mesa_clc src/panfrost/clc/panfrost_compile
+          ls wd/clc-build/src/compiler/clc/mesa_clc wd/clc-build/src/panfrost/clc/panfrost_compile
       - name: Cross file and Mesa setup
+        env:
+          IOS_SDK: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk
+          IOS_TBD: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk/usr/lib
+          IOS_LD: ${{ github.workspace }}/out/ios-toolchain/cctools/bin/ld
+          IOS_TARGET: arm64e-apple-ios27.0
+          IOS_MIN: '27.0'
         run: |
           set -euo pipefail
           cat > wd/ios.cross <<EOF
@@ -124,20 +139,22 @@ jobs:
           cpp_args = ['-D_DARWIN_C_SOURCE', '-fstack-protector-strong']
           objc_args = ['-D_DARWIN_C_SOURCE']
           EOF
-          export IOS_SDK="$PWD/sdks/iPhoneOS16.5.sdk"
+          export PATH="$PWD/wd/clc-build/src/compiler/clc:$PWD/wd/clc-build/src/compiler/spirv:$PWD/wd/clc-build/src/panfrost/clc:$PATH"
           meson setup wd/build-ios wd/mesa --cross-file wd/ios.cross --buildtype=release \
             -Dgallium-drivers=panfrost,softpipe -Dvulkan-drivers= -Dplatforms= \
             -Dpanfrost-virtio=true -Doneios-air=true -Doneios-air-screen=panfrost \
             -Doneios-panfrost-screen=true -Doneios-libdrm-dir="$PWD/wd/libdrm" \
             -Dllvm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=enabled -Dgbm=disabled -Degl=disabled \
-            -Dshader-cache=disabled -Dmesa-clc=enabled -Dvideo-codecs= -Dvalgrind=disabled
+            -Dshader-cache=disabled -Dmesa-clc=system -Dprecomp-compiler=system -Dvideo-codecs= -Dvalgrind=disabled
       - name: Build the AIR library
         env:
           IOS_SDK: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk
           IOS_TBD: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk/usr/lib
           IOS_TARGET: arm64e-apple-ios27.0
           IOS_MIN: '27.0'
-        run: ninja -C wd/build-ios -j "$(nproc)" src/gallium/targets/air-metal/libOneiOSRadeonAir.dylib
+        run: |
+          export PATH="$PWD/wd/clc-build/src/compiler/clc:$PWD/wd/clc-build/src/compiler/spirv:$PWD/wd/clc-build/src/panfrost/clc:$PATH"
+          ninja -C wd/build-ios -j "$(nproc)" src/gallium/targets/air-metal/libOneiOSRadeonAir.dylib
       - name: Plug-in bundle and gpuaddon
         env:
           IOS_SDK: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk
