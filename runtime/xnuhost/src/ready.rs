@@ -71,11 +71,26 @@ impl ReadyState {
 
     /// The clock: ready once ready-content-wait seconds have passed since the first frame (never before a frame, nor
     /// with a clock behind it).
+    ///
+    /// Frames==0 still starts (and runs out) the clock: `frame_shown` excludes the boot framebuffer, so a guest
+    /// whose compositor only ever scans out that surface (or draws only black through it) never increments
+    /// `frames`, and "never before a frame" then means never — the display helper's first-frame hold (which
+    /// waits on session/ready) deadlocks the display after the first few swaps (measured on the SM-A175F:
+    /// swaps stall at ~4, helper copies 0, until session/ready is touched by hand). The clock therefore runs
+    /// from the first tick when no frame has been counted yet; a counted frame still re-bases it (on_frame
+    /// stamps first_ms when frames==0→1... via its own assignment below when the tick has not set it).
     pub fn on_tick(&mut self, wait_s: u32, now_ms: u64) -> ReadyWhy {
         if self.ready {
             return ReadyWhy::Already;
         }
-        if self.frames == 0 || wait_s == 0 || now_ms < self.first_ms || now_ms - self.first_ms < wait_s as u64 * 1000 {
+        if wait_s == 0 {
+            return ReadyWhy::Not;
+        }
+        if self.first_ms == 0 {
+            self.first_ms = now_ms;
+            return ReadyWhy::Not;
+        }
+        if now_ms < self.first_ms || now_ms - self.first_ms < wait_s as u64 * 1000 {
             return ReadyWhy::Not;
         }
         self.ready = true;
@@ -137,6 +152,13 @@ mod tests {
         let mut st = ReadyState::new();
         assert_eq!(st.on_call(), ReadyWhy::Call);
         assert_eq!(st.on_frame(true, 120, 1), ReadyWhy::Already);
+        // No counted frame at all (only boot-console flushes, which frame_shown excludes): the tick alone
+        // starts and runs out the clock, or session/ready never comes and the helper's hold deadlocks.
+        let mut st = ReadyState::new();
+        assert_eq!(st.on_tick(120, 1_000_000), ReadyWhy::Not);
+        assert_eq!(st.on_tick(120, 1_119_999), ReadyWhy::Not);
+        assert_eq!(st.on_tick(120, 1_120_000), ReadyWhy::BlackTimeout);
+        assert!(st.ready && st.frames == 0);
         // The key: unset until finished (then READY_CONTENT_WAIT), 0 to 480 s.
         let mut c = Config::new();
         assert!(!c.given("ready-content-wait") && c.ready_content_wait == READY_CONTENT_WAIT);
