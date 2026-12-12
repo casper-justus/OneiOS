@@ -1,0 +1,1014 @@
+diff --git a/src/compiler/air/air_metal.c b/src/compiler/air/air_metal.c
+index 82d43db..7e8c30e 100644
+--- a/src/compiler/air/air_metal.c
++++ b/src/compiler/air/air_metal.c
+@@ -56,6 +56,10 @@
+ /* the A56's screen (K3): the guest Mesa stage's radeonsi over the virtio amdgpu context */
+ #include "oneios_radeonsi_screen.h"
+ #endif
++#ifdef ONEIOS_AIR_PANFROST
++/* the SM-A175F's screen: the guest Mesa stage's Panfrost over the Panfrost virtio native context */
++#include "oneios_panfrost_screen.h"
++#endif
+ /* for rwa_texture_from_surface and rwa_texture_from_buffer: a resource over memory somebody
+  * else allocated is a winsys_handle, and the layout this library asks for is linear. */
+ #include "frontend/winsys_handle.h"
+@@ -621,10 +625,20 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+             type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
+ }
+ 
++#ifdef __APPLE__
++/* OneiOS (SM-A175F): registers the command-buffer selector iOS 27's QuartzCore sends that the
++ * plug-in's class predates (see the definition at the end of this file); called from
++ * rwa_device_open, where the plug-in's classes are certainly registered. */
++void oneios_air_register_missing_selectors(void);
++#endif
++
+ struct rwa_device *
+ rwa_device_open(char *why, size_t why_size)
+ {
+    RWA_GUARD();
++#ifdef __APPLE__
++   oneios_air_register_missing_selectors();
++#endif
+    struct rwa_device *device = calloc(1, sizeof(*device));
+    if (!device) {
+       say(why, why_size, "out of memory making a device");
+@@ -647,7 +661,24 @@ rwa_device_open(char *why, size_t why_size)
+    bool software = debug_get_bool_option("RWA_SOFTWARE", false);
+    device->software = software;
+ 
+-#ifdef ONEIOS_AIR_RADEONSI
++#ifdef ONEIOS_AIR_PANFROST
++   if (!software) {
++      /* OneiOS (the Galaxy A17): the Mali-G57 MC2 through Panfrost, as the guest Mesa stage makes
++       * it (userland/metal-amd: Mesa's Panfrost VDRM backend over the virtio Panfrost native
++       * context, its Darwin vdrm reaching the guest accelerator with open type 0x4149). This
++       * replaces Jesvi-iOS's freedreno (msm) and Panfrost screens over its xf86drm stand-in:
++       * the driconf cache, the render node and the winsys are the entry's business, and a
++       * NULL comes with its sentence (no accelerator, no PANFROST capset, ...).
++       */
++      char reason[256] = { 0 };
++      device->screen = oneios_panfrost_screen_create(reason, sizeof(reason));
++      if (!device->screen) {
++         say(why, why_size, "%s",
++             reason[0] ? reason : "no Panfrost screen");
++         goto fail;
++      }
++   }
++#elif defined(ONEIOS_AIR_RADEONSI)
+    if (!software) {
+       /* OneiOS (the Galaxy A56): the Xclipse 540 (RDNA3) through radeonsi, as the guest Mesa
+        * stage makes it (userland/metal-amd: Mesa's amdgpu winsys over the virtio amdgpu native
+@@ -667,7 +698,7 @@ rwa_device_open(char *why, size_t why_size)
+ #else
+    if (!software) {
+       say(why, why_size, "this build of the library has no GPU screen in it (Mesa was built "
+-                         "without the guest Mesa stage's oneios_radeonsi_screen_create, "
++                         "without the guest Mesa stage's screen entry, "
+                          "-Doneios-air-screen=none), only software rasterisation for tests");
+       goto fail;
+    }
+@@ -1522,13 +1553,13 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
+     */
+    unsigned known = RWA_USAGE_SHADER_READ | RWA_USAGE_SHADER_WRITE |
+                     RWA_USAGE_RENDER_TARGET | RWA_USAGE_PIXEL_FORMAT_VIEW;
+-   if (shape->usage & ~known) {
+-      say(why, why_size, "usage bits 0x%x are not MTLTextureUsage's, and this library will "
+-                         "not guess what they allow", shape->usage & ~known);
+-      return NULL;
+-   }
+-   bool read = shape->usage == 0 || (shape->usage & RWA_USAGE_SHADER_READ);
+-   bool write = shape->usage == 0 || (shape->usage & RWA_USAGE_SHADER_WRITE);
++   /* OneiOS (SM-A175F): iOS 27's CoreAnimation sets a private usage bit (0x10000) the 16.5 headers
++    * do not name. It decides nothing beyond the known bits below, so mask it off instead of refusing
++    * the texture (which aborted the render server at its first surface); an all-private usage then
++    * reads as MTLTextureUsageUnknown, Metal's "assume anything". */
++   unsigned usage = shape->usage & known;
++   bool read = usage == 0 || (usage & RWA_USAGE_SHADER_READ);
++   bool write = usage == 0 || (usage & RWA_USAGE_SHADER_WRITE);
+ 
+    /* A depth or stencil format turns the same usage bits into a different binding, and
+     * the difference is not a convention: Gallium has PIPE_BIND_DEPTH_STENCIL where it
+@@ -1553,7 +1584,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
+     * explicit MTLTextureUsageShaderWrite is refused by name, and usage 0 -- Metal's
+     * "assume anything" -- simply does not assume the write.
+     */
+-   if (multisample && (shape->usage & RWA_USAGE_SHADER_WRITE)) {
++   if (multisample && (usage & RWA_USAGE_SHADER_WRITE)) {
+       say(why, why_size, "a %s with MTLTextureUsageShaderWrite: Metal has no multisample "
+                          "texture a shader stores to (texture2d_ms takes access::read and "
+                          "nothing else) and neither has this GPU, which declines an image "
+@@ -1565,7 +1596,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
+       write = false;
+ 
+    bool depth_stencil = format_is_depth_stencil(fmt->pipe);
+-   if (depth_stencil && (shape->usage & RWA_USAGE_SHADER_WRITE)) {
++   if (depth_stencil && (usage & RWA_USAGE_SHADER_WRITE)) {
+       say(why, why_size, "a %s of %s with MTLTextureUsageShaderWrite: no shader stores to "
+                          "a depth or stencil texture, in Metal or on this GPU, so there is "
+                          "no binding this could be given", type_name, fmt->name);
+@@ -1576,7 +1607,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
+ 
+    unsigned bind = (read ? PIPE_BIND_SAMPLER_VIEW : 0) |
+                    (write ? PIPE_BIND_SHADER_IMAGE : 0) |
+-                   ((shape->usage & RWA_USAGE_RENDER_TARGET) || !shape->usage
++                   ((usage & RWA_USAGE_RENDER_TARGET) || !usage
+                        ? (depth_stencil ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET)
+                        : 0);
+    if (!bind) {
+@@ -8449,3 +8480,52 @@ rwa_render_clear(struct rwa_device *device, const struct rwa_draw *draw, char *w
+    pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
+    return rc;
+ }
++
++#ifdef __APPLE__
++#include <objc/objc.h>
++#include <objc/runtime.h>
++#include <os/log.h>
++
++/* OneiOS (SM-A175F): iOS 27's QuartzCore sends -setResponsibleTaskIDs:count: to every
++ * MTLCommandBuffer it commits (GPU-work attribution to the responsible task); the plug-in's
++ * command-buffer class predates the selector, so the render server's first commit raised
++ * NSInvalidArgumentException and backboardd aborted at startup. Register a no-op: this library
++ * loads in every process the plug-in does. Tried from the load-time constructor (which may run
++ * before the plug-in's classes register) and again from rwa_device_open (where they certainly
++ * have); the guards make the second call a no-op once the method is in. The os_log lines say
++ * which path landed it. (The plug-in source gets the method proper when rebuilt from source.) */
++static void
++oneios_noop_responsible_tasks(id self, SEL _cmd, const void *ids, unsigned long count)
++{
++   (void)self;
++   (void)_cmd;
++   (void)ids;
++   (void)count;
++}
++
++void
++oneios_air_register_missing_selectors(void)
++{
++   os_log_t log = os_log_create("com.oneios.radeonmetal", "metal");
++   Class cls = objc_getClass("RedwoodMetalCommandBuffer");
++   if (!cls) {
++      os_log(log, "OneiOS missing-selectors: no RedwoodMetalCommandBuffer class yet");
++      return;
++   }
++   SEL sel = sel_registerName("setResponsibleTaskIDs:count:");
++   /* The superclass answers class_getInstanceMethod (a forwarding stub on MTLCommandBuffer's
++    * private base), yet dispatch still throws unrecognized selector -- forwarding to this class,
++    * which lacked it. So always add ours on this class (shadowing the inherited stub);
++    * class_addMethod refuses only if this class's own list already has it. */
++   BOOL present = class_getInstanceMethod(cls, sel) != NULL;
++   BOOL ok = class_addMethod(cls, sel, (IMP)oneios_noop_responsible_tasks, "v@:^QQ");
++   os_log(log, "OneiOS missing-selectors: setResponsibleTaskIDs:count: presentBefore=%d addMethod=%d",
++          (int)present, (int)ok);
++}
++
++__attribute__((constructor)) static void
++oneios_air_missing_selectors_ctor(void)
++{
++   oneios_air_register_missing_selectors();
++}
++#endif
+diff --git a/src/compiler/air/air_to_nir.c b/src/compiler/air/air_to_nir.c
+index 1fc8ef5..a773849 100644
+--- a/src/compiler/air/air_to_nir.c
++++ b/src/compiler/air/air_to_nir.c
+@@ -12,9 +12,13 @@
+ 
+ #include "air_private.h"
+ 
++#include <execinfo.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <string.h>
++#ifdef __APPLE__
++#include <os/log.h>
++#endif
+ 
+ #include "util/hash_table.h"
+ #include "util/u_math.h"
+@@ -158,12 +162,33 @@ air_nir_bit_size(struct air_ctx *c, const struct air_type *t)
+        * that has no single width are both refusals, and they are not the same
+        * refusal.
+        */
+-      if (!bits)
++      if (!bits) {
++         /* OneiOS (SM-A175F) diagnostic: name the caller, so the refusal site is unambiguous
++          * (by-value argument, return type, or whole-aggregate load). */
++         void *bt[5];
++         int nbt = backtrace(bt, 5);
++         char **syms = backtrace_symbols(bt, nbt);
++#ifdef __APPLE__
++         os_log_t _l = os_log_create("com.oneios.radeonmetal", "metal");
++         os_log(_l, "OneiOS air_nir_bit_size aggregate: kind=%d count=%llu members=%u callers: %{public}s | %{public}s | %{public}s",
++                (int)t->kind, (unsigned long long)t->count, t->num_members,
++                syms && nbt > 1 ? syms[1] : "?",
++                syms && nbt > 2 ? syms[2] : "?",
++                syms && nbt > 3 ? syms[3] : "?");
++#else
++         fprintf(stderr, "OneiOS air_nir_bit_size aggregate: kind=%d count=%llu members=%u callers: %s | %s | %s\n",
++                 (int)t->kind, (unsigned long long)t->count, t->num_members,
++                 syms && nbt > 1 ? syms[1] : "?",
++                 syms && nbt > 2 ? syms[2] : "?",
++                 syms && nbt > 3 ? syms[3] : "?");
++#endif
++         free(syms);
+          air_error(c, "instruction: %s where a number belongs, which has no single "
+                       "NIR width",
+                    t->kind == AIR_TYPE_ARRAY ? "an array" :
+                    t->kind == AIR_TYPE_STRUCT ? "a struct" :
+                    t->kind == AIR_TYPE_POINTER ? "a pointer" : "a value of no size");
++      }
+       else
+          air_error(c, "instruction: a %u-bit integer, which is a width NIR does not have",
+                    bits);
+@@ -2889,6 +2914,101 @@ val_holds_ptr(const struct air_val *v)
+  * phis are all keyed on this function's own objects, and leaving the caller's
+  * entries in place would let a callee resolve a value it cannot see.
+  */
++/* OneiOS (SM-A175F): a by-value array/struct argument decomposes into one NIR parameter per
++ * scalar/vector leaf -- the same flattening struct returns get
++ * (param_glsl_type/ret_member_is_number), and what iOS 27's _MTLFunctionInternal helpers need:
++ * they take array arguments by value (~2000 runs of [8 x T] in backboardd's first frame), and
++ * air_nir_bit_size on the array type refused the whole pipeline. -1: a leaf is not a number
++ * (pointer leaves are specialised bindings, never parameters). */
++static int
++arg_leaf_count(const struct air_type *t)
++{
++   if (!t)
++      return -1;
++   if (t->kind == AIR_TYPE_STRUCT) {
++      int n = 0;
++      for (unsigned i = 0; i < t->num_members; i++) {
++         int k = arg_leaf_count(t->members[i]);
++         if (k < 0 || (n += k) > 4096)
++            return -1;
++      }
++      return n;
++   }
++   if (t->kind == AIR_TYPE_ARRAY) {
++      int k = arg_leaf_count(t->elem);
++      if (k < 0 || t->count > 4096)
++         return -1;
++      long n = (long)k * (long)t->count;
++      return n > 4096 ? -1 : (int)n;
++   }
++   if (t->kind == AIR_TYPE_VECTOR) {
++      const struct air_type *e = t->elem;
++      return e && (e->kind == AIR_TYPE_INT || e->kind == AIR_TYPE_HALF ||
++                   e->kind == AIR_TYPE_FLOAT || e->kind == AIR_TYPE_DOUBLE) ? 1 : -1;
++   }
++   if (t->kind == AIR_TYPE_INT || t->kind == AIR_TYPE_HALF || t->kind == AIR_TYPE_FLOAT ||
++       t->kind == AIR_TYPE_DOUBLE)
++      return 1;
++   return -1;
++}
++
++static bool
++arg_is_aggregate(const struct air_type *t)
++{
++   return t && (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY);
++}
++
++static void
++arg_emit_params(struct air_ctx *c, const struct air_type *t, nir_parameter *params,
++                unsigned *idx)
++{
++   if (t->kind == AIR_TYPE_STRUCT) {
++      for (unsigned i = 0; i < t->num_members; i++)
++         arg_emit_params(c, t->members[i], params, idx);
++   } else if (t->kind == AIR_TYPE_ARRAY) {
++      for (uint64_t i = 0; i < t->count; i++)
++         arg_emit_params(c, t->elem, params, idx);
++   } else {
++      params[(*idx)++] = (nir_parameter){
++         .num_components = (uint8_t)air_nir_components(t),
++         .bit_size = (uint8_t)air_nir_bit_size(c, t),
++      };
++   }
++}
++
++static struct air_val *
++arg_build_agg(struct air_ctx *c, const struct air_type *t, unsigned *pidx)
++{
++   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
++      unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : (unsigned)t->count;
++      struct air_val *v = air_val_agg(c, n);
++      for (unsigned i = 0; i < n; i++)
++         v->elems[i] = arg_build_agg(c, t->kind == AIR_TYPE_STRUCT ? t->members[i] : t->elem,
++                                     pidx);
++      return v;
++   }
++   return air_val_ssa(c, nir_load_param(&c->b, (*pidx)++));
++}
++
++static bool
++arg_flatten_defs(struct air_ctx *c, struct air_val *v, nir_call_instr *call, unsigned *idx,
++                 unsigned argi, const char *name)
++{
++   if (v->kind == AIR_VAL_AGG) {
++      for (unsigned i = 0; i < v->num_elems; i++) {
++         if (!v->elems[i] ||
++             !arg_flatten_defs(c, v->elems[i], call, idx, argi, name))
++            return false;
++      }
++      return true;
++   }
++   if (v->kind != AIR_VAL_SSA || !v->def)
++      return air_error(c, "intrinsic: argument %u of %s is not a value this can pass",
++                       argi, name), false;
++   call->params[(*idx)++] = nir_src_for_ssa(v->def);
++   return true;
++}
++
+ static nir_function *
+ translate_callee(struct air_ctx *c, const struct air_function *f,
+                  struct air_val **argv, bool *is_param, bool *offset_param)
+@@ -2962,7 +3082,18 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+    } else if (has_ret) {
+       nret = 1;
+    }
+-   unsigned nparams = f->num_args + nret;
++   unsigned nparams = nret;
++   for (unsigned i = 0; i < f->num_args; i++) {
++      if (offset_param[i]) {
++         nparams += 1;
++      } else if (is_param[i]) {
++         int leaves = arg_leaf_count(f->args[i].type);
++         if (leaves < 0)
++            return air_error(c, "intrinsic: argument %u of %s cannot be passed by value",
++                             i, f->base.name ? f->base.name : "a function"), NULL;
++         nparams += leaves;
++      }
++   }
+    nir_function *fn = nir_function_create(c->nir, f->base.name ? f->base.name : "callee");
+    fn->num_params = nparams;
+    fn->params = rzalloc_array(c->nir, nir_parameter, MAX2(nparams, 1));
+@@ -2998,10 +3129,13 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+       if (!is_param[i])
+          continue;
+       const struct air_type *at = f->args[i].type;
+-      fn->params[idx++] = (nir_parameter){
+-         .num_components = (uint8_t)air_nir_components(at),
+-         .bit_size = (uint8_t)air_nir_bit_size(c, at),
+-      };
++      if (arg_is_aggregate(at))
++         arg_emit_params(c, at, fn->params, &idx);
++      else
++         fn->params[idx++] = (nir_parameter){
++            .num_components = (uint8_t)air_nir_components(at),
++            .bit_size = (uint8_t)air_nir_bit_size(c, at),
++         };
+    }
+    fn->num_params = idx;   /* the pointers took no parameter, their offsets one each */
+ 
+@@ -3080,7 +3214,10 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
+          air_set(c, &f->args[i], argv[i]);   /* the caller's own resolution */
+          continue;
+       }
+-      air_set(c, &f->args[i], air_val_ssa(c, nir_load_param(&c->b, pidx++)));
++      if (arg_is_aggregate(f->args[i].type))
++         air_set(c, &f->args[i], arg_build_agg(c, f->args[i].type, &pidx));
++      else
++         air_set(c, &f->args[i], air_val_ssa(c, nir_load_param(&c->b, pidx++)));
+    }
+    if (ok)
+       ok = translate_body(c);
+@@ -3178,6 +3315,12 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
+       }
+       if (!is_param[i])
+          continue;
++      if (arg_is_aggregate(f->args[i].type)) {
++         struct air_val *v = air_get(c, in->operands[i + 1]);
++         if (!v || !arg_flatten_defs(c, v, call, &idx, i, name))
++            return false;
++         continue;
++      }
+       nir_def *a = air_get_ssa(c, in->operands[i + 1]);
+       if (!a)
+          return air_error(c, "intrinsic: argument %u of %s is not a value this can pass",
+@@ -3700,6 +3843,44 @@ air_decode_sampler_state(uint64_t w)
+    return s;
+ }
+ 
++/* OneiOS (SM-A175F): the inline sampler's state word as iOS 27's compiler emits it is not always a
++ * bare integer constant: air_const_uint refuses an aggregate wrapping the word, a bitcast constant
++ * expression and packed DATA, and plan_globals then refused the pipeline (which aborts the window
++ * server). Unwrap those forms to the word; anything else still refuses. */
++static bool
++sampler_state_word(const struct air_value *v, uint64_t *out)
++{
++   if (air_const_uint(v, out))
++      return true;
++   const struct air_constant *k = air_value_as_constant(v);
++   if (!k)
++      return false;
++   if (k->ckind == AIR_CONST_AGGREGATE && k->num_elems == 1)
++      return sampler_state_word(k->elems[0], out);
++   if (k->ckind == AIR_CONST_EXPR && k->expr_op == AIR_OP_CAST &&
++       k->expr_sub == AIR_CAST_BITCAST && k->num_operands >= 1)
++      return sampler_state_word(k->operands[0], out);
++   if (k->ckind == AIR_CONST_DATA && k->num_elems >= 1 && v->type &&
++       v->type->kind != AIR_TYPE_STRUCT) {
++      const struct air_type *et = v->type->elem;
++      if (et && et->kind == AIR_TYPE_INT) {
++         unsigned bits = air_type_bit_size(et);
++         if (bits == 64) {
++            *out = k->data[0];
++            return true;
++         }
++         if (bits == 8 && k->num_elems >= 8) {
++            uint64_t w = 0;
++            for (unsigned i = 0; i < 8; i++)
++               w |= (k->data[i] & 0xff) << (8*i);
++            *out = w;
++            return true;
++         }
++      }
++   }
++   return false;
++}
++
+ static void
+ plan_globals(struct air_ctx *c)
+ {
+@@ -3742,7 +3923,7 @@ plan_globals(struct air_ctx *c)
+          pl->binding = next;
+ 
+          uint64_t word = 0;
+-         if (g->init && !air_const_uint(g->init, &word)) {
++         if (g->init && !sampler_state_word(g->init, &word)) {
+             air_error(c, "interface: an inline sampler whose state is not a constant");
+             return;
+          }
+diff --git a/src/compiler/air/meson.build b/src/compiler/air/meson.build
+new file mode 100644
+index 0000000..75a6177
+--- /dev/null
++++ b/src/compiler/air/meson.build
+@@ -0,0 +1,55 @@
++# Copyright © 2026 Darwin on redwood contributors
++# SPDX-License-Identifier: MIT
++
++# The AIR (Metal) frontend. In the Darwin on redwood repository this
++# directory is tools/mesa/air, copied to src/compiler/air by the build
++# scripts; tools/mesa/air.patch adds the subdir() that reaches it.
++
++files_libair = files(
++  'air_bitcode.c',
++  'air_bitcode.h',
++  'air_layout.c',
++  'air_metallib.c',
++  'air_module.c',
++  'air_module.h',
++  'air_print.c',
++  'air_private.h',
++  'air_to_nir.c',
++  'air_intrinsics.c',
++  'nir_air.h',
++)
++
++libair = static_library(
++  'air',
++  files_libair,
++  include_directories : [inc_include, inc_src],
++  c_args : [no_override_init_args],
++  gnu_symbol_visibility : 'hidden',
++  dependencies : [idep_nir, idep_mesautil],
++  build_by_default : false,
++)
++
++idep_air = declare_dependency(
++  dependencies : [idep_nir, idep_mesautil],
++  link_with : libair,
++  include_directories : include_directories('.'),
++)
++
++# air_run (air_run.c) draws with a translated shader and reads the pixels back,
++# so it needs libgallium -- which meson has not defined yet when this file is
++# read. Its executable is declared in src/gallium/drivers/freedreno instead,
++# by tools/mesa/air-ir3.patch, next to ir3_compiler.
++#
++# air_metal.c (the library the Metal driver links, air_metal.h) and
++# air_metal_test.c are in src/gallium/drivers/freedreno for the same reason,
++# declared by tools/mesa/air-metal.patch. Neither is in files_libair: they are
++# the consumers of this frontend, not part of it.
++
++air2nir = executable(
++  'air2nir',
++  files('air2nir.c'),
++  dependencies : [dep_m, idep_air],
++  include_directories : [inc_include, inc_src],
++  build_by_default : false,
++  install : false,
++)
+diff --git a/src/compiler/air/oneios_panfrost_screen.h b/src/compiler/air/oneios_panfrost_screen.h
+new file mode 100644
+index 0000000..29f0889
+--- /dev/null
++++ b/src/compiler/air/oneios_panfrost_screen.h
+@@ -0,0 +1,39 @@
++/*
++ * Copyright © 2026 OneiOS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * The one call the AIR Metal library (air_metal.c) makes of the SM-A175F's GPU driver: the Panfrost
++ * screen of the guest Mesa stage (src/gallium/targets/oneios-panfrost, patch 0009), Panfrost over
++ * Mesa's Panfrost virtio native context (patch 0008, upstream MR !36814's VDRM backend backported),
++ * its Darwin vdrm opening the guest kernel's virtio-gpu accelerator with open type 0x4149.
++ * This header is only its declaration, so the Metal layer does not depend on where the guest Mesa
++ * stage puts it.
++ *
++ * air_metal.c calls it only when Mesa was configured with -Doneios-air-screen=panfrost, which
++ * userland/metal-amd/air/build.sh sets from ONEIOS_AIR_SCREEN=panfrost; a tree without it builds a
++ * library whose rwa_device_open fails with a sentence instead.
++ */
++#ifndef ONEIOS_PANFROST_SCREEN_H
++#define ONEIOS_PANFROST_SCREEN_H
++
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct pipe_screen;
++
++/*
++ * The Panfrost screen, made once per call (the Metal layer makes one per Metal device, one per
++ * process). NULL when there is no GPU, with the reason in `why` (at most why_size bytes,
++ * NUL-terminated): no accelerator published, no PANFROST capset (the host must serve capset 6
++ * context type 5), the open refused, Panfrost declining the device, ...
++ */
++struct pipe_screen *oneios_panfrost_screen_create(char *why, size_t why_size);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/gallium/targets/air-metal/meson.build b/src/gallium/targets/air-metal/meson.build
+index 8b6c26d..25a37ee 100644
+--- a/src/gallium/targets/air-metal/meson.build
++++ b/src/gallium/targets/air-metal/meson.build
+@@ -9,8 +9,9 @@
+ #
+ # The screen: -Doneios-air-screen=radeonsi (set by userland/metal-amd/air/build.sh when the tree
+ # defines oneios_radeonsi_screen_create, the guest Mesa stage's Darwin radeonsi over the virtio
+-# amdgpu context) or none (rwa_device_open then fails with a reason unless RWA_SOFTWARE=1 asks for
+-# softpipe, which only the host test does).
++# amdgpu context), =panfrost (ONEIOS_AIR_SCREEN=panfrost: the guest Mesa stage's Panfrost over the
++# virtio Panfrost native context, the SM-A175F), or none (rwa_device_open then fails with a reason
++# unless RWA_SOFTWARE=1 asks for softpipe, which only the host test does).
+ 
+ air_metal_c_args = []
+ air_metal_sources = files('../../../compiler/air/air_metal.c')
+@@ -32,9 +33,25 @@ if get_option('oneios-air-screen') == 'radeonsi'
+   air_metal_incs += oneios_radeonsi_incs
+   air_metal_deps += oneios_radeonsi_deps
+ endif
++if get_option('oneios-air-screen') == 'panfrost'
++  if not with_gallium_panfrost
++    error('oneios-air-screen=panfrost needs panfrost in -Dgallium-drivers')
++  endif
++  if not get_option('oneios-panfrost-screen')
++    error('oneios-air-screen=panfrost needs -Doneios-panfrost-screen=true (src/gallium/targets/oneios-panfrost)')
++  endif
++  air_metal_c_args += '-DONEIOS_AIR_PANFROST=1'
++  # oneios_panfrost_screen_create compiled into this library (the target's own sources, include directories and
++  # dependencies, panfrost among them): the bundle carries one library, not this one beside liboneios_panfrost.dylib
++  air_metal_sources += oneios_panfrost_sources
++  air_metal_incs += oneios_panfrost_incs
++  air_metal_deps += oneios_panfrost_deps
++endif
+ if host_machine.system() == 'darwin'
+   # dlopened by its full path inside the bundle (OneiOSRadeonMetal.bundle/libOneiOSRadeonAir.dylib)
+   air_metal_link_args += '-Wl,-install_name,@loader_path/libOneiOSRadeonAir.dylib'
++  # the load-time selector registration at the end of air_metal.c (OneiOS, SM-A175F)
++  air_metal_link_args += '-lobjc'
+ endif
+ 
+ libair_metal = shared_library(
+diff --git a/src/gallium/targets/oneios-panfrost/meson.build b/src/gallium/targets/oneios-panfrost/meson.build
+new file mode 100644
+index 0000000..ed9f979
+--- /dev/null
++++ b/src/gallium/targets/oneios-panfrost/meson.build
+@@ -0,0 +1,61 @@
++# Copyright 2026 OneiOS contributors
++# SPDX-License-Identifier: MIT
++#
++# OneiOS (-Doneios-panfrost-screen=true): Panfrost as a bare Gallium screen (oneios_panfrost.h), for the
++# SM-A175F's Metal plug-in, and the lasting guest tool oneios-panfrost-probe. On Darwin over the Darwin vdrm
++# backend; on Linux over a virtio_gpu render node.
++
++inc_oneios_panfrost = include_directories('.')
++oneios_panfrost_incs = [
++  inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_drivers, inc_gallium_winsys,
++  inc_panfrost, inc_virtio, inc_virtio_gpu, inc_oneios_panfrost,
++]
++if _oneios_darwin_drm
++  oneios_panfrost_incs += include_directories('../../../oneios')
++endif
++oneios_panfrost_deps = [dep_libdrm, idep_mesautil, idep_xmlconfig, driver_panfrost]
++
++# What the library is made of and what it exports. A later patch (the Metal layer's 5xxx-air-*) may add
++# its sources, dependencies and exported C names here, before the library below.
++oneios_panfrost_sources = files('oneios_panfrost.c')
++oneios_panfrost_exports = ['oneios_panfrost_screen_create']
++
++# The screen and everything under it as one library that exports oneios_panfrost_screen_create alone (the
++# Metal plug-in's dylib: @loader_path, so it is found beside the plug-in that links it).
++if host_machine.system() == 'darwin'
++  oneios_panfrost_link_args = ['-Wl,-install_name,@loader_path/liboneios_panfrost.dylib']
++  foreach name : oneios_panfrost_exports
++    oneios_panfrost_link_args += '-Wl,-exported_symbol,_' + name
++  endforeach
++else
++  oneios_panfrost_sym_conf = configuration_data()
++  oneios_panfrost_sym_conf.set('EXPORTS', '; '.join(oneios_panfrost_exports))
++  oneios_panfrost_sym = configure_file(
++    input : 'oneios_panfrost.sym.in',
++    output : 'oneios_panfrost.sym',
++    configuration : oneios_panfrost_sym_conf,
++  )
++  oneios_panfrost_link_args = ['-Wl,--version-script=' + oneios_panfrost_sym.full_path()]
++endif
++liboneios_panfrost = shared_library(
++  'oneios_panfrost',
++  oneios_panfrost_sources,
++  include_directories : oneios_panfrost_incs,
++  gnu_symbol_visibility : 'hidden',
++  dependencies : oneios_panfrost_deps,
++  link_with : [libgallium, libgalliumvl],
++  link_args : [ld_args_gc_sections, oneios_panfrost_link_args],
++  name_prefix : 'lib',
++  install : false,
++)
++
++oneios_panfrost_probe = executable(
++  'oneios-panfrost-probe',
++  files('oneios_panfrost_probe.c', 'oneios_panfrost.c'),
++  include_directories : oneios_panfrost_incs,
++  c_args : ['-DHAVE_PANFROST_VDRM'],
++  gnu_symbol_visibility : 'hidden',
++  dependencies : oneios_panfrost_deps,
++  link_with : [libgallium, libgalliumvl],
++  install : false,
++)
+diff --git a/src/gallium/targets/oneios-panfrost/oneios_panfrost.c b/src/gallium/targets/oneios-panfrost/oneios_panfrost.c
+new file mode 100644
+index 0000000..57bfd1e
+--- /dev/null
++++ b/src/gallium/targets/oneios-panfrost/oneios_panfrost.c
+@@ -0,0 +1,153 @@
++/*
++ * OneiOS: oneios_panfrost_screen_create (oneios_panfrost.h).
++ *
++ * Copyright 2026 OneiOS contributors
++ * SPDX-License-Identifier: MIT */
++#include <errno.h>
++#include <stdint.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <xf86drm.h>
++
++#include "oneios_panfrost.h"
++
++#include "pipe/p_screen.h"
++#include "panfrost/pan_public.h"
++#include "util/driconf.h"
++#include "util/macros.h"
++#include "util/simple_mtx.h"
++
++#include "util/log.h"
++
++#ifdef HAVE_VDRM_DARWIN
++#include <os/log.h>
++#include "oneios_drm.h"
++#include "virtio/vdrm/vdrm_darwin.h"
++#endif
++
++/* The AIR Metal layer's BO-cache counters (air_metal.c's rwa_gpu_cache_stats, Jesvi's
++ * panfrost-retain patch): defined here, always zero - the counters themselves are not wired
++ * into pan_bo.c's cache. */
++struct redwood_bo_cache_stats {
++   uint64_t hits, misses, evicted, evicted_bytes;
++   uint64_t cached_bytes, cached_bos;
++};
++struct redwood_bo_cache_stats redwood_bo_cache_stats;
++
++/* The one line a screen creation leaves (Mesa's log and, on Darwin, the unified log). */
++static void
++report(bool error, const char *text)
++{
++   if (error)
++      mesa_loge("oneios-panfrost: %s", text);
++   else
++      mesa_logi("oneios-panfrost: %s", text);
++#ifdef HAVE_VDRM_DARWIN
++   os_log_with_type(OS_LOG_DEFAULT, error ? OS_LOG_TYPE_ERROR : OS_LOG_TYPE_DEFAULT, "oneios-panfrost: %{public}s", text);
++#endif
++}
++
++/* Gallium's options and Panfrost's, as the pipe loader merges them (pipe_loader.c). */
++static const driOptionDescription oneios_panfrost_driconf[] = {
++#include "pipe-loader/driinfo_gallium.h"
++#include "panfrost/driinfo_panfrost.h"
++};
++
++static void
++say(char *why, size_t why_size, const char *format, ...)
++{
++   if (!why || !why_size)
++      return;
++   va_list args;
++   va_start(args, format);
++   vsnprintf(why, why_size, format, args);
++   va_end(args);
++}
++
++static int
++open_gpu(char *why, size_t why_size)
++{
++#ifdef HAVE_VDRM_DARWIN
++   int fd = oneios_drm_open();
++   if (fd < 0)
++      say(why, why_size, "no descriptor for the GPU: %s", strerror(errno));
++   return fd;
++#else
++   /* Linux: the first virtio_gpu render node (a guest with the Panfrost native context). */
++   for (int minor = 128; minor < 192; minor++) {
++      char path[32];
++      snprintf(path, sizeof(path), "/dev/dri/renderD%d", minor);
++      int fd = open(path, O_RDWR | O_CLOEXEC);
++      if (fd < 0)
++         continue;
++      drmVersionPtr version = drmGetVersion(fd);
++      const bool virtio = version && version->name && !strcmp(version->name, "virtio_gpu");
++      drmFreeVersion(version);
++      if (virtio)
++         return fd;
++      close(fd);
++   }
++   say(why, why_size, "no virtio_gpu render node");
++   return -1;
++#endif
++}
++
++PUBLIC struct pipe_screen *
++oneios_panfrost_screen_create(char *why, size_t why_size)
++{
++   /* The option tables live as long as the process: the screen keeps pointers into them. */
++   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
++   static driOptionCache option_info;
++   static driOptionCache option_cache;
++
++   say(why, why_size, "%s", "");
++   int fd = open_gpu(why, why_size);
++   if (fd < 0) {
++      report(true, why && *why ? why : "no GPU descriptor");
++      return NULL;
++   }
++
++   /* panfrost_create_screen takes ownership of its descriptor (PAN_KMOD_DEV_FLAG_OWNS_FD). */
++   int dev_fd = dup(fd);
++   if (dev_fd < 0) {
++      say(why, why_size, "dup of the GPU descriptor failed: %s", strerror(errno));
++      close(fd);
++      report(true, why);
++      return NULL;
++   }
++
++   simple_mtx_lock(&lock);
++   if (!option_info.info)
++      driParseOptionInfo(&option_info, oneios_panfrost_driconf, ARRAY_SIZE(oneios_panfrost_driconf));
++   struct pipe_screen_config config = {
++      .options = &option_cache,
++      .options_info = &option_info,
++   };
++   if (option_cache.info)
++      driDestroyOptionCache(&option_cache);
++   struct pipe_screen *screen = panfrost_create_screen(dev_fd, &config, NULL);
++   simple_mtx_unlock(&lock);
++
++   close(fd);
++#ifdef HAVE_VDRM_DARWIN
++   if (!screen) {
++      const char *vdrm_why = vdrm_darwin_last_error();
++      if (vdrm_why && *vdrm_why)
++         say(why, why_size, "%s", vdrm_why);
++      else
++         say(why, why_size, "panfrost_create_screen failed (no Panfrost virtio context: the host must "
++                             "serve capset 6 context type 5)");
++      report(true, why);
++   }
++#else
++   if (!screen) {
++      say(why, why_size, "panfrost_create_screen failed");
++      report(true, why);
++   }
++#endif
++   return screen;
++}
+diff --git a/src/gallium/targets/oneios-panfrost/oneios_panfrost.h b/src/gallium/targets/oneios-panfrost/oneios_panfrost.h
+new file mode 100644
+index 0000000..4cfbdeb
+--- /dev/null
++++ b/src/gallium/targets/oneios-panfrost/oneios_panfrost.h
+@@ -0,0 +1,30 @@
++/*
++ * OneiOS: Mesa's Panfrost Gallium driver as a bare Gallium screen, for the SM-A175F (Mali-G57 MC2)
++ * Metal plug-in, which sits on the pipe_screen directly (no GL or Vulkan frontend). On Darwin the screen
++ * runs over the Panfrost virtio native context (MR !36814's Panfrost VDRM backend) through the Darwin vdrm
++ * backend (src/virtio/vdrm/vdrm_darwin.c); on Linux over a virtio_gpu render node (for building and testing
++ * the same code there).
++ *
++ * Copyright 2026 OneiOS contributors
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef ONEIOS_PANFROST_H
++#define ONEIOS_PANFROST_H
++
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct pipe_screen;
++
++/* The Panfrost screen of this process's GPU, or NULL with the reason in why (NUL-terminated, cut to
++ * why_size). The screen's own destroy() releases it (and, with the last screen, the GPU connection). */
++struct pipe_screen *oneios_panfrost_screen_create(char *why, size_t why_size);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/gallium/targets/oneios-panfrost/oneios_panfrost.sym.in b/src/gallium/targets/oneios-panfrost/oneios_panfrost.sym.in
+new file mode 100644
+index 0000000..0e8a5c3
+--- /dev/null
++++ b/src/gallium/targets/oneios-panfrost/oneios_panfrost.sym.in
+@@ -0,0 +1,6 @@
++{
++  global:
++    @EXPORTS@;
++  local:
++    *;
++};
+diff --git a/src/gallium/targets/oneios-panfrost/oneios_panfrost_probe.c b/src/gallium/targets/oneios-panfrost/oneios_panfrost_probe.c
+new file mode 100644
+index 0000000..f9e7bcd
+--- /dev/null
++++ b/src/gallium/targets/oneios-panfrost/oneios_panfrost_probe.c
+@@ -0,0 +1,142 @@
++/*
++ * oneios-panfrost-probe: the SM-A175F's GPU path, step by step, from an iOS command line (a lasting tool).
++ *
++ *   oneios-panfrost-probe   the Panfrost screen over the Darwin vdrm backend: its name and caps, a buffer
++ *                           and a 64x64 texture cleared on the GPU (JM jobs through the native context),
++ *                           their fences waited, and the contents read back
++ *
++ * One PASS or FAIL line a step; the exit status is the number of failures. The Mali counterpart of
++ * oneios-amdgpu-probe --screen (targets/oneios-radeonsi).
++ *
++ * Copyright 2026 OneiOS contributors
++ * SPDX-License-Identifier: MIT
++ */
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "oneios_panfrost.h"
++
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include "pipe/p_state.h"
++#include "util/u_inlines.h"
++
++static int failures;
++
++#define PASS(...) do { printf("PASS "); printf(__VA_ARGS__); printf("\n"); fflush(stdout); } while (0)
++#define FAIL(...) do { printf("FAIL "); printf(__VA_ARGS__); printf("\n"); fflush(stdout); failures++; } while (0)
++
++static bool
++same_words(const void *data, uint32_t want, size_t words, size_t *bad)
++{
++   const uint32_t *w = data;
++   for (size_t i = 0; i < words; i++) {
++      if (w[i] != want) {
++         *bad = i;
++         return false;
++      }
++   }
++   return true;
++}
++
++int
++main(void)
++{
++   char why[256] = "";
++   struct pipe_screen *screen = oneios_panfrost_screen_create(why, sizeof(why));
++   if (!screen) {
++      FAIL("screen: %s", why);
++      printf("%d failed\n", failures);
++      return failures;
++   }
++   PASS("screen: \"%s\" by \"%s\" (%s)", screen->get_name(screen), screen->get_vendor(screen),
++        screen->get_device_vendor(screen));
++   PASS("caps: max 2D texture %u, max render targets %u, uma %u, video memory %u MiB",
++        screen->caps.max_texture_2d_size, screen->caps.max_render_targets,
++        screen->caps.uma, screen->caps.video_memory);
++
++   struct pipe_context *ctx = screen->context_create(screen, NULL, 0);
++   if (!ctx) {
++      FAIL("context: context_create gave none");
++      screen->destroy(screen);
++      printf("%d failed\n", failures);
++      return failures;
++   }
++   PASS("context: created");
++
++   /* A buffer cleared on the GPU, read back. */
++   const unsigned bytes = 64 * 1024;
++   const uint32_t value = 0x5a0ea175u;
++   struct pipe_resource *buffer = pipe_buffer_create(screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_STAGING, bytes);
++   if (buffer && ctx->clear_buffer) {
++      ctx->clear_buffer(ctx, buffer, 0, bytes, &value, sizeof(value));
++      struct pipe_fence_handle *fence = NULL;
++      ctx->flush(ctx, &fence, 0);
++      const bool done = fence && screen->fence_finish(screen, NULL, fence, 5000000000ull);
++      screen->fence_reference(screen, &fence, NULL);
++      struct pipe_transfer *transfer = NULL;
++      const void *data = done ? pipe_buffer_map(ctx, buffer, PIPE_MAP_READ, &transfer) : NULL;
++      size_t bad = 0;
++      if (!data)
++         FAIL("clear buffer: %s", done ? "no CPU view" : "the fence did not signal in 5 s");
++      else if (!same_words(data, value, bytes / 4, &bad))
++         FAIL("clear buffer: word %zu is 0x%08x, not 0x%08x", bad, ((const uint32_t *)data)[bad], value);
++      else
++         PASS("clear buffer: %u bytes of 0x%08x read back", bytes, value);
++      if (transfer)
++         pipe_buffer_unmap(ctx, transfer);
++   } else {
++      FAIL("clear buffer: no buffer (%p) or no clear_buffer", (void *)buffer);
++   }
++   pipe_resource_reference(&buffer, NULL);
++
++   /* A 64x64 RGBA8 texture cleared on the GPU, read back. */
++   struct pipe_resource templ = {
++      .target = PIPE_TEXTURE_2D,
++      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
++      .width0 = 64,
++      .height0 = 64,
++      .depth0 = 1,
++      .array_size = 1,
++      .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
++      .usage = PIPE_USAGE_DEFAULT,
++   };
++   struct pipe_resource *texture = screen->resource_create(screen, &templ);
++   if (texture && ctx->clear_texture) {
++      const uint8_t rgba[4] = {0xa1, 0x75, 0x0e, 0xff};
++      const struct pipe_box box = {.x = 0, .y = 0, .z = 0, .width = 64, .height = 64, .depth = 1};
++      ctx->clear_texture(ctx, texture, 0, &box, rgba);
++      struct pipe_transfer *transfer = NULL;
++      const uint8_t *data = pipe_texture_map(ctx, texture, 0, 0, PIPE_MAP_READ, 0, 0, 64, 64, &transfer);
++      uint32_t expect;
++      memcpy(&expect, rgba, 4);
++      bool good = data != NULL;
++      size_t bad_row = 0, bad = 0;
++      for (unsigned y = 0; good && y < 64; y++) {
++         if (!same_words(data + y * transfer->stride, expect, 64, &bad)) {
++            good = false;
++            bad_row = y;
++         }
++      }
++      if (!data)
++         FAIL("clear texture: no CPU view");
++      else if (!good)
++         FAIL("clear texture: pixel (%zu, %zu) is 0x%08x, not 0x%08x", bad, bad_row,
++              ((const uint32_t *)(data + bad_row * transfer->stride))[bad], expect);
++      else
++         PASS("clear texture: 64x64 RGBA8 of 0x%08x read back (stride %u)", expect, transfer->stride);
++      if (transfer)
++         pipe_texture_unmap(ctx, transfer);
++   } else {
++      FAIL("clear texture: no texture (%p) or no clear_texture", (void *)texture);
++   }
++   pipe_resource_reference(&texture, NULL);
++
++   ctx->destroy(ctx);
++   screen->destroy(screen);
++
++   printf("%d failed\n", failures);
++   return failures;
++}

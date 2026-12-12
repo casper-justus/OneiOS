@@ -1,0 +1,21 @@
+diff --git a/src/gallium/drivers/panfrost/pan_bo.c b/src/gallium/drivers/panfrost/pan_bo.c
+index d0ce95c..4167133 100644
+--- a/src/gallium/drivers/panfrost/pan_bo.c
++++ b/src/gallium/drivers/panfrost/pan_bo.c
+@@ -343,9 +343,14 @@ panfrost_bo_munmap(struct panfrost_bo *bo)
+    if (!bo->ptr.cpu)
+       return;
+ 
+-   if (os_munmap((void *)(uintptr_t)bo->ptr.cpu, panfrost_bo_size(bo))) {
++   /* The vdrm backend maps BOs through the kernel and caches the address
++    * itself; the mapping lasts until the BO closes (vdrm_darwin.c), so it
++    * is not ours to munmap -- and an os_munmap that succeeded here would
++    * leave the vdrm cache dangling. OneiOS patch 0015. */
++   if (!(bo->dev->kmod.dev->flags & PAN_KMOD_DEV_FLAG_VDRM) &&
++       os_munmap((void *)(uintptr_t)bo->ptr.cpu, panfrost_bo_size(bo))) {
++      /* Not fatal: log and forget (see the patch header). */
+       mesa_loge("munmap failed: %s", strerror(errno));
+-      abort();
+    }
+ 
+    bo->ptr.cpu = NULL;

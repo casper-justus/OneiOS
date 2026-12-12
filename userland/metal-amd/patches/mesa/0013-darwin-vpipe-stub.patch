@@ -1,0 +1,130 @@
+diff --git a/src/virtio/vdrm/vdrm_darwin.c b/src/virtio/vdrm/vdrm_darwin.c
+index 28a5159..f12aebd 100644
+--- a/src/virtio/vdrm/vdrm_darwin.c
++++ b/src/virtio/vdrm/vdrm_darwin.c
+@@ -30,6 +30,8 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <fcntl.h>
++#include <unistd.h>
+ 
+ #include <IOKit/IOKitLib.h>
+ 
+@@ -85,6 +87,7 @@ struct darwin_device {
+    pthread_mutex_t lock;        /* bos, syncobjs, last and done */
+    pthread_cond_t fenced;       /* a syncobj got a fence or was signalled */
+    struct hash_table_u64 *bos;  /* kernel handle -> struct darwin_bo */
++   struct hash_table_u64 *fd_handles;  /* exported fd -> kernel handle (in-process dma-buf stand-in) */
+    struct darwin_syncobj *syncobjs;   /* handle - 1 */
+    uint32_t num_syncobjs;
+    uint64_t last[DARWIN_MAX_RINGS];   /* the last fence numbered on each ring */
+@@ -203,9 +206,12 @@ darwin_execbuf_locked(struct vdrm_device *vdev, struct vdrm_execbuf_params *p, v
+                 p->ring_idx, DROIDVM_VIRTGPU_MAX_COMMAND);
+       return -EINVAL;
+    }
+-   if (p->num_handles || p->has_in_fence_fd) {
+-      /* No implicit sync on BO lists and no fence descriptors here; amdgpu virtio sends neither. */
+-      dw_say(true, "vdrm-darwin: EXECBUFFER with %u BO handles / an in-fence fd: not on Darwin", p->num_handles);
++   if (p->has_in_fence_fd) {
++      /* No fence descriptors here. The BO handle list needs no refusal: the command payload carries
++       * the res_ids itself (panfrost's ccmd SUBMIT) and the host resolves those, and implicit-sync
++       * waits ride the explicit in-syncobjs below, which we do honour. (OneiOS: backboardd's render
++       * server submits with handles and died on this refusal.) */
++      dw_say(true, "vdrm-darwin: EXECBUFFER with an in-fence fd: not on Darwin");
+       return -ENOTSUP;
+    }
+ 
+@@ -322,10 +328,31 @@ darwin_wait_fence(struct vdrm_device *vdev, uintptr_t fence)
+ static uint32_t
+ darwin_dmabuf_to_handle(struct vdrm_device *vdev, int fd)
+ {
+-   (void)vdev;
+-   (void)fd;
+-   dw_say(true, "vdrm-darwin: no dma-bufs on Darwin (import of fd %d refused)", fd);
+-   return 0;
++   struct darwin_device *dw = to_darwin_device(vdev);
++   /* The import side of the in-process export below: the fd names the BO it was exported from in
++    * this process (AIR wrapping a buffer as a texture). Consumed (and closed) on import. */
++   pthread_mutex_lock(&dw->lock);
++   void *h = _mesa_hash_table_u64_search(dw->fd_handles, (uint64_t)fd);
++   if (h)
++      _mesa_hash_table_u64_remove(dw->fd_handles, (uint64_t)fd);
++   pthread_mutex_unlock(&dw->lock);
++   if (!h) {
++      dw_say(true, "vdrm-darwin: import of fd %d refused (not exported here)", fd);
++      return 0;
++   }
++   close(fd);
++   return (uint32_t)(uintptr_t)h;
++}
++
++uint64_t
++vdrm_darwin_bo_size(struct vdrm_device *vdev, uint32_t handle)
++{
++   struct darwin_device *dw = to_darwin_device(vdev);
++   pthread_mutex_lock(&dw->lock);
++   struct darwin_bo *bo = _mesa_hash_table_u64_search(dw->bos, handle);
++   uint64_t size = bo ? bo->size : 0;
++   pthread_mutex_unlock(&dw->lock);
++   return size;
+ }
+ 
+ static uint32_t
+@@ -492,9 +519,21 @@ darwin_bo_map(struct vdrm_device *vdev, uint32_t handle, size_t size, void *plac
+ static int
+ darwin_bo_export_dmabuf(struct vdrm_device *vdev, uint32_t handle)
+ {
+-   (void)vdev;
+-   dw_say(true, "vdrm-darwin: no dma-bufs on Darwin (export of handle %u refused)", handle);
+-   return -ENOTSUP;
++   struct darwin_device *dw = to_darwin_device(vdev);
++   /* No dma-bufs on Darwin, and the only export/import this backend serves is in-process: AIR
++    * wraps a buffer as a texture by exporting the BO and importing the fd back as a texture over
++    * the same memory. Stand the fd in with an eventfd registered to the handle (consumed in
++    * darwin_dmabuf_to_handle); an fd from another process is never in the table. */
++   int fds[2];
++   if (pipe(fds) < 0)
++      return -errno;
++   close(fds[1]);
++   fcntl(fds[0], F_SETFD, FD_CLOEXEC);
++   int fd = fds[0];
++   pthread_mutex_lock(&dw->lock);
++   _mesa_hash_table_u64_insert(dw->fd_handles, (uint64_t)fd, (void *)(uintptr_t)handle);
++   pthread_mutex_unlock(&dw->lock);
++   return fd;
+ }
+ 
+ static void
+@@ -536,6 +575,9 @@ darwin_close(struct vdrm_device *vdev)
+    hash_table_u64_foreach(dw->bos, entry)
+       free(entry.data);
+    _mesa_hash_table_u64_destroy(dw->bos);
++   hash_table_u64_foreach(dw->fd_handles, entry)
++      close((int)entry.key);
++   _mesa_hash_table_u64_destroy(dw->fd_handles);
+    free(dw->syncobjs);
+    pthread_cond_destroy(&dw->fenced);
+    pthread_mutex_destroy(&dw->lock);
+@@ -610,6 +652,7 @@ vdrm_darwin_connect(int fd, uint32_t context_type)
+    pthread_mutex_init(&dw->lock, NULL);
+    pthread_cond_init(&dw->fenced, NULL);
+    dw->bos = _mesa_hash_table_u64_create(NULL);
++   dw->fd_handles = _mesa_hash_table_u64_create(NULL);
+ 
+    /* The tunnel's selector: the one struct method that takes the probe record. */
+    const uint32_t probe[2] = {DARWIN_TUNNEL_MAGIC, 0xffffffffu};
+diff --git a/src/virtio/vdrm/vdrm_darwin.h b/src/virtio/vdrm/vdrm_darwin.h
+index 84fe864..d7dd3c9 100644
+--- a/src/virtio/vdrm/vdrm_darwin.h
++++ b/src/virtio/vdrm/vdrm_darwin.h
+@@ -41,6 +41,9 @@ int vdrm_darwin_wait(struct vdrm_device *vdev, uint32_t ring, uint64_t fence, ui
+ uint32_t vdrm_darwin_bo_create_user(struct vdrm_device *vdev, void *address, size_t size, uint32_t blob_flags,
+                                     uint64_t blob_id, struct vdrm_ccmd_req *req);
+ 
++/* The size of a BO by handle (0 if unknown): for in-process imports whose fd carries no size. */
++uint64_t vdrm_darwin_bo_size(struct vdrm_device *vdev, uint32_t handle);
++
+ #ifdef __cplusplus
+ }
+ #endif

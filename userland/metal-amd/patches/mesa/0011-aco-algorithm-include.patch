@@ -1,0 +1,12 @@
+diff --git a/src/amd/compiler/aco_util.h b/src/amd/compiler/aco_util.h
+index 82d754f..9f20e80 100644
+--- a/src/amd/compiler/aco_util.h
++++ b/src/amd/compiler/aco_util.h
+@@ -12,6 +12,7 @@
+ #include "util/macros.h"
+ #include "util/u_math.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <cassert>
+ #include <cstddef>

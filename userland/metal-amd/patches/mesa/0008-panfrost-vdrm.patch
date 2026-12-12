@@ -1,0 +1,77 @@
+diff --git a/meson.build b/meson.build
+index dd900ff..1f1d202 100644
+--- a/meson.build
++++ b/meson.build
+@@ -211,6 +211,7 @@ elif gallium_drivers.contains('all')
+ endif
+ 
+ with_amdgpu_virtio = get_option('amdgpu-virtio')
++with_panfrost_vdrm = get_option('panfrost-virtio')
+ 
+ with_gallium_radeonsi = gallium_drivers.contains('radeonsi')
+ with_gallium_r300 = gallium_drivers.contains('r300')
+@@ -355,6 +356,7 @@ with_vdrm = [
+   with_amdgpu_virtio,
+   freedreno_kmds.contains('virtio'),
+   with_gallium_asahi,
++  with_panfrost_vdrm,
+   with_asahi_vk,
+   with_intel_virtio,
+ ].contains(true)
+diff --git a/meson.options b/meson.options
+index 5381229..2efdec1 100644
+--- a/meson.options
++++ b/meson.options
+@@ -233,6 +233,14 @@ option(
+   value : false,
+   description : 'use experimental virtio backend for radeonsi/radv',
+ )
++
++option(
++  'panfrost-virtio',
++  type : 'boolean',
++  value : false,
++  description : 'use experimental virtio backend for panfrost',
++)
++
+ option(
+   'imagination-srv',
+   type : 'boolean',
+@@ -925,6 +933,14 @@ option(
+                 'go to src/oneios/oneios_drm.c (there is no DRM on Darwin)',
+ )
+ 
++option(
++  'oneios-panfrost-screen',
++  type : 'boolean',
++  value : false,
++  description : 'OneiOS: build src/gallium/targets/oneios-panfrost (oneios_panfrost_screen_create: ' +
++                'the Panfrost pipe_screen over the Panfrost virtio context, with no GL or Vulkan frontend)',
++)
++
+ option(
+   'oneios-radeonsi-screen',
+   type : 'boolean',
+@@ -937,8 +953,8 @@ option(
+   'oneios-air-screen',
+   type : 'combo',
+   value : 'none',
+-  choices : ['none', 'radeonsi'],
+-  description : 'OneiOS: the screen of the AIR Metal library (src/gallium/targets/air-metal): none (only RWA_SOFTWARE=1 softpipe, the host test) or radeonsi (oneios_radeonsi_screen_create, the Galaxy A56)',
++  choices : ['none', 'radeonsi', 'panfrost'],
++  description : 'OneiOS: the screen of the AIR Metal library (src/gallium/targets/air-metal): none (only RWA_SOFTWARE=1 softpipe, the host test), radeonsi (oneios_radeonsi_screen_create, the Galaxy A56) or panfrost (oneios_panfrost_screen_create, the Galaxy A17)',
+ )
+ 
+ option(
+diff --git a/src/virtio/virtio-gpu/drm_hw.h b/src/virtio/virtio-gpu/drm_hw.h
+index 9f7244c..3a4f35f 100644
+--- a/src/virtio/virtio-gpu/drm_hw.h
++++ b/src/virtio/virtio-gpu/drm_hw.h
+@@ -31,6 +31,7 @@ struct virgl_renderer_capset_drm {
+ #define VIRTGPU_DRM_CONTEXT_MSM      1
+ #define VIRTGPU_DRM_CONTEXT_AMDGPU   2
+ #define VIRTGPU_DRM_CONTEXT_I915     3
++#define VIRTGPU_DRM_CONTEXT_PANFROST 5
+    uint32_t context_type;
+    uint32_t pad;
+    union {
