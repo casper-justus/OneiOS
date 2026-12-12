@@ -2650,6 +2650,31 @@ fn missing_resource_id(iov: &[Viov]) -> Option<u32> {
     (id != 0).then_some(id)
 }
 
+/// The first resource a `CMD_SUBMIT_3D`'s Panfrost SUBMIT payload names that does not exist yet, so the fast lane
+/// can wait for that one blob instead of draining the whole slow-lane snapshot. Only the Panfrost ccmd stream
+/// (cmd 1, res count at +28, payload at +32 — gpu3d_mali's layout) is scanned, and only the first 64 payload
+/// ids: a wrong guess just falls back to the snapshot wake in `finish_slow`.
+fn submit_missing_res(iov: &[Viov], exists: impl Fn(u32) -> bool) -> Option<u32> {
+    let mut buf = [0u8; HDR + 8 + 32 + 64 * 4];
+    let n = virtio::read_chain(iov, 0, &mut buf);
+    let at = HDR + 8; // the ccmd stream (the SUBMIT_3D size+pad precede it, as in serve)
+    if n < at + 32 || le::u32(&buf, at) != 1 {
+        return None;
+    }
+    let count = (le::u32(&buf, at + 28) as usize).min(64);
+    for i in 0..count {
+        let off = at + 32 + i * 4;
+        if off + 4 > n {
+            break;
+        }
+        let id = le::u32(&buf, off);
+        if id != 0 && !exists(id) {
+            return Some(id);
+        }
+    }
+    None
+}
+
 /// Extracts the created resource ID from `CMD_RESOURCE_CREATE_BLOB` or `CMD_RESOURCE_CREATE_2D` so `slow_worker` can
 /// hand the `core` baton straight back to a waiting fast-lane command as soon as its target resource is registered.
 fn created_resource_id(iov: &[Viov]) -> Option<u32> {
@@ -2815,6 +2840,9 @@ fn worker(dev: Arc<Virtio<Gpu>>) {
                     // yielding `fast_waiting` to `slow_worker`. Read `slow_queued` here, not before every fast command
                     // (a lock and unlock of `lanes` per command saved: YMGPwcca/OneiOS 8be9ec18).
                     let c = lock(&g.core);
+                    // A SUBMIT_3D names many resources: wait for the first missing one, not the snapshot.
+                    let wanted_res = wanted_res
+                        .or_else(|| submit_missing_res(chain, |id| c.blob(id).is_some() || c.find(id).is_some()));
                     let already = wanted_res.is_some_and(|id| c.blob(id).is_some() || c.find(id).is_some());
                     let mut l = lock(&g.lanes);
                     if already || l.slow_done >= l.slow_queued {

@@ -2526,3 +2526,24 @@ fn slow_completion_signals_only_the_ready_fast_dependency() {
     assert_eq!(lanes.fast_waiting, 1);
     assert!(!lanes.is_idle(), "later slow jobs need not finish before resuming fast work");
 }
+
+#[test]
+fn submit_missing_res_finds_first_missing_payload_id() {
+    // A CMD_SUBMIT_3D chain: virtio header, size+pad, then one Panfrost SUBMIT ccmd
+    // (cmd 1, res count at +28, payload ids at +32).
+    let mut buf = vec![0u8; HDR + 8 + 32 + 4 * 3];
+    buf[0..4].copy_from_slice(&CMD_SUBMIT_3D.to_le_bytes());
+    let ccmd = HDR + 8;
+    buf[ccmd..ccmd + 4].copy_from_slice(&1u32.to_le_bytes());
+    buf[ccmd + 28..ccmd + 32].copy_from_slice(&3u32.to_le_bytes());
+    for (i, id) in [7u32, 9, 11].iter().enumerate() {
+        buf[ccmd + 32 + i * 4..ccmd + 36 + i * 4].copy_from_slice(&id.to_le_bytes());
+    }
+    let chain = [unsafe { Viov::from_raw(buf.as_mut_ptr(), buf.len() as u32, false) }];
+    assert_eq!(submit_missing_res(&chain, |id| id == 7), Some(9));
+    assert_eq!(submit_missing_res(&chain, |id| id != 11), Some(11));
+    assert_eq!(submit_missing_res(&chain, |_| true), None);
+    // Not a SUBMIT ccmd: no scan.
+    buf[ccmd..ccmd + 4].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(submit_missing_res(&chain, |_| false), None);
+}

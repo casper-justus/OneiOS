@@ -203,8 +203,10 @@ struct Atom {
 #[derive(Default)]
 struct SubStats {
     n: AtomicU64,
+    retired: AtomicU64,
     sum_us: AtomicU64,
     max_us: AtomicU64,
+    synced_bytes: AtomicU64,
 }
 
 /// What the reader thread shares with the submit path of one context.
@@ -218,6 +220,9 @@ struct CtxShared {
     retire: Option<Retire>,
     log: LogFn,
     stats: Arc<SubStats>,
+    /// The render server's context (its name contains "backboardd"): its submits
+    /// feed frame_path's `frame:` stages, as KGSL's render context does.
+    render: bool,
 }
 
 #[derive(Default)]
@@ -659,12 +664,16 @@ impl Mali {
         }
         st.since = now;
         let subs = self.stats.n.swap(0, Ordering::Relaxed);
+        let retired = self.stats.retired.swap(0, Ordering::Relaxed);
         let sub_sum = self.stats.sum_us.swap(0, Ordering::Relaxed);
         let sub_max = self.stats.max_us.swap(0, Ordering::Relaxed);
+        let synced = self.stats.synced_bytes.swap(0, Ordering::Relaxed);
+        let pending: usize =
+            st.ctx.values().map(|c| c.shared.pending.lock().unwrap_or_else(|e| e.into_inner()).len()).sum();
         (self.log)(
             1,
             &format!(
-                "gpu: 10 s: host blobs {} ({} MiB), made +{} unref'd +{}, refused {}; submissions +{} (submit->retire mean {} us max {} us)",
+                "gpu: 10 s: host blobs {} ({} MiB), made +{} unref'd +{}, refused {}; submissions +{} (submit->retire mean {} us max {} us), retired +{}, pending {}, synced +{} MiB",
                 st.res.len(),
                 st.res
                     .values()
@@ -678,8 +687,11 @@ impl Mali {
                 st.t.blob_sum,
                 self.errors.load(Ordering::Relaxed),
                 subs,
-                if subs > 0 { sub_sum / subs } else { 0 },
+                if retired > 0 { sub_sum / retired } else { 0 },
                 sub_max,
+                retired,
+                pending,
+                synced >> 20,
             ),
         );
         st.t.blob_n = 0;
@@ -888,6 +900,8 @@ impl Mali {
         // thread, matched by tag), then signal the reader: its poll for this job's events
         // starts now, after the submit (see signal_submit).
         shared.stats.n.fetch_add(1, Ordering::Relaxed);
+        shared.stats.synced_bytes.fetch_add(ranges.iter().map(|r| r.len).sum::<u64>(), Ordering::Relaxed);
+        let submitted = now_us();
         shared.pending.lock().unwrap_or_else(|e| e.into_inner()).push_back(Atom {
             tag,
             ring: 0,
@@ -895,8 +909,11 @@ impl Mali {
             stamped: false,
             completed: false,
             ranges,
-            submitted_us: now_us(),
+            submitted_us: submitted,
         });
+        if shared.render {
+            crate::frame_path::render_submit(submitted);
+        }
         shared.signal_submit();
         Ok(None)
     }
@@ -933,11 +950,41 @@ fn reader_loop(ctx_id: u32, shared: Arc<CtxShared>) {
             }
             if atom.submitted_us != 0 {
                 let lat = now_us().saturating_sub(atom.submitted_us);
+                shared.stats.retired.fetch_add(1, Ordering::Relaxed);
                 shared.stats.sum_us.fetch_add(lat, Ordering::Relaxed);
                 shared.stats.max_us.fetch_max(lat, Ordering::Relaxed);
+                if shared.render {
+                    crate::frame_path::render_retired(now_us(), lat);
+                }
             }
             if let Some(retire) = &shared.retire {
                 retire(ctx_id, atom.ring, atom.fence);
+            }
+            continue;
+        }
+        // Drop a completed atom no fence stamped (an unfenced tiler job: its batch's fence
+        // went to the frag atom behind it), but only once a newer atom exists behind it —
+        // a fence for it is stamped synchronously with its own submit, so by then none is
+        // coming. Ranges are synced like a retire's; no fence is signalled.
+        let dropped = {
+            let mut pend = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+            match pend.iter().position(|a| a.completed && !a.stamped) {
+                Some(i) if i + 1 < pend.len() => Some(pend.remove(i).expect("position checked")),
+                _ => None,
+            }
+        };
+        if let Some(atom) = dropped {
+            for rg in &atom.ranges {
+                let mut sy = KbaseMemSync { addr: rg.addr, gpu_addr: rg.gpu_addr, len: rg.len, ty: 2, pad: 0 };
+                if let Err(e) = call(fd, KBASE_IOCTL_MEM_SYNC, &mut sy) {
+                    (shared.log)(
+                        0,
+                        &format!(
+                            "gpu: mali: context {ctx_id}: post-submit MEM_SYNC of {} bytes at 0x{:x}: {e}",
+                            rg.len, rg.gpu_addr
+                        ),
+                    );
+                }
             }
             continue;
         }
@@ -1038,6 +1085,7 @@ impl Gpu3d for Mali {
             retire: self.retire.get().cloned(),
             log: self.log,
             stats: self.stats.clone(),
+            render: name.contains("backboardd"),
         });
         let sh = shared.clone();
         std::thread::spawn(move || reader_loop(id, sh));
@@ -1112,13 +1160,16 @@ impl Gpu3d for Mali {
             let c = st.ctx.get(&id).ok_or(Errno(libc::EINVAL))?;
             c.shared.clone()
         };
-        // Stamp the oldest unstamped atom (the job submitted just before this fence; ring 0
-        // is the guest's CPU timeline and stamps the same way). The reader thread retires it
-        // once its completion event arrives, syncing its ranges first. With no atom in
-        // flight the fence retires at once (tag-0 placeholder, already completed).
+        // Stamp the newest unstamped atom: virtio calls this immediately after the fenced
+        // command, so the newest unstamped atom is that command's frag job. (The oldest was
+        // the batch's unfenced tiler: the fence retired when the tiler completed — before
+        // the frag ran — and one unstamped atom leaked per batch for the whole session.)
+        // The reader thread retires it once its completion event arrives, syncing its ranges
+        // first. With no atom in flight the fence retires at once (tag-0 placeholder,
+        // already completed).
         {
             let mut pend = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(a) = pend.iter_mut().find(|a| !a.stamped) {
+            if let Some(a) = pend.iter_mut().rev().find(|a| !a.stamped) {
                 a.ring = ring;
                 a.fence = fence;
                 a.stamped = true;
