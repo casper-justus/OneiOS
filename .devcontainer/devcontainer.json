@@ -1,0 +1,14 @@
+{
+  "name": "OneiOS build",
+  "image": "mcr.microsoft.com/devcontainers/universal:linux",
+  "remoteEnv": {
+    "ANDROID_SDK_ROOT": "/usr/local/lib/android/sdk",
+    "ANDROID_HOME": "/usr/local/lib/android/sdk"
+  },
+  "postCreateCommand": "bash .github/scripts/setup-build.sh && scripts/setup/get-references.sh",
+  "customizations": {
+    "vscode": {
+      "extensions": ["rust-lang.rust-analyzer"]
+    }
+  }
+}
