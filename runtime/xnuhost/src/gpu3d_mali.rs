@@ -197,6 +197,8 @@ struct Atom {
     completed: bool,
     ranges: Vec<SyncRange>,
     submitted_us: u64,
+    /// The job chain's GPU VA at submit (0 for the no-atom placeholder fence).
+    jc: u64,
 }
 
 /// Submission counters for the periodic report (submit -> retire latency).
@@ -910,6 +912,7 @@ impl Mali {
             completed: false,
             ranges,
             submitted_us: submitted,
+            jc: jc_va,
         });
         if shared.render {
             crate::frame_path::render_submit(submitted);
@@ -936,6 +939,7 @@ fn reader_loop(ctx_id: u32, shared: Arc<CtxShared>) {
             pend.iter().position(|a| a.completed && a.stamped).map(|i| pend.remove(i).expect("position checked"))
         };
         if let Some(atom) = done {
+            let sync_start = now_us();
             for rg in &atom.ranges {
                 let mut sy = KbaseMemSync { addr: rg.addr, gpu_addr: rg.gpu_addr, len: rg.len, ty: 2, pad: 0 };
                 if let Err(e) = call(fd, KBASE_IOCTL_MEM_SYNC, &mut sy) {
@@ -950,6 +954,23 @@ fn reader_loop(ctx_id: u32, shared: Arc<CtxShared>) {
             }
             if atom.submitted_us != 0 {
                 let lat = now_us().saturating_sub(atom.submitted_us);
+                if lat > 1_000_000 {
+                    // A job that took seconds to retire: the guest's fence completed long
+                    // ago through an early path, so surfaces are read before this job's
+                    // writes land (black frames). Name it: sync time split out below.
+                    (shared.log)(
+                        0,
+                        &format!(
+                            "gpu: mali: context {ctx_id}: slow retire {} ms (submit->sync {} ms, jc {:#x}, {} ranges, {} MiB, fence {})",
+                            lat / 1000,
+                            sync_start.saturating_sub(atom.submitted_us) / 1000,
+                            atom.jc,
+                            atom.ranges.len(),
+                            atom.ranges.iter().map(|r| r.len).sum::<u64>() >> 20,
+                            atom.fence
+                        ),
+                    );
+                }
                 shared.stats.retired.fetch_add(1, Ordering::Relaxed);
                 shared.stats.sum_us.fetch_add(lat, Ordering::Relaxed);
                 shared.stats.max_us.fetch_max(lat, Ordering::Relaxed);
@@ -1182,6 +1203,7 @@ impl Gpu3d for Mali {
                     completed: true,
                     ranges: Vec::new(),
                     submitted_us: 0,
+                    jc: 0,
                 });
             }
         }
