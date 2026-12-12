@@ -702,8 +702,16 @@ impl Mali {
                 let res = match st.blob_res.get(&(ctx_id, blob_id)) {
                     Some(r) => *r,
                     None => {
-                        err!(self, "gpu: mali: context {ctx_id}: CREATE_BO blob_id {blob_id} in no created blob");
-                        return Err(Errno(libc::EINVAL));
+                        // The blob's RESOURCE_CREATE_BLOB is still in flight on the slow lane
+                        // (SUBMIT_3D overtakes it): import is deferred to GET_BO_OFFSET /
+                        // submit time, which object_for does on demand. Not an error.
+                        (self.log)(
+                            2,
+                            &format!(
+                                "gpu: mali: context {ctx_id}: CREATE_BO blob_id {blob_id} not yet created, deferred"
+                            ),
+                        );
+                        return Ok(None);
                     }
                 };
                 drop(c);
