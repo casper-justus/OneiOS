@@ -303,7 +303,7 @@ fn probe_imports(log: LogFn) {
         | super::uapi::BASE_MEM_IMPORT_SHARED
         | super::uapi::BASE_MEM_COHERENT_SYSTEM;
     let mut imported: Vec<(u64, usize, u64)> = Vec::new(); // (cookie, map ptr, size)
-    for (off, mib) in [(0u64, 16u64), (16 << 20, 16), (256u64 << 20 - (64 << 20), 64)] {
+    for (off, mib) in [(0u64, 16u64), (16 << 20, 16), (192 << 20, 64)] {
         let bytes = mib << 20;
         let Ok(mut chunks) =
             crate::gpu3d::udmabufs_at(fd.as_raw_fd(), 0, total, &[Entry::new(off, bytes as u32)], bytes, 1 << 20)
@@ -312,7 +312,11 @@ fn probe_imports(log: LogFn) {
             continue;
         };
         let dmabuf = chunks.pop().expect("one chunk").fd.as_raw_fd();
-        let mut mi = super::uapi::KbaseMemImport::new_in(flags, (&dmabuf as *const _) as u64, super::uapi::BASE_MEM_IMPORT_TYPE_UMM);
+        let mut mi = super::uapi::KbaseMemImport::new_in(
+            flags,
+            (&dmabuf as *const _) as u64,
+            super::uapi::BASE_MEM_IMPORT_TYPE_UMM,
+        );
         if super::uapi::call(node.as_raw_fd(), super::uapi::KBASE_IOCTL_MEM_IMPORT, &mut mi).is_err() {
             log(1, &format!("gpu: self-test: probe: MEM_IMPORT {mib} MiB at {off} failed"));
             continue;
@@ -330,7 +334,13 @@ fn probe_imports(log: LogFn) {
             )
         };
         let va = if p == libc::MAP_FAILED { cookie } else { p as u64 };
-        log(1, &format!("gpu: self-test: probe: import {mib} MiB at {off}: cookie {cookie:#x} va {va:#x} flags_out {:#x}", mi.out_flags()));
+        log(
+            1,
+            &format!(
+                "gpu: self-test: probe: import {mib} MiB at {off}: cookie {cookie:#x} va {va:#x} flags_out {:#x}",
+                mi.out_flags()
+            ),
+        );
         imported.push((cookie, if p == libc::MAP_FAILED { 0 } else { p as usize }, bytes));
     }
     for (cookie, ptr, bytes) in imported {
