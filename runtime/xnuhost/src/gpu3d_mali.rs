@@ -9,7 +9,7 @@ pub mod uapi;
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use xh_core::bytes::le;
 
 use crate::gpu3d::{Chunk, Entry, Errno, Gpu3d, LogFn, Pages, Retire, CAPSET_DRM};
@@ -65,7 +65,7 @@ pub fn available() -> bool {
 
 /// Opens the kbase node and checks the driver version (11.x here).
 pub fn open_node() -> Result<OwnedFd, String> {
-    let fd = unsafe { OwnedFd::from_raw_fd(libc::open(NODE.as_ptr().cast(), libc::O_RDWR | libc::O_CLOEXEC)) };
+    let fd = unsafe { OwnedFd::from_raw_fd(libc::open(c"/dev/mali0".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC)) };
     if fd.as_raw_fd() < 0 {
         return Err(format!("{NODE}: {}", std::io::Error::last_os_error()));
     }
@@ -178,11 +178,73 @@ struct SyncRange {
     len: u64,
 }
 
+/// One submitted job awaiting its fence: tracked by the atom tag the kernel echoes in the
+/// completion event's second word (the byte at jc_buf+0x28 of the submit), so the reader
+/// retires it only when that job has actually executed, not on the submit-accept event
+/// (tag 0) the kernel queues at JOB_SUBMIT: on a cold GPU execution follows the accept
+/// event by tens of ms, and retiring on it races the guest's buffer reads (measured).
+struct Atom {
+    tag: u8,
+    ring: u32,
+    fence: u64,
+    stamped: bool,
+    completed: bool,
+    ranges: Vec<SyncRange>,
+}
+
 /// What the reader thread shares with the submit path of one context.
 struct CtxShared {
     fd: OwnedFd,
-    /// Fences submitted and not yet retired, in submission order: (ring, fence, ranges to sync after).
-    pending: Mutex<VecDeque<(u32, u64, Vec<SyncRange>)>>,
+    /// Jobs submitted and not yet retired, in submission order.
+    pending: Mutex<VecDeque<Atom>>,
+    /// The reader's coordination state, under `wake` (lock order: reader, then pending).
+    reader: Mutex<ReaderState>,
+    wake: Condvar,
+    retire: Option<Retire>,
+    log: LogFn,
+}
+
+#[derive(Default)]
+struct ReaderState {
+    /// Next atom tag to allocate (1-based, wraps skipping 0 and tags still in flight).
+    next_tag: u8,
+    closed: bool,
+}
+
+impl CtxShared {
+    /// The next free atom tag for a submit.
+    fn alloc_tag(&self) -> u8 {
+        let mut st = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let pend = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            st.next_tag = st.next_tag.wrapping_add(1);
+            let t = st.next_tag;
+            if t != 0 && !pend.iter().any(|a| a.tag == t) {
+                return t;
+            }
+        }
+    }
+
+    /// After a JOB_SUBMIT (its atom is pending): wake the reader so it polls for events. The
+    /// poll is entered after the submit: on this DDK a poll/read already waiting when the job
+    /// is submitted can miss its events (measured with standalone probes; a poll entered
+    /// after the submit always sees them), so the reader waits here on a condvar instead of
+    /// sitting in poll across submits.
+    fn signal_submit(&self) {
+        self.wake.notify_all();
+    }
+
+    /// After a fence stamp: wake the reader to retire a completed atom.
+    fn signal_stamp(&self) {
+        self.wake.notify_all();
+    }
+
+    fn close(&self) {
+        let mut st = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        drop(st);
+        self.wake.notify_all();
+    }
 }
 
 struct Context {
@@ -649,28 +711,27 @@ impl Mali {
         for i in 0..n {
             res_ids.push(le::u32(req, ccmd::SUBMIT_PAYLOAD + i * 4));
         }
-        // Import every BO the job names (and the JC's own), then sync their ranges.
+        // Import every BO the job names, one sync range per BO from object_for's tuple
+        // (gpu_va, size, host_ptr): MEM_SYNC{addr: gpu_va, gpu_addr: host_ptr, len: size}.
         let mut ranges = Vec::new();
         for &res in &res_ids {
             let (va, size, host) = self.object_for(st, ctx_id, res)?;
-            let cookie = st.ctx.get(&ctx_id).and_then(|c| c.objects.get(&res)).map(|o| o.parts[0].cookie).unwrap_or(va);
-            ranges.push(SyncRange { addr: host as u64, gpu_addr: cookie, len: size });
+            ranges.push(SyncRange { addr: va, gpu_addr: host as u64, len: size });
         }
-        // The JC's BO may not be in the payload: translate the guest JC VA to its cookie VA.
+        // The JC's BO may not be in the payload: add its range too, and verify the JC lands in
+        // an imported BO. The VA passes through unchanged: GET_BO_OFFSET returned the mmap VA,
+        // and on this DDK that is the GPU VA the kernel registered (SAME_VA), so descriptor-
+        // internal pointers and the JC array element are already kernel VAs.
         let jc_va = {
             let mut found = 0u64;
             if let Some(c) = st.ctx.get(&ctx_id) {
-                'outer: for o in c.objects.values() {
+                for o in c.objects.values() {
                     if jc >= o.gpu_va && jc < o.gpu_va + o.size {
-                        let off = jc - o.gpu_va;
-                        let mut base = 0u64;
-                        for part in &o.parts {
-                            if off < base + part.size {
-                                found = part.cookie + (off - base);
-                                break 'outer;
-                            }
-                            base += part.size;
+                        found = jc;
+                        if !ranges.iter().any(|r| r.addr == o.gpu_va && r.len == o.size) {
+                            ranges.push(SyncRange { addr: o.gpu_va, gpu_addr: o.host_ptr as u64, len: o.size });
                         }
+                        break;
                     }
                 }
             }
@@ -680,58 +741,63 @@ impl Mali {
             err!(self, "gpu: mali: context {ctx_id}: SUBMIT jc 0x{jc:x} in no imported BO");
             return Err(Errno(libc::EINVAL));
         }
-        let _ = requirements;
-        let fd = st.ctx.get(&ctx_id).ok_or(Errno(libc::EINVAL))?.fd.as_raw_fd();
+        let (fd, shared) = {
+            let c = st.ctx.get(&ctx_id).ok_or(Errno(libc::EINVAL))?;
+            (c.fd.as_raw_fd(), c.shared.clone())
+        };
         self.sync_ranges_now(fd, &ranges);
-        // The JC array on the stack: one GPU VA (the translated chain head).
-        let jcs = [jc_va];
+        // The JC array on the stack: a zeroed 64-byte buffer with the chain head in [0] and the
+        // atom sideband at +0x28: this job's tag byte, a count byte (1), and the translated-
+        // requirements word at +0x2c (1 when the FS bit is set, else requirements+1). The
+        // kernel echoes the tag in the completion event's second word; the reader matches on
+        // it (see Atom). Tag 0 is never allocated: it marks the submit-accept event.
+        let tag = shared.alloc_tag();
+        let reqword: u64 = if requirements & 1 != 0 { 1 } else { requirements as u64 + 1 };
+        let mut jcs = [0u64; 8];
+        jcs[0] = jc_va;
+        jcs[5] = (tag as u64) | (1 << 8) | (reqword << 32);
         let mut js = KbaseJobSubmit { jc: jcs.as_ptr() as u64, nr: 1, flags: 0x40 };
         call(fd, KBASE_IOCTL_JOB_SUBMIT, &mut js).map_err(|e| {
             err!(self, "gpu: mali: context {ctx_id}: JOB_SUBMIT jc 0x{jc_va:x}: {e}");
             e
         })?;
-        // Record the ranges to sync again when the job retires (reader thread).
-        if let Some(c) = st.ctx.get(&ctx_id) {
-            let mut pend = c.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pend.push_back((0, 0, ranges));
-        }
+        // Record the atom to sync and retire when its completion event arrives (reader
+        // thread, matched by tag), then signal the reader: its poll for this job's events
+        // starts now, after the submit (see signal_submit).
+        shared.pending.lock().unwrap_or_else(|e| e.into_inner()).push_back(Atom {
+            tag,
+            ring: 0,
+            fence: 0,
+            stamped: false,
+            completed: false,
+            ranges,
+        });
+        shared.signal_submit();
         Ok(None)
     }
 }
 
-/// The reader thread of one context: poll the kbase fd for job-done events, drain them, sync the
-/// finished jobs' ranges, and retire their fences in submission order.
-fn reader_loop(ctx_id: u32, shared: Arc<CtxShared>, retire: Retire, log: LogFn) {
+/// The reader thread of one context: while jobs are in flight, poll the kbase fd for events
+/// (the poll for a job is entered only after its submit: a waiter already registered at
+/// submit time can miss its events on this DDK, measured; see CtxShared::signal_submit),
+/// match completion events to atoms by tag and retire stamped atoms, syncing each finished
+/// job's ranges first. Submit-accept events (tag 0) and unmatched events are ignored: the
+/// job may not have executed yet when its accept event arrives.
+fn reader_loop(ctx_id: u32, shared: Arc<CtxShared>) {
     let fd = shared.fd.as_raw_fd();
     let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 24];
     loop {
-        let r = unsafe { libc::poll(&mut pfd, 1, 100) };
-        if r < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        if r == 0 {
-            continue;
-        }
-        // One readable batch: one event per completed job, in order. Drain them, retiring the
-        // oldest pending fence per event (syncing its ranges first, as the submitter recorded).
-        loop {
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                break;
-            }
-            let done = {
-                let mut pend = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
-                pend.pop_front()
-            };
-            let Some((ring, fence, ranges)) = done else { break };
-            for rg in &ranges {
-                let mut sy = KbaseMemSync { addr: rg.addr, gpu_addr: rg.gpu_addr, len: rg.len, ty: 1, pad: 0 };
+        // Retire the oldest completed+stamped atom, if any.
+        let done = {
+            let mut pend = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pend.iter().position(|a| a.completed && a.stamped).map(|i| pend.remove(i).expect("position checked"))
+        };
+        if let Some(atom) = done {
+            for rg in &atom.ranges {
+                let mut sy = KbaseMemSync { addr: rg.addr, gpu_addr: rg.gpu_addr, len: rg.len, ty: 2, pad: 0 };
                 if let Err(e) = call(fd, KBASE_IOCTL_MEM_SYNC, &mut sy) {
-                    log(
+                    (shared.log)(
                         0,
                         &format!(
                             "gpu: mali: context {ctx_id}: post-submit MEM_SYNC of {} bytes at 0x{:x}: {e}",
@@ -740,9 +806,40 @@ fn reader_loop(ctx_id: u32, shared: Arc<CtxShared>, retire: Retire, log: LogFn) 
                     );
                 }
             }
-            if fence != 0 {
-                retire(ctx_id, ring, fence);
+            if let Some(retire) = &shared.retire {
+                retire(ctx_id, atom.ring, atom.fence);
             }
+            continue;
+        }
+        if shared.reader.lock().unwrap_or_else(|e| e.into_inner()).closed {
+            return;
+        }
+        let has_incomplete = shared.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|a| !a.completed);
+        if has_incomplete {
+            // One event per readiness, exactly 24 bytes (a wider read could swallow the next
+            // job's event). The fd stays blocking; poll readability means the read is at once.
+            let r = unsafe { libc::poll(&mut pfd, 1, 20) };
+            if r > 0 {
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n == 24 {
+                    let tag = buf[4];
+                    if tag != 0 {
+                        let mut pend = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(a) = pend.iter_mut().find(|a| a.tag == tag) {
+                            a.completed = true;
+                        }
+                    }
+                }
+            } else if r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        } else {
+            // Nothing in flight and nothing to retire: wait for the next submit/stamp.
+            let st = shared.reader.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return;
+            }
+            let _guard = shared.wake.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -794,19 +891,25 @@ impl Gpu3d for Mali {
             (self.log)(1, &format!("gpu: context {id} xnu:{name}: mali (kbase {NODE})"));
         }
         let dup_fd = unsafe { OwnedFd::from_raw_fd(libc::dup(fd.as_raw_fd())) };
-        let shared = Arc::new(CtxShared { fd: dup_fd, pending: Mutex::new(VecDeque::new()) });
-        if let Some(retire) = self.retire.get().cloned() {
-            let sh = shared.clone();
-            let lg = self.log;
-            std::thread::spawn(move || reader_loop(id, sh, retire, lg));
-        }
+        let shared = Arc::new(CtxShared {
+            fd: dup_fd,
+            pending: Mutex::new(VecDeque::new()),
+            reader: Mutex::new(ReaderState::default()),
+            wake: Condvar::new(),
+            retire: self.retire.get().cloned(),
+            log: self.log,
+        });
+        let sh = shared.clone();
+        std::thread::spawn(move || reader_loop(id, sh));
         st.ctx.insert(id, Context { fd, name, shmem: None, objects: HashMap::new(), shared });
         Ok(())
     }
 
     fn ctx_destroy(&self, id: u32) {
         let gone = self.st().ctx.remove(&id);
-        drop(gone);
+        if let Some(c) = gone {
+            c.shared.close();
+        }
     }
 
     fn submit(&self, id: u32, commands: &[u8]) -> Result<(), Errno> {
@@ -864,34 +967,26 @@ impl Gpu3d for Mali {
     }
 
     fn submit_fence(&self, id: u32, ring: u32, fence: u64) -> Result<(), Errno> {
-        let (fd, shared) = {
+        let shared = {
             let st = self.st();
             let c = st.ctx.get(&id).ok_or(Errno(libc::EINVAL))?;
-            (c.fd.as_raw_fd(), c.shared.clone())
+            c.shared.clone()
         };
-        if ring == 0 {
-            // The guest's CPU timeline: the just-submitted job is this fence's; sync its ranges
-            // and retire at once (the reader thread retires the rest from job-done events).
-            let done = {
-                let mut pend = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
-                pend.pop_front()
-            };
-            if let Some((_, _, ranges)) = done {
-                self.sync_ranges_now(fd, &ranges);
+        // Stamp the oldest unstamped atom (the job submitted just before this fence; ring 0
+        // is the guest's CPU timeline and stamps the same way). The reader thread retires it
+        // once its completion event arrives, syncing its ranges first. With no atom in
+        // flight the fence retires at once (tag-0 placeholder, already completed).
+        {
+            let mut pend = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(a) = pend.iter_mut().find(|a| !a.stamped) {
+                a.ring = ring;
+                a.fence = fence;
+                a.stamped = true;
+            } else {
+                pend.push_back(Atom { tag: 0, ring, fence, stamped: true, completed: true, ranges: Vec::new() });
             }
-            if let Some(retire) = self.retire.get() {
-                retire(id, ring, fence);
-            }
-            return Ok(());
         }
-        // A ring fence: stamp the pending head (the job submitted just before it).
-        let mut pend = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(front) = pend.front_mut() {
-            front.0 = ring;
-            front.1 = fence;
-        } else {
-            pend.push_back((ring, fence, Vec::new()));
-        }
+        shared.signal_stamp();
         Ok(())
     }
 

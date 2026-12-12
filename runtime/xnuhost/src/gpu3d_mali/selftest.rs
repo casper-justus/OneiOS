@@ -13,13 +13,13 @@ use std::time::{Duration, Instant};
 use xh_core::bytes::le;
 
 const BO_SIZE: u64 = 8192;
-const BO_OFF: u64 = 0x100000;
+const BO_OFF: u64 = 0x10000;
 const PHYS: u64 = 0x8000_0000;
 const MAGIC: u64 = 0xfeed_face_cafe_beef;
 const PANFROST_JD_REQ_FS: u32 = 0x01;
 const RAM_SIZE: usize = 16 << 20;
 const POOL_OFF: u64 = 8 << 20;
-const POOL_SIZE: u64 = 1 << 20;
+const POOL_SIZE: u64 = 8 << 20;
 
 fn fail(log: LogFn, what: &str, why: impl std::fmt::Display) -> String {
     log(0, &format!("gpu: self-test: FAIL at {what}: {why}"));
@@ -81,12 +81,15 @@ pub fn run(log: LogFn) -> Result<(), String> {
     pass(log, "capset 6 context 5 version 1.1".to_owned());
 
     // The fake guest RAM (one memfd; the pool is its second half, as mem.rs lays out a session).
-    let fd = unsafe { libc::memfd_create(c"xnuhost-selftest".as_ptr(), 0) };
+    let fd = unsafe { libc::memfd_create(c"xnuhost-selftest".as_ptr(), libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
         return Err(fail(log, "memfd", std::io::Error::last_os_error()));
     }
     if unsafe { libc::ftruncate(fd, RAM_SIZE as _) } < 0 {
         return Err(fail(log, "ftruncate", std::io::Error::last_os_error()));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) } < 0 {
+        return Err(fail(log, "sealing the memfd", std::io::Error::last_os_error()));
     }
     let base = unsafe {
         libc::mmap(std::ptr::null_mut(), RAM_SIZE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
@@ -127,8 +130,8 @@ pub fn run(log: LogFn) -> Result<(), String> {
     g.create_blob(7, 100, BLOB_HOST3D, BLOB_FLAG_MAPPABLE, 1, 0x4000, &[])
         .map_err(|e| fail(log, "the shmem blob", e))?;
     pass(log, "context 7 + shmem (rsp_mem_offset 8)".to_owned());
-    // The shmem is the pool's first allocation: pool offset 0, responses at +8.
-    let shmem = POOL_OFF;
+    // The shmem is the pool's first allocation (past its guard), responses at +8 in it.
+    let shmem = POOL_OFF + crate::gpu3d::POOL_GUARD + 8; // responses live at shmem+8
 
     // 3. GET_PARAM GPU_PROD_ID.
     {
