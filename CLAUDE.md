@@ -7,6 +7,12 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 
 ## The owner's rules (read these first)
 
+> **Ask before every phone switch (2026-12-12).** Never run `oneios-tool phone switch` (or any boot) without asking
+> the owner first and getting an explicit go-ahead, stating beforehand what will boot (runtime/addon/conf) and
+> why. The phone is in the owner's hand; an unasked switch blanks One UI mid-use. The same applies to destructive
+> phone state changes (moving/deleting the guest Data image, clearing the OneOS app's data, restaging images):
+> propose first, wait for the answer. `phone return`, log pulls, conf edits and status checks do not need asking.
+
 > **Fix, do not only probe (2026-11-15).** Every attempt (a commit, a phone boot, a helper's task) is a **fix**, or a
 > fix plus a lasting debugging tool. Never a change that only adds log lines or switches "to see on the next boot".
 > 1. Start from the logs we already have: `out/session-logs/`, iOS's own log (`oneios-tool phone pull-log`,
