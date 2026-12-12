@@ -427,6 +427,28 @@ impl Mali {
         let mut total = 0u64;
         let mut base_va = 0u64;
         let mut prev_end = 0u64;
+        // Multi-chunk BOs (the guest's 128 MiB workspace) must land at adjacent VAs in chunk
+        // order, but per-chunk mmap(NULL) placement is arbitrary (measured: chunk 2 below
+        // chunk 1). Reserve the whole range PROT_NONE first, then MAP_FIXED each chunk in.
+        let whole: u64 = chunks.iter().map(|ch| ch.size).sum();
+        let mut reserve: usize = 0;
+        if chunks.len() > 1 {
+            // SAFETY: an anonymous reservation replaced chunk by chunk below (MAP_FIXED);
+            // freed whole on the error paths.
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    whole as usize,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            if p != libc::MAP_FAILED {
+                reserve = p as usize;
+            }
+        }
         for chunk in chunks {
             let size = chunk.size;
             total += size;
@@ -444,6 +466,10 @@ impl Mali {
             if let Err(e) = call(fd, KBASE_IOCTL_MEM_IMPORT, &mut mi) {
                 err!(self, "gpu: mali: MEM_IMPORT of a {size} byte BO: {e}");
                 self.free_parts(fd, parts);
+                if reserve != 0 {
+                    // SAFETY: the reservation from above, parts already unmapped.
+                    unsafe { libc::munmap(reserve as *mut libc::c_void, whole as usize) };
+                }
                 return Err(e);
             }
             let cookie = mi.out_gpu_va();
@@ -462,15 +488,16 @@ impl Mali {
             let mut gpu_va = cookie;
             if same_va {
                 // SAFETY: a shared map of the import at its cookie offset, unmapped in free_parts.
+                // Into the reservation at this chunk's offset when there is one (MAP_FIXED
+                // replaces the PROT_NONE placeholder), else wherever the kernel puts it.
+                let at = if reserve != 0 {
+                    (reserve as u64 + total - size) as *mut libc::c_void
+                } else {
+                    std::ptr::null_mut()
+                };
+                let flags = if reserve != 0 { libc::MAP_SHARED | libc::MAP_FIXED } else { libc::MAP_SHARED };
                 let p = unsafe {
-                    libc::mmap(
-                        std::ptr::null_mut(),
-                        size as usize,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_SHARED,
-                        fd,
-                        cookie as libc::off_t,
-                    )
+                    libc::mmap(at, size as usize, libc::PROT_READ | libc::PROT_WRITE, flags, fd, cookie as libc::off_t)
                 };
                 if p != libc::MAP_FAILED {
                     map_ptr = p as usize;
@@ -484,6 +511,10 @@ impl Mali {
                 );
                 parts.push(ObjPart { cookie, same_va, map_ptr, size, chunk: Some(chunk) });
                 self.free_parts(fd, parts);
+                if reserve != 0 {
+                    // SAFETY: the reservation from above, parts already unmapped.
+                    unsafe { libc::munmap(reserve as *mut libc::c_void, whole as usize) };
+                }
                 return Err(Errno(libc::ENOMEM));
             }
             if parts.is_empty() {
@@ -638,9 +669,9 @@ impl Mali {
         if st.res.contains_key(&res) {
             return Err(refuse("resource in use"));
         }
-        if size > MAX_BO {
-            return Err(refuse("over the 64 MiB one-import limit"));
-        }
+        // No total-size cap here: pages() splits the blob into <=MAX_BO udmabuf chunks and
+        // import_pages imports them back to back at adjacent VAs (the guest's 128 MiB
+        // workspace BO rides on this). Per-import limits fail in import_pages instead.
         match blob_mem {
             x if x == crate::gpu3d::BLOB_HOST3D => {
                 let c = st.ctx.get_mut(&ctx_id).ok_or(Errno(libc::EINVAL))?;
@@ -764,7 +795,10 @@ impl Mali {
         // (gpu_va, size, host_ptr): MEM_SYNC{addr: gpu_va, gpu_addr: host_ptr, len: size}.
         let mut ranges = Vec::new();
         for &res in &res_ids {
-            let (va, size, host) = self.object_for(st, ctx_id, res)?;
+            let (va, size, host) = self.object_for(st, ctx_id, res).map_err(|e| {
+                err!(self, "gpu: mali: context {ctx_id}: SUBMIT payload res {res}: {e}");
+                e
+            })?;
             ranges.push(SyncRange { addr: va, gpu_addr: host as u64, len: size });
         }
         // The JC's BO may not be in the payload: add its range too, and verify the JC lands in
