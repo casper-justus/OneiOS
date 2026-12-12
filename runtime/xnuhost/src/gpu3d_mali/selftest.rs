@@ -298,12 +298,13 @@ fn probe_imports(log: LogFn) {
         log(1, &format!("gpu: self-test: probe: mmap: {}", std::io::Error::last_os_error()));
         return;
     }
+    let map = map as *mut u8;
     for off in (0..total).step_by(4096) {
         // SAFETY: inside the map just made, one volatile byte per page.
         unsafe { std::ptr::write_volatile(map.add(off as usize), 1) };
     }
     // SAFETY: the mapping made above, of the same size.
-    unsafe { libc::munmap(map, total as usize) };
+    unsafe { libc::munmap(map as *mut libc::c_void, total as usize) };
     // udmabuf_create_list refuses an unsealed memfd (EINVAL): seal shrink+grow like the RAM memfd.
     // SAFETY: F_ADD_SEALS on our own just-created memfd, this fd only.
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK | libc::F_SEAL_GROW) } != 0 {
