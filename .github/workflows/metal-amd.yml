@@ -61,13 +61,24 @@ jobs:
           sudo ldconfig
           sudo ln -sfn /usr/local/include/dispatch /usr/include/dispatch
           ls /usr/local/include/dispatch/dispatch.h /usr/local/lib/libdispatch.so
-      - name: Cache the iOS SDK and ld64 toolchain
+      - name: Cache the iOS SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/sdks
+          key: ios-sdk-165-theos-v1-${{ runner.os }}
+      # The ld64/tapi toolchain is the slowest step to rebuild (~10 min): cache its
+      # built outputs (not the build srcs), keyed on the pins + builder script hash
+      # so a pin bump rebuilds it exactly once.
+      - name: Cache the ld64 toolchain
         uses: actions/cache@v4
         with:
           path: |
-            ${{ github.workspace }}/sdks
-            ${{ github.workspace }}/out/ios-toolchain
-          key: ios-sdk-165-theos-v1-${{ runner.os }}
+            ${{ github.workspace }}/out/ios-toolchain/lib
+            ${{ github.workspace }}/out/ios-toolchain/include
+            ${{ github.workspace }}/out/ios-toolchain/cctools
+          key: ios-toolchain-v1-${{ runner.os }}-${{ hashFiles('kernel/pins.sh', 'scripts/setup/ios-toolchain.sh') }}
+          restore-keys: |
+            ios-toolchain-v1-${{ runner.os }}-
       - name: iPhoneOS 16.5 SDK headers (theos/sdks, sparse)
         if: ${{ !cancelled() }}
         run: |
@@ -123,7 +134,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -f wd/prefix/lib/pkgconfig/LLVMSPIRVLib.pc ]; then
-            git clone -q --depth 1 --branch llvm-release-180 https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git wd-spirv
+            git clone -q --depth 1 --branch llvm_release_180 https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git wd-spirv
             cmake -S wd-spirv -B wd-spirv/build -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_INSTALL_PREFIX="$PWD/wd/prefix" -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm >/dev/null
             cmake --build wd-spirv/build -j "$(nproc)" >/dev/null
