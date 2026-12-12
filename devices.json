@@ -189,6 +189,29 @@
     },
     {
       "devices": [
+        "a17"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy A17 (SM-A175F, MT6789)",
+      "models": [
+        "SM-A175F"
+      ],
+      "name": "galaxy-a17",
+      "note": "On the Galaxy A17 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-a17 host row (1080x2340@90 fallback; Mali-G57 over kbase, so the row default is 2D and gpu=auto opts into the Mali renderer); the switch and the return to One UI in place through this app are not verified on a Galaxy A17 here. A return that fails restarts the phone into One UI.",
+      "platforms": [
+        "mt6789"
+      ],
+      "socs": [
+        "MT6789"
+      ],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
         "a55x"
       ],
       "images": [

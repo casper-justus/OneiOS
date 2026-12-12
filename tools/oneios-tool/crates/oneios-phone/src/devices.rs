@@ -103,6 +103,7 @@ fn device_note(name: &str) -> Option<&'static str> {
         "galaxy-s22-plus" => Some("The Snapdragon Galaxy S22+ (SM-S906 / g0q / SM8450) has an experimental hosted-only profile. Boot and graphics are unverified on hardware; takeover is not supported."),
         "galaxy-s26" | "galaxy-s26-exynos" => Some("On the Galaxy S26 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-s26 / galaxy-s26-exynos host row (1080x2340@120 fallback); another fork reports a session and a return in place on the SC-51G, but this switch, its watchdog hand-off and the return to One UI in place are not verified on a Galaxy S26 here. A return that fails restarts the phone into One UI."),
         "galaxy-a56" => Some("On the Galaxy A56 this app makes and starts iOS 16.5 (20F66), not iOS 27. iOS 16.5 reached the lock screen there only in another fork (Musicalista/OneiOS-A56), and touch did not work there; this app's A56 path has not run on an A56 yet. A return that fails restarts the phone into One UI."),
+        "galaxy-a17" => Some("On the Galaxy A17 this app makes and starts iOS 27.2.1 (24B156) with OneiOS's galaxy-a17 host row (1080x2340@90 fallback; Mali-G57 over kbase, so the row default is 2D and gpu=auto opts into the Mali renderer); the switch and the return to One UI in place through this app are not verified on a Galaxy A17 here. A return that fails restarts the phone into One UI."),
         _ => None,
     }
 }

@@ -475,6 +475,31 @@ static TABLE: [HostDevice; 13] = [
         env: NONE,
         takeover: false,
     },
+    // Galaxy A17 (SM-A175F, a17, MT6789), docs/a175f.md. [F] SM-A175F, a17, mt6789, MT6789 (getprop on the
+    // owner's phone). Mali-G57 MC2 over kbase (/dev/mali0, no KGSL/amdgpu node): the Mali renderer
+    // (gpu3d_mali.rs) only when gpu=auto and its self-test passes, so the row default stays gpu=2d for a
+    // first boot; a phone conf with gpu=auto opts in. panel-fallback=1080x2340@90 [F] (the panel's native
+    // mode); the guest frame 720x1560 @2x at 90 Hz (hz=90: the panel's refresh, sheng-vsync follows hz).
+    HostDevice {
+        name: "galaxy-a17",
+        label: "Galaxy A17 (SM-A175F, MT6789)",
+        models: &["SM-A175F"],
+        devices: &["a17"],
+        socs: &["MT6789"],
+        platforms: &["mt6789"],
+        config: &[
+            "gpu=2d",
+            "panel-fallback=1080x2340@90",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=90",
+            "return-graceful-ms=4000",
+            "astc=0",
+        ],
+        env: NONE,
+        takeover: false,
+    },
     // Galaxy A55 5G (SM-A556, a55x, Exynos 1480), docs/a55.md, profiles/host-galaxy-a55-s5e8845.toml. [F] the phone's
     // own kernel (6.1.162-android14-11, read in a chroot on 2026-12-05): /sys/devices/soc0/machine "Samsung A55X MEA
     // OPEN board based on S5E8845", the device tree's compatible samsung,s5e8845; the OneOS profile's probe of
