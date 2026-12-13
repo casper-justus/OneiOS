@@ -3210,15 +3210,19 @@ rm_offered(const char *process, char *why, size_t why_size)
 
 		/* Persistent Mesa shader cache: without it every process recompiles every
 		 * pipeline on every boot (15-50 ms each in backboardd's first minute).
-		 * /var/mobile/tmp is on the Data volume (the refused-AIR dumps survive
-		 * there across boots); guest /var/tmp is volatile. A preset
-		 * MESA_SHADER_CACHE_DIR wins. */
+		 * Guest /var/tmp is volatile and a sibling dir under /var/mobile/tmp is
+		 * outside this process's sandbox container; the process's own temporary
+		 * directory is Data-backed and survives boots (the refused-AIR dumps do).
+		 * A preset MESA_SHADER_CACHE_DIR wins. */
 		if (!getenv("MESA_SHADER_CACHE_DIR")) {
-			const char *dir = "/var/mobile/tmp/oneios-radeon-shader-cache";
-			[[NSFileManager defaultManager] createDirectoryAtPath:@"/var/mobile/tmp/oneios-radeon-shader-cache"
+			/* this process's own temporary directory: the sandbox lets the plug-in
+			 * write there (the refused-AIR dumps land there), and per-process it
+			 * still persists across boots on the Data volume */
+			NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"oneios-radeon-shader-cache"];
+			[[NSFileManager defaultManager] createDirectoryAtPath:dir
 			    withIntermediateDirectories:YES attributes:nil error:nil];
-			setenv("MESA_SHADER_CACHE_DIR", dir, 0);
-			m2m_log('I', "DEV", "shader cache: %s\n", dir);
+			setenv("MESA_SHADER_CACHE_DIR", [dir UTF8String], 0);
+			m2m_log('I', "DEV", "shader cache: %s\n", [dir UTF8String]);
 		}
 		_mesa = mesa.device_open(why, sizeof(why));
 		/* the screen open's result, the one line that says whether this process has the GPU */
