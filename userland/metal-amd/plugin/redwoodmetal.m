@@ -3210,11 +3210,12 @@ rm_offered(const char *process, char *why, size_t why_size)
 
 		/* Persistent Mesa shader cache: without it every process recompiles every
 		 * pipeline on every boot (15-50 ms each in backboardd's first minute).
-		 * /var/tmp on the guest is the Data volume, so compiled binaries survive
-		 * returns and reboots; a preset MESA_SHADER_CACHE_DIR wins. */
+		 * /var/mobile/tmp is on the Data volume (the refused-AIR dumps survive
+		 * there across boots); guest /var/tmp is volatile. A preset
+		 * MESA_SHADER_CACHE_DIR wins. */
 		if (!getenv("MESA_SHADER_CACHE_DIR")) {
-			const char *dir = "/var/tmp/oneios-radeon-shader-cache";
-			[[NSFileManager defaultManager] createDirectoryAtPath:@"/var/tmp/oneios-radeon-shader-cache"
+			const char *dir = "/var/mobile/tmp/oneios-radeon-shader-cache";
+			[[NSFileManager defaultManager] createDirectoryAtPath:@"/var/mobile/tmp/oneios-radeon-shader-cache"
 			    withIntermediateDirectories:YES attributes:nil error:nil];
 			setenv("MESA_SHADER_CACHE_DIR", dir, 0);
 			m2m_log('I', "DEV", "shader cache: %s\n", dir);
