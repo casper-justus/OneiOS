@@ -75,7 +75,7 @@ mesa_tree() {
 MESA_OPTS=(--wrap-mode=nofallback -Dplatforms= -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled
   -Dllvm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dzstd=disabled -Dexpat=disabled -Dvalgrind=disabled
   -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-va=disabled
-  -Dgallium-mediafoundation=disabled -Dlmsensors=disabled -Dbuild-tests=false -Dshader-cache=disabled -Doneios-air=true)
+  -Dgallium-mediafoundation=disabled -Dlmsensors=disabled -Dbuild-tests=false -Dshader-cache=enabled -Doneios-air=true)
 
 host() {
   mesa_tree

@@ -54,7 +54,7 @@ jobs:
             ${{ github.workspace }}/wd/mesa
             ${{ github.workspace }}/wd/clc-build
             ${{ github.workspace }}/wd/build-ios
-          key: mesa-tree-v1-${{ runner.os }}-${{ hashFiles('userland/metal-amd/patches/mesa/*.patch', 'userland/metal-amd/air/*.c', 'userland/metal-amd/air/*.h', 'userland/metal-amd/air/meson.build', '.github/workflows/metal-amd.yml') }}
+          key: mesa-tree-v2-${{ runner.os }}-${{ hashFiles('userland/metal-amd/patches/mesa/*.patch', 'userland/metal-amd/air/*.c', 'userland/metal-amd/air/*.h', 'userland/metal-amd/air/meson.build', '.github/workflows/metal-amd.yml', 'userland/metal-amd/air/build.sh') }}
       - name: Host tools
         run: |
           sudo apt-get update -qq
@@ -218,7 +218,7 @@ jobs:
             -Dpanfrost-virtio=true -Doneios-air=true -Doneios-air-screen=panfrost \
             -Doneios-panfrost-screen=true -Doneios-libdrm-dir="$PWD/wd/libdrm" \
             -Dllvm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=enabled -Dgbm=disabled -Degl=disabled \
-            -Dshader-cache=disabled -Dmesa-clc=system -Dprecomp-compiler=system -Dvideo-codecs= -Dvalgrind=disabled
+            -Dshader-cache=enabled -Dmesa-clc=system -Dprecomp-compiler=system -Dvideo-codecs= -Dvalgrind=disabled
       - name: Build the AIR library
         env:
           IOS_SDK: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk
