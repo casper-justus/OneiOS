@@ -1,6 +1,11 @@
 {
   "name": "OneiOS build",
-  "image": "mcr.microsoft.com/devcontainers/universal:linux",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "features": {
+    "ghcr.io/devcontainers/features/rust:1": {}
+  },
   "remoteEnv": {
     "ANDROID_SDK_ROOT": "/usr/local/lib/android/sdk",
     "ANDROID_HOME": "/usr/local/lib/android/sdk"
