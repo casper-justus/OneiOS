@@ -2,6 +2,7 @@
 # Codespace first-run setup: Android cmdline-tools where setup-build.sh
 # expects them, then the CI setup (pinned NDK, Rust targets, host tool).
 set -e
+cd "$(dirname "$0")/.."
 SDK=/usr/local/lib/android/sdk
 if [ ! -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
   sudo mkdir -p "$SDK/cmdline-tools"
