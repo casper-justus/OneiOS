@@ -3231,6 +3231,18 @@ rm_offered(const char *process, char *why, size_t why_size)
 			/* 'E' so the line survives the log filters that drop 'I' here */
 			RW_AGAIN('E', "DEV", "shader cache: %s (made %d%s%s)\n", [dir UTF8String], made,
 			    dir_err ? " err=" : "", dir_err ? [[dir_err localizedDescription] UTF8String] : "");
+			/* the same, as a file: where this process's temporary directory
+			 * actually is has differed between builds, and the Data store is
+			 * the ground truth (apfs-ls after the boot) */
+			{
+				NSString *diag = [NSString stringWithFormat:@"tmp=%@\ncache=%@\nmade=%d err=%@\nenv=%s\n",
+				    NSTemporaryDirectory(), dir, made,
+				    dir_err ? [dir_err localizedDescription] : @"-", getenv("MESA_SHADER_CACHE_DIR")];
+				[diag writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"oneios-cache-diag.txt"]
+				    atomically:NO encoding:NSUTF8StringEncoding error:nil];
+				[diag writeToFile:@"/var/tmp/oneios-cache-diag.txt"
+				    atomically:NO encoding:NSUTF8StringEncoding error:nil];
+			}
 		}
 		_mesa = mesa.device_open(why, sizeof(why));
 		/* the screen open's result, the one line that says whether this process has the GPU */
