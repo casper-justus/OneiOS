@@ -4320,6 +4320,22 @@ rm_offered(const char *process, char *why, size_t why_size)
 		pthread_mutex_unlock(&rw_stats_lock);
 		RW_AGAIN('E', "PSO", "this compute pipeline is refused: %s: %s\n", [[function name] UTF8String],
 		    why);
+		/* the refused compute AIR itself, as the render path dumps it: the refusal
+		 * reason names a block/instruction, and the translator fix needs the module */
+		{
+			static int said_compute_bytes;
+
+			if (said_compute_bytes++ < 6) {
+				NSString *path = [NSString stringWithFormat:@"%@redwood-glir-%d-compute.bin",
+				    NSTemporaryDirectory(), getpid()];
+
+				if (![air writeToFile:path atomically:NO]) {
+					path = [NSString stringWithFormat:@"/var/tmp/oneios-radeonmetal-glir-%d-compute.bin", getpid()];
+					[air writeToFile:path atomically:NO];
+				}
+				m2m_log('I', "PSO", "refused compute AIR written to %s\n", [path UTF8String]);
+			}
+		}
 		/* The front end's own sentence, passed through rather than replaced: it says
 		 * which construct it refused, and an application can act on that. */
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
