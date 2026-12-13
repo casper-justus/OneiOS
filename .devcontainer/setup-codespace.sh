@@ -5,7 +5,9 @@ set -e
 SDK=/usr/local/lib/android/sdk
 if [ ! -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
   sudo mkdir -p "$SDK/cmdline-tools"
-  curl -sSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip | sudo unzip -q - -d "$SDK/cmdline-tools"
+  curl -sSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip
+  sudo unzip -q /tmp/cmdline-tools.zip -d "$SDK/cmdline-tools"
+  rm -f /tmp/cmdline-tools.zip
   sudo mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
   sudo chown -R codespace:codespace "$SDK"
 fi
