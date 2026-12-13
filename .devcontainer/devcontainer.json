@@ -8,7 +8,7 @@
     "ANDROID_SDK_ROOT": "/usr/local/lib/android/sdk",
     "ANDROID_HOME": "/usr/local/lib/android/sdk"
   },
-  "postCreateCommand": "sudo mkdir -p /usr/local/lib/android/sdk/cmdline-tools && curl -sSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip | sudo unzip -q - -d /usr/local/lib/android/sdk/cmdline-tools && sudo mv /usr/local/lib/android/sdk/cmdline-tools/cmdline-tools /usr/local/lib/android/sdk/cmdline-tools/latest && sudo chown -R codespace:codespace /usr/local/lib/android/sdk && bash .github/scripts/setup-build.sh",
+  "postCreateCommand": "bash .devcontainer/setup-codespace.sh",
   "customizations": {
     "vscode": {
       "extensions": ["rust-lang.rust-analyzer"]
