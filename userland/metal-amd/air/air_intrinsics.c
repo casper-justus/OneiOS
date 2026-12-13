@@ -1670,6 +1670,14 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       if (!tex_handle(c, in, arg, AIR_PTR_SAMPLER, &samp))
          return false;
       arg++;
+   } else if (!strcmp(t.op, "read")) {
+      /* read_texture_* carries a sampler operand the fetch ignores (the
+       * air.get_read_sampler dummy): consume and validate it, bind none --
+       * without this the coordinate was read from the sampler operand */
+      struct air_ptr dummy;
+      if (!tex_handle(c, in, arg, AIR_PTR_SAMPLER, &dummy))
+         return false;
+      arg++;
    }
 
    /* A depth texture takes a plane or aspect selector before the coordinate,
@@ -2011,6 +2019,17 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return atomic_op(c, in, &n);
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
+   if (!strcmp(n.part[0], "get_read_sampler")) {
+      /* the dummy sampler texture.read() is handed: no arguments, and the fetch
+       * that consumes it (nir_texop_txf) never samples. Binding 0 is never
+       * emitted (have_sampler stays false on the read path); it only has to
+       * pass tex_handle's class check. Measured on compute_average_luma
+       * (backboardd, aborting the process when refused) and cameracaptured's
+       * DeepZoom kernels. */
+      struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = 0 };
+      air_set(c, &in->base, air_val_ptr(c, p));
+      return true;
+   }
 
    bool handled = false;
    /* before math_op, which resolves every argument as a number: these take a
