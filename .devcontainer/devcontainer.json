@@ -1,8 +1,6 @@
 {
   "name": "OneiOS build",
-  "build": {
-    "dockerfile": "Dockerfile"
-  },
+  "image": "mcr.microsoft.com/devcontainers/universal:linux",
   "features": {
     "ghcr.io/devcontainers/features/rust:1": {}
   },
@@ -10,7 +8,7 @@
     "ANDROID_SDK_ROOT": "/usr/local/lib/android/sdk",
     "ANDROID_HOME": "/usr/local/lib/android/sdk"
   },
-  "postCreateCommand": "bash .github/scripts/setup-build.sh",
+  "postCreateCommand": "sudo mkdir -p /usr/local/lib/android/sdk/cmdline-tools && curl -sSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip | sudo unzip -q - -d /usr/local/lib/android/sdk/cmdline-tools && sudo mv /usr/local/lib/android/sdk/cmdline-tools/cmdline-tools /usr/local/lib/android/sdk/cmdline-tools/latest && sudo chown -R codespace:codespace /usr/local/lib/android/sdk && bash .github/scripts/setup-build.sh",
   "customizations": {
     "vscode": {
       "extensions": ["rust-lang.rust-analyzer"]
