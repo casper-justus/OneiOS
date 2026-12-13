@@ -13,4 +13,8 @@ if [ ! -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
   sudo chown -R codespace:codespace "$SDK"
 fi
 export ANDROID_SDK_ROOT="$SDK" ANDROID_HOME="$SDK"
+if ! command -v rustup >/dev/null 2>&1; then
+  curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component rustfmt,clippy --no-modify-path
+fi
+export PATH="$HOME/.cargo/bin:$PATH"
 bash .github/scripts/setup-build.sh
