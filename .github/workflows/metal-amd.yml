@@ -68,7 +68,7 @@ jobs:
       - name: libdispatch from source (ld64's tapi needs it; noble has no package)
         run: |
           set -euo pipefail
-          [ -d wd-libdispatch/.git ] || git clone -q --depth 1 https://github.com/swiftlang/swift-corelibs-libdispatch.git wd-libdispatch
+          [ -d wd-libdispatch/.git ] || { rm -rf wd-libdispatch; git clone -q --depth 1 https://github.com/swiftlang/swift-corelibs-libdispatch.git wd-libdispatch; }
           CC=clang CXX=clang++ cmake -S wd-libdispatch -B wd-libdispatch/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local >/dev/null
           cmake --build wd-libdispatch/build -j "$(nproc)" >/dev/null
           sudo cmake --install wd-libdispatch/build >/dev/null
