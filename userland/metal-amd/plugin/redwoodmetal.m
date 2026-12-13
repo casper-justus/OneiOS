@@ -3219,10 +3219,18 @@ rm_offered(const char *process, char *why, size_t why_size)
 			 * write there (the refused-AIR dumps land there), and per-process it
 			 * still persists across boots on the Data volume */
 			NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"oneios-radeon-shader-cache"];
-			[[NSFileManager defaultManager] createDirectoryAtPath:dir
-			    withIntermediateDirectories:YES attributes:nil error:nil];
+			NSError *dir_err = nil;
+			BOOL made = [[NSFileManager defaultManager] createDirectoryAtPath:dir
+			    withIntermediateDirectories:YES attributes:nil error:&dir_err];
+			if (!made) {
+				/* fall back to the temporary directory itself: Mesa creates its
+				 * index/ subdirectories under the cache dir it is given */
+				dir = NSTemporaryDirectory();
+			}
 			setenv("MESA_SHADER_CACHE_DIR", [dir UTF8String], 0);
-			m2m_log('I', "DEV", "shader cache: %s\n", [dir UTF8String]);
+			/* 'E' so the line survives the log filters that drop 'I' here */
+			RW_AGAIN('E', "DEV", "shader cache: %s (made %d%s%s)\n", [dir UTF8String], made,
+			    dir_err ? " err=" : "", dir_err ? [[dir_err localizedDescription] UTF8String] : "");
 		}
 		_mesa = mesa.device_open(why, sizeof(why));
 		/* the screen open's result, the one line that says whether this process has the GPU */
