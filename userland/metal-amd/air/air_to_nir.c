@@ -821,7 +821,7 @@ enum air_sysval {
    AIR_SV_THREAD_POS_GRID, AIR_SV_THREAD_POS_TG, AIR_SV_TG_POS_GRID,
    AIR_SV_THREADS_PER_TG, AIR_SV_TGS_PER_GRID, AIR_SV_THREAD_INDEX_TG,
    AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
-   AIR_SV_SIMDS_PER_TG,
+   AIR_SV_SIMDS_PER_TG, AIR_SV_QUAD_LANE, AIR_SV_QUAD_INDEX,
 };
 
 static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
@@ -841,6 +841,8 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
    { "air.thread_index_in_threadgroup", AIR_SV_THREAD_INDEX_TG },
    { "air.threads_per_grid", AIR_SV_THREADS_PER_GRID },
    { "air.thread_index_in_simdgroup", AIR_SV_SIMD_LANE },
+   { "air.thread_index_in_quadgroup", AIR_SV_QUAD_LANE },
+   { "air.quadgroup_index_in_threadgroup", AIR_SV_QUAD_INDEX },
    { "air.simdgroup_index_in_threadgroup", AIR_SV_SIMD_INDEX },
    { "air.threads_per_simdgroup", AIR_SV_SIMD_WIDTH },
    { "air.simdgroups_per_threadgroup", AIR_SV_SIMDS_PER_TG },
@@ -869,6 +871,13 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    case AIR_SV_THREADS_PER_GRID:
       return nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b));
    case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
+   /* a quadgroup is four consecutive lanes of a simdgroup (tile_average_luma_quad) */
+   case AIR_SV_QUAD_LANE: return nir_umod(&c->b, nir_load_subgroup_invocation(&c->b), nir_imm_int(&c->b, 4));
+   case AIR_SV_QUAD_INDEX:
+      return nir_iadd(&c->b,
+                      nir_imul(&c->b, nir_load_subgroup_id(&c->b),
+                               nir_udiv(&c->b, nir_load_subgroup_size(&c->b), nir_imm_int(&c->b, 4))),
+                      nir_udiv(&c->b, nir_load_subgroup_invocation(&c->b), nir_imm_int(&c->b, 4)));
    case AIR_SV_SIMD_INDEX: return nir_load_subgroup_id(&c->b);
    case AIR_SV_SIMD_WIDTH: return nir_load_subgroup_size(&c->b);
    /* ir3 has this one and computes it rather than reading a register:
@@ -1737,6 +1746,19 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       };
       add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
                    sample || read, write, param, node);
+      c->params[param] = air_val_ptr(c, p);
+      return true;
+   }
+
+   if (md_key(node, "air.imageblock") >= 0) {
+      /* An implicit imageblock: tile memory left by the render pass that just
+       * rendered (tile_average_luma). There is no runtime binding for tile
+       * data yet, so loads from it read zero (load.implicit_imageblock in
+       * air_intrinsics.c) and the parameter takes no resource; loads name
+       * the block by index, which the zero answer ignores. Provisional and
+       * honest in the way an undef field is: the pipeline builds, the luma
+       * it computes reads black, and nothing downstream aborts on it. */
+      struct air_ptr p = { .class = AIR_PTR_TEXTURE, .binding = 0 };
       c->params[param] = air_val_ptr(c, p);
       return true;
    }
