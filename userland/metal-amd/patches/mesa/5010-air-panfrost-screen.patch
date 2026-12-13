@@ -1179,3 +1179,27 @@ index 167a2b06..940ccf8a 100644
     if (md_key(node, "air.sampler") >= 0) {
        uint64_t index = 0;
        md_key_int(node, "air.location_index", &index);
+diff --git a/src/compiler/air/air_intrinsics.c b/src/compiler/air/air_intrinsics.c
+index 0f7e4407..ae618619 100644
+--- a/src/compiler/air/air_intrinsics.c
++++ b/src/compiler/air/air_intrinsics.c
+@@ -2045,6 +2045,19 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+    if (handled)
+       return true;
+ 
++   if (n.num >= 2 && !strcmp(n.part[0], "load") && !strcmp(n.part[1], "implicit_imageblock")) {
++      /* tile memory from the render pass: unbound here, reads zero (see the
++       * air.imageblock input in air_to_nir.c) */
++      const struct air_type *vt = in->base.type;
++      if (vt->kind == AIR_TYPE_STRUCT && vt->num_members)
++         vt = vt->members[0];
++      nir_def *zero = nir_imm_zero(&c->b, air_nir_components(vt), air_nir_bit_size(c, vt));
++      set_tex_result(c, in, zero);
++      return true;
++   }
++   if (n.num >= 2 && !strcmp(n.part[0], "store") && !strcmp(n.part[1], "implicit_imageblock"))
++      return air_error(c, "intrinsic: %s (writing tile memory is not implemented)", name);
++
+    const char *op = n.part[0];
+    if (strstr(op, "texture") || strstr(op, "_depth_") || !strncmp(op, "sample", 6) ||
+        !strncmp(op, "gather", 6) || !strncmp(op, "read_", 5) || !strncmp(op, "write_", 6) ||
