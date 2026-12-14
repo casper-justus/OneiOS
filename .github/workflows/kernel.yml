@@ -89,6 +89,9 @@ jobs:
       - name: Build the hosted kernel and prelink its collection
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          # -fptrauth-intrinsics: the exports headers (port.h, ucred.h, message.h) use
+          # __ptrauth unconditionally; a compile that does not make it a keyword fails to parse.
+          XNU_EXTRA_CFLAGS: -fptrauth-intrinsics -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding
         run: tools/oneios-tool/target/release/oneios-tool build kernel --profile 24B156 --out ci
       - name: Build logs (why it failed)
         if: failure()
