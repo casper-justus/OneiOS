@@ -48,10 +48,8 @@ jobs:
           shared-key: kernel
       - name: NDK 28.2.13676358, Rust targets and oneios-tool
         run: .github/scripts/setup-build.sh
-      - name: Pinned references (the kernel base and XnuPrelink)
-        run: |
-          set -euo pipefail
-          scripts/setup/get-references.sh UniXNU-droidvm XnuPrelink
+      - name: Pinned references (XnuPrelink for the prelink)
+        run: scripts/setup/get-references.sh XnuPrelink
       - name: IPSW inputs (kernelcache and device tree, from Apple)
         run: tools/oneios-tool/target/release/oneios-tool build fetch profiles/ios-27.2.1-iPhone18,2.toml
       - name: Build the hosted kernel and prelink its collection
