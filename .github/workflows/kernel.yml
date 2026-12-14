@@ -27,14 +27,15 @@ jobs:
       SETUP_QEMU: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: clang 20 (Ubuntu's clang 18 refuses the kernel's PAC flags)
+      - name: clang 23 (Ubuntu's clang 18 refuses the kernel's PAC flags; 20 needs arm64e for __ptrauth)
         run: |
           set -euo pipefail
-          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 20
-          echo "/usr/lib/llvm-20/bin" >> "$GITHUB_PATH"
+          v=23
+          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- "$v" || { v=22; wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- "$v"; }
+          echo "/usr/lib/llvm-$v/bin" >> "$GITHUB_PATH"
           # the XNU toolchain's host-cc wrapper execs /usr/bin/clang by absolute path
-          sudo ln -sf /usr/lib/llvm-20/bin/clang /usr/bin/clang
-          sudo ln -sf /usr/lib/llvm-20/bin/clang++ /usr/bin/clang++
+          sudo ln -sf "/usr/lib/llvm-$v/bin/clang" /usr/bin/clang
+          sudo ln -sf "/usr/lib/llvm-$v/bin/clang++" /usr/bin/clang++
           /usr/bin/clang --version | head -1
       - name: Host tools (kernel/README.md's Linux package list)
         run: |
