@@ -1,0 +1,13 @@
+diff --git a/scripts/build-firehose.sh b/scripts/build-firehose.sh
+index 03617e5..f1b52f0 100755
+--- a/scripts/build-firehose.sh
++++ b/scripts/build-firehose.sh
+@@ -31,7 +31,7 @@ if [ "$(uname -s)" = Linux ]; then
+   FAKEROOT=$ROOT/.cache/fakeroot
+   WORK=.cache/libdispatch-work
+   mkdir -p build/firehose/obj "$FAKEROOT/usr/local/lib/kernel" "$FAKEROOT/usr/local/include/kernel/os"
+-  xcrun --sdk iphoneos clang -target "$ARCH-apple-ios$IOS_VERSION" -std=gnu11 -Os -g \
++  xcrun --sdk iphoneos clang -target "$ARCH-apple-ios$IOS_VERSION" -std=gnu11 -Os -g -fptrauth-intrinsics \
+     -mkernel -nostdinc -Wno-packed \
+     -DKERNEL=1 -DDISPATCH_USE_DTRACE=0 -DOS_ATOMIC_CONFIG_MEMORY_ORDER_DEPENDENCY=1 \
+     -DOS_ATOMIC_CONFIG_STARVATION_FREE_ONLY=0 \
