@@ -1,0 +1,65 @@
+# The hosted kernel built on a Linux runner: xnu.macho compiled from the pinned XNU
+# sources with kernel/patches/oneios-hosted applied, then prelinked into the iPhone18,2
+# 24B156 kernel collection (kernel.kc). Uploaded as the kernel-kc artifact so a phone
+# session can be staged with `oneios-tool phone manifest DIR --stage`.
+#
+#   Actions -> hosted kernel -> Run workflow   (or push under kernel/)
+#
+# The Apple IPSW inputs (kernelcache, device tree, build manifest) are downloaded from
+# Apple's servers here by `oneios-tool build fetch`; nothing of Apple's is committed or
+# uploaded.
+name: hosted kernel
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['kernel/**', 'profiles/**', 'scripts/setup/**', 'tools/oneios-tool/**', '.github/workflows/kernel.yml']
+permissions:
+  contents: read
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      SETUP_QEMU: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Host tools (the XNU build's own deps: tcsh's tgetent, bison/flex, ...)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libtinfo-dev libncurses-dev bison flex cmake pkg-config
+      - name: Cache the pinned NDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: ci-ndk-28.2.13676358
+      - name: Cache Rust toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: ~/.rustup
+          key: ci-rustup-${{ runner.os }}-stable-v1
+      - name: Cache Cargo dependencies and artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/oneios-tool
+          shared-key: kernel
+      - name: NDK 28.2.13676358, Rust targets and oneios-tool
+        run: .github/scripts/setup-build.sh
+      - name: Pinned references (the kernel base and XnuPrelink)
+        run: |
+          set -euo pipefail
+          scripts/setup/get-references.sh UniXNU-droidvm XnuPrelink
+      - name: IPSW inputs (kernelcache and device tree, from Apple)
+        run: tools/oneios-tool/target/release/oneios-tool build fetch profiles/ios-27.2.1-iPhone18,2.toml
+      - name: Build the hosted kernel and prelink its collection
+        run: tools/oneios-tool/target/release/oneios-tool build kernel --profile 24B156 --out ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel-kc
+          path: |
+            out/kernel/24B156-ci/**
+          if-no-files-found: error
+          retention-days: 14

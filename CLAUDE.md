@@ -86,10 +86,11 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > display hot path. Compute it directly on the GPU (Vulkan/KGSL/Metal) whenever possible, or split it across
 > multithreaded CPU workers (e.g. `COPY_POOL` / parallel strips) when CPU work is unavoidable — never single-threaded.
 
-- **Run everything yourself — ask the user nothing.** Build, test, lint, and verify locally on the build laptop. Do not
-  ask the user for permission, confirmation, decisions, or passwords before running anything. Every build, test, lint,
-  and formatter check runs on the Linux build laptop; run them locally before asking the owner for anything. If a build
-  takes minutes, start it in tmux with a log and continue with other work while waiting.
+- **Run everything yourself — ask the user nothing.** Do not ask the user for permission, confirmation, decisions, or
+  passwords before running something you are allowed to run. Builds happen in CI only (see "Build on CI, not
+  locally"): push the change and let CI build it. Phone operations (status, logs, conf edits, staging, and the switch
+  when the owner has approved it), git work, edits, and reading logs you run yourself. If a job takes minutes, start
+  it in the background with a log and continue with other work while waiting.
 - **Guard XNU diagnostic hooks before any dereference (2026-11-29).** In `kernel/patches/oneios-hosted/`, every
   diagnostic or optional hook must check its boot-arg/enabled gate *before* evaluating caller arguments or casting or
   dereferencing any IOKit/XNU pointer (never pass `((IODataQueueInternal *) ...)->...` or `OSDynamicCast(...)` inside
@@ -144,22 +145,28 @@ not; mark guesses as guesses.
 
 ## Build on CI, not locally
 
-- **All builds run in CI on GitHub Actions, never locally.** Push changes to the fork
-  (`github.com/casper-justus/OneiOS`) and CI builds the host tool, runtime, guest plug-in,
-  and addon automatically. Do not attempt local builds — they will fail (the build laptop
-  lacks the iOS SDK, clang toolchain, and NDK configuration). The CI workflow is
-  `.github/workflows/metal-amd.yml` for the guest Metal plug-in; `build and release` for
-  the runtime package. Check CI status with `gh run list`.
+- **ALL builds run in CI on GitHub Actions, never on this device.** This explicitly
+  includes the **kernel** (`oneios-tool build kernel`, the hosted XNU compile and the
+  kernel.kc prelink), the runtime, the guest plug-ins/addon, the image, and the package.
+  Push changes to the fork (`github.com/casper-justus/OneiOS`) and let CI build them.
+  Do not attempt local builds of anything, no matter how small the change looks.
+- **Never run `cargo build`, `cargo test`, `oneios-tool build`, or any kernel/toolchain
+  build script on this device.** This device is for editing, committing, pushing, and
+  driving the phone over adb - not for compiling. If a build input seems missing locally
+  (SDK, NDK, ncurses headers, ...), that is not a reason to install it: the build belongs
+  to CI.
 - The phone host machine (`akshay@100.76.16.53`) is used **only** for phone operations:
   staging runtimes/addons, switching sessions, pulling logs, and managing configurations.
-  Do not run builds, tests, or compiles there.
+  Do not run builds, tests, or compiles there either.
 - Build artifacts are produced by CI and downloaded via `gh run download`:
   - Host tool: from `build and release` workflow (`oneios-tool` binary)
   - Guest plug-in: from `metal-amd` workflow (`OneiOSRadeonMetal.gpuaddon`)
   - Runtime: from `build and release` (`oneios-runtime-*.tar.zst`)
-- **Never run `cargo build`, `cargo test`, or `oneios-tool build` locally.** These will
-  fail because the iOS SDK, NDK toolchain stubs, and cross-compilation targets are not
-  installed on the build laptop. All compilation happens in CI.
+  - Kernel (kernel.kc): from the kernel workflow / the release runtime package
+- CI workflow files: `.github/workflows/metal-amd.yml` (guest Metal plug-in),
+  `.github/workflows/release.yml` ("build and release": runtime package and APK),
+  `.github/workflows/a55-gpu.yml` and the other device workflows. Check CI status
+  with `gh run list`.
 - **Disk:** check `df -h /System/Volumes/Data` before copying large artifacts. Do not keep
   copies of `data.img` (a 32 GiB sparse file): read iOS's log with `phone pull-log`. Remove
   a worktree and its branch once it is merged.
