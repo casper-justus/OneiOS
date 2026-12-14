@@ -155,11 +155,12 @@ static inline int oneios_gpu_cpu_hides(const char *key, int gl)
 
 // The RADEON and PANFROST accelerators' open types: 0x4149 (DROIDVM_VIRTGPU_OPEN_TYPE: the virtgpu methods, one DRM context a
 // connection) and NativeAdreno's progress markers 0x4147xxxx (xxxx nonzero: no connection is made; the plug-in's text
-// rows, oneios-gpu-text). Every other type is refused: 0x4147 (NativeAdreno's GPU core, KGSL-shaped), 0x4148 (the
-// display hand-off), 1 (iOS's IOGPU device client), anything else.
+// rows, oneios-gpu-text). Type 1 (iOS's IOGPU device client, what backboardd's Metal framework opens) is also allowed:
+// the Metal plug-in opens the accelerator itself with type 0x4149 internally, so type 1 is only the gate. Every other
+// type is refused: 0x4147 (NativeAdreno's GPU core, KGSL-shaped), 0x4148 (the display hand-off), anything else.
 static inline int oneios_gpu_radeon_open_allowed(unsigned type)
 {
-    return type == 0x4149u || ((type >> 16) == 0x4147u && (type & 0xffffu));
+    return type == 0x4149u || type == 1u || ((type >> 16) == 0x4147u && (type & 0xffffu));
 }
 
 // The CPU-composition processes by default (oneios-gpu-amd-cpu not given): Jesvi-iOS's list of "core renderers" that
