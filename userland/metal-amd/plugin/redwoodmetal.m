@@ -3205,13 +3205,15 @@ rm_offered(const char *process, char *why, size_t why_size)
 		[self release];
 		return nil;
 	}
-	char why[256] = { 0 };
-
 	{
+		char why[256] = { 0 };
+
 		/* Persistent Mesa shader cache: without it every process recompiles every
 		 * pipeline on every boot (15-50 ms each in backboardd's first minute).
-		 * Guest /var/tmp is volatile; /var/mobile is Data-backed and survives
-			 * boots. Use a fixed path so the cache survives across reboots. */
+		 * Guest /var/tmp is volatile and a sibling dir under /var/mobile/tmp is
+		 * outside this process's sandbox container; the process's own temporary
+		 * directory is Data-backed and survives boots (the refused-AIR dumps do).
+		 * A preset MESA_SHADER_CACHE_DIR wins. */
 		NSString *dir = @"/var/mobile/oneios-radeon-shader-cache";
 		NSError *dir_err = nil;
 		BOOL made = [[NSFileManager defaultManager] createDirectoryAtPath:dir
@@ -3237,16 +3239,16 @@ rm_offered(const char *process, char *why, size_t why_size)
 			[diag writeToFile:@"/var/tmp/oneios-cache-diag.txt"
 			    atomically:NO encoding:NSUTF8StringEncoding error:nil];
 		}
+		_mesa = mesa.device_open(why, sizeof(why));
+		/* the screen open's result, the one line that says whether this process has the GPU */
+		m2m_log(_mesa != NULL ? 'I' : 'E', "DEV", "screen %s\n",
+		         _mesa != NULL ? mesa.device_name(_mesa) : why);
+		if (_mesa == NULL) {
+			m2m_log('E', "DEV", "no GPU screen; declining Metal device\n");
+			[self release];
+			return nil;
+		}
 	}
-	_mesa = mesa.device_open(why, sizeof(why));
-	m2m_log(_mesa != NULL ? 'I' : 'E', "DEV", "screen %s\n",
-	         _mesa != NULL ? mesa.device_name(_mesa) : why);
-	if (_mesa == NULL) {
-		m2m_log('E', "DEV", "no GPU screen; declining Metal device\n");
-		[self release];
-		return nil;
-	}
-}
 
 	/* The struct Metal reads out of this device by raw pointer, filled here rather than on
 	 * demand: the pointer is handed out without a lock, from whichever thread a renderer
