@@ -100,11 +100,23 @@ jobs:
           df -h | head -3
           find out/kernel-hosted-ci-24B156 -path '*/logs/*' -type f 2>/dev/null | while read -r f; do
             echo "=== $f"
-            grep -nE -B4 -A6 "error:|error generated|Error [0-9]|\*\*\* |Traceback" "$f" | grep -viE "warning" | head -120
+            grep -nE -B4 -A6 "error:|error generated|Error [0-9]|\*\*\* |Traceback" "$f" | grep -viE "warning" | head -80
+          done
+          echo "== the storage/oneios-tool logs, whole"
+          find out/kernel-hosted-ci-24B156 -path '*/logs/*' -type f \( -name 'archive-*' -o -name 'storage*' \) 2>/dev/null | while read -r f; do
+            echo "=== $f"; tail -60 "$f"
+          done
+          echo "== the device repository's board.toml kernel archives"
+          find out/kernel-hosted-ci-24B156 -name board.toml 2>/dev/null | head -2 | while read -r f; do
+            echo "=== $f"; grep -A20 '^\[kernel\]' "$f" | head -30
+          done
+          echo "== the kernel config (LD archives, storage)"
+          find out/kernel-hosted-ci-24B156 -name '.config' -path '*oneios_hosted*' 2>/dev/null | head -1 | while read -r f; do
+            grep -iE "EXTRA_LD_ARCHIVES|SOURCE_STORAGE|TRUST_CACHE" "$f" | head -10
           done
           find out/kernel -name '*.log' -type f 2>/dev/null | while read -r f; do
             echo "=== $f"
-            grep -nE -B4 -A6 "error:|error generated|Error [0-9]|\*\*\* |Traceback" "$f" | grep -viE "warning" | head -120
+            grep -nE -B4 -A6 "error:|error generated|Error [0-9]|\*\*\* |Traceback" "$f" | grep -viE "warning" | head -80
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
