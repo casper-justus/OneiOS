@@ -740,10 +740,11 @@ impl Mali {
         }
     }
 
-    fn dispatch(&self, st: &mut State, ctx_id: u32, cmd: u32, req: &[u8], len: usize) -> Result<Option<Rsp>, Errno> {
-        let c = st.ctx.get(&ctx_id).ok_or(Errno(libc::EINVAL))?;
+    fn dispatch(&self, ctx_id: u32, cmd: u32, req: &[u8], len: usize) -> Result<Option<Rsp>, Errno> {
         match cmd {
             x if x == ccmd::GET_PARAM => {
+                let st = self.st();
+                let c = st.ctx.get(&ctx_id).ok_or(Errno(libc::EINVAL))?;
                 let mut rsp = self.rsp(c, req, 16)?;
                 let param = le::u32(req, ccmd::GET_PARAM_PARAM);
                 let (ret, value): (i32, u64) = match param {
@@ -762,6 +763,7 @@ impl Mali {
                 // The BO was made as a virtio resource (create_blob with its guest pages); the ccmd
                 // asks for it in this context. Import it now so GET_BO_OFFSET and submits see it.
                 let blob_id = le::u32(req, ccmd::CREATE_BO_BLOB_ID) as u64;
+                let st = self.st();
                 let res = match st.blob_res.get(&(ctx_id, blob_id)) {
                     Some(r) => *r,
                     None => {
@@ -777,15 +779,19 @@ impl Mali {
                         return Ok(None);
                     }
                 };
-                self.object_for(st, ctx_id, res).inspect_err(|e| {
+                drop(st);
+                let mut st = self.st();
+                self.object_for(&mut *st, ctx_id, res).inspect_err(|e| {
                     err!(self, "gpu: mali: context {ctx_id}: CREATE_BO blob {res}: {e}");
                 })?;
                 Ok(None)
             }
             x if x == ccmd::GET_BO_OFFSET => {
+                let mut st = self.st();
+                let c = st.ctx.get(&ctx_id).ok_or(Errno(libc::EINVAL))?;
                 let res = le::u32(req, ccmd::GET_BO_OFFSET_RES_ID);
                 let mut rsp = self.rsp(c, req, 16)?;
-                match self.object_for(st, ctx_id, res) {
+                match self.object_for(&mut *st, ctx_id, res) {
                     Ok((va, _, _)) => {
                         le::put_u32(&mut rsp.0, ccmd::GET_BO_OFFSET_RSP_RET, 0);
                         le::put_u64(&mut rsp.0, ccmd::GET_BO_OFFSET_RSP_OFFSET, va);
@@ -799,9 +805,11 @@ impl Mali {
                 Ok(Some(rsp))
             }
             x if x == ccmd::MMAP_BO => {
+                let mut st = self.st();
+                let c = st.ctx.get(&ctx_id).ok_or(Errno(libc::EINVAL))?;
                 let res = le::u32(req, ccmd::MMAP_BO_RES_ID);
                 let mut rsp = self.rsp(c, req, 16)?;
-                match self.object_for(st, ctx_id, res) {
+                match self.object_for(&mut *st, ctx_id, res) {
                     Ok((va, _, _)) => {
                         le::put_u32(&mut rsp.0, ccmd::MMAP_BO_RSP_RET, 0);
                         le::put_u64(&mut rsp.0, ccmd::MMAP_BO_RSP_OFFSET, va);
@@ -813,12 +821,12 @@ impl Mali {
             }
             x if x == ccmd::WAIT_BO => Ok(None),
             x if x == ccmd::MADVISE => Ok(None),
-            x if x == ccmd::SUBMIT => self.submit_ccmd(st, ctx_id, req, len),
+            x if x == ccmd::SUBMIT => self.submit_ccmd(ctx_id, req, len),
             _ => Err(Errno(libc::EINVAL)),
         }
     }
 
-    fn submit_ccmd(&self, st: &mut State, ctx_id: u32, req: &[u8], _len: usize) -> Result<Option<Rsp>, Errno> {
+    fn submit_ccmd(&self, ctx_id: u32, req: &[u8], _len: usize) -> Result<Option<Rsp>, Errno> {
         let jc = le::u64(req, ccmd::SUBMIT_JC);
         let requirements = le::u32(req, ccmd::SUBMIT_REQUIREMENTS);
         let n = le::u32(req, ccmd::SUBMIT_RES_COUNT) as usize;
@@ -826,42 +834,50 @@ impl Mali {
         for i in 0..n {
             res_ids.push(le::u32(req, ccmd::SUBMIT_PAYLOAD + i * 4));
         }
-        // Import every BO the job names, one sync range per BO from object_for's tuple
-        // (gpu_va, size, host_ptr): MEM_SYNC{addr: gpu_va, gpu_addr: host_ptr, len: size}.
-        let mut ranges = Vec::new();
-        for &res in &res_ids {
-            let (va, size, host) = self.object_for(st, ctx_id, res).inspect_err(|e| {
-                err!(self, "gpu: mali: context {ctx_id}: SUBMIT payload res {res}: {e}");
-            })?;
-            ranges.push(SyncRange { addr: va, gpu_addr: host as u64, len: size });
-        }
-        // The JC's BO may not be in the payload: add its range too, and verify the JC lands in
-        // an imported BO. The VA passes through unchanged: GET_BO_OFFSET returned the mmap VA,
-        // and on this DDK that is the GPU VA the kernel registered (SAME_VA), so descriptor-
-        // internal pointers and the JC array element are already kernel VAs.
-        let jc_va = {
-            let mut found = 0u64;
-            if let Some(c) = st.ctx.get(&ctx_id) {
-                for o in c.objects.values() {
-                    if jc >= o.gpu_va && jc < o.gpu_va + o.size {
-                        found = jc;
-                        if !ranges.iter().any(|r| r.addr == o.gpu_va && r.len == o.size) {
-                            ranges.push(SyncRange { addr: o.gpu_va, gpu_addr: o.host_ptr as u64, len: o.size });
-                        }
-                        break;
-                    }
-                }
-            }
-            found
-        };
-        if jc_va == 0 {
-            err!(self, "gpu: mali: context {ctx_id}: SUBMIT jc 0x{jc:x} in no imported BO");
-            return Err(Errno(libc::EINVAL));
-        }
+        // Phase 1: lock st, do object_for imports, collect sync ranges, fd, shared, jc_va.
+        // st is released before any ioctl so the Mali-wide lock isn't held across MEM_SYNC /
+        // JOB_SUBMIT syscalls.
         let (fd, shared) = {
+            let st = self.st();
             let c = st.ctx.get(&ctx_id).ok_or(Errno(libc::EINVAL))?;
             (c.fd.as_raw_fd(), c.shared.clone())
-        };
+        }; // st and c dropped here
+
+        let (ranges, jc_va) = {
+            let mut st = self.st();
+            let mut ranges = Vec::with_capacity(res_ids.len());
+            for &res in &res_ids {
+                let (va, size, host) = self.object_for(&mut *st, ctx_id, res).inspect_err(|e| {
+                    err!(self, "gpu: mali: context {ctx_id}: SUBMIT payload res {res}: {e}");
+                })?;
+                ranges.push(SyncRange { addr: va, gpu_addr: host as u64, len: size });
+            }
+            // The JC's BO may not be in the payload: add its range too, and verify the JC lands in
+            // an imported BO. The VA passes through unchanged: GET_BO_OFFSET returned the mmap VA,
+            // and on this DDK that is the GPU VA the kernel registered (SAME_VA), so descriptor-
+            // internal pointers and the JC array element are already kernel VAs.
+            let jc_va = {
+                let mut found = 0u64;
+                if let Some(c) = st.ctx.get(&ctx_id) {
+                    for o in c.objects.values() {
+                        if jc >= o.gpu_va && jc < o.gpu_va + o.size {
+                            found = jc;
+                            if !ranges.iter().any(|r| r.addr == o.gpu_va && r.len == o.size) {
+                                ranges.push(SyncRange { addr: o.gpu_va, gpu_addr: o.host_ptr as u64, len: o.size });
+                            }
+                            break;
+                        }
+                    }
+                }
+                found
+            };
+            if jc_va == 0 {
+                return Err(Errno(libc::EINVAL));
+            }
+            (ranges, jc_va)
+        }; // st released here
+
+        // Phase 2: sync + submit ioctls without holding st.
         self.sync_ranges_now(fd, &ranges);
         // The JC array on the stack: a zeroed 64-byte buffer with the chain head in [0] and the
         // atom sideband at +0x28: this job's tag byte, a count byte (1), and the translated-
@@ -877,26 +893,28 @@ impl Mali {
         call(fd, KBASE_IOCTL_JOB_SUBMIT, &mut js).inspect_err(|e| {
             err!(self, "gpu: mali: context {ctx_id}: JOB_SUBMIT jc 0x{jc_va:x}: {e}");
         })?;
-        // Record the atom to sync and retire when its completion event arrives (reader
-        // thread, matched by tag), then signal the reader: its poll for this job's events
-        // starts now, after the submit (see signal_submit).
-        shared.stats.n.fetch_add(1, Ordering::Relaxed);
-        shared.stats.synced_bytes.fetch_add(ranges.iter().map(|r| r.len).sum::<u64>(), Ordering::Relaxed);
+
+        // Phase 3: lock st to record the atom and signal the reader.
         let submitted = now_us();
-        shared.pending.lock().unwrap_or_else(|e| e.into_inner()).push_back(Atom {
-            tag,
-            ring: 0,
-            fence: 0,
-            stamped: false,
-            completed: false,
-            ranges,
-            submitted_us: submitted,
-            jc: jc_va,
-        });
+        {
+            let st = self.st();
+            shared.stats.n.fetch_add(1, Ordering::Relaxed);
+            shared.stats.synced_bytes.fetch_add(ranges.iter().map(|r| r.len).sum::<u64>(), Ordering::Relaxed);
+            st.ctx.get(&ctx_id).unwrap().shared.pending.lock().unwrap().push_back(Atom {
+                tag,
+                ring: 0,
+                fence: 0,
+                stamped: false,
+                completed: false,
+                ranges,
+                submitted_us: submitted,
+                jc: jc_va,
+            });
+        }
+        shared.signal_submit();
         if shared.render {
             crate::frame_path::render_submit(submitted);
         }
-        shared.signal_submit();
         Ok(None)
     }
 }
@@ -1101,9 +1119,12 @@ impl Gpu3d for Mali {
     }
 
     fn submit(&self, id: u32, commands: &[u8]) -> Result<(), Errno> {
-        let mut st = self.st();
-        if !st.ctx.contains_key(&id) {
-            return Err(Errno(libc::EINVAL));
+        // Context existence check without holding st across the command loop.
+        {
+            let st = self.st();
+            if !st.ctx.contains_key(&id) {
+                return Err(Errno(libc::EINVAL));
+            }
         }
         let size = commands.len();
         let mut at = 0;
@@ -1133,8 +1154,10 @@ impl Gpu3d for Mali {
             };
             let mut req = vec![0u8; len.max(16)];
             req[..len].copy_from_slice(&h[..len]);
-            match self.dispatch(&mut st, id, cmd, &req, len) {
+            match self.dispatch(id, cmd, &req, len) {
                 Ok(rsp) => {
+                    // Lock st briefly to get the context for respond.
+                    let st = self.st();
                     let c = st.ctx.get(&id).expect("the context");
                     self.respond(c, &req, rsp);
                 }
@@ -1150,6 +1173,7 @@ impl Gpu3d for Mali {
             return Err(Errno(libc::EINVAL));
         }
         let now = now_us();
+        let mut st = self.st();
         self.report(&mut st, now);
         Ok(())
     }
