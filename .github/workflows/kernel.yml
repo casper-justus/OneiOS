@@ -27,18 +27,16 @@ jobs:
       SETUP_QEMU: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Host tools (the XNU build's own deps - tcsh's tgetent, bison/flex, dsymutil, ...)
+      - name: Host tools (kernel/README.md's Linux package list)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libtinfo-dev libncurses-dev bison flex cmake pkg-config llvm tcsh bubblewrap
+          sudo apt-get install -y -qq clang lld llvm git make cmake ninja-build python3 flex bison m4 autoconf automake \
+            pkg-config bubblewrap libncurses-dev libtinfo-dev libbsd-dev uuid-dev libblocksruntime-dev tcsh
           # the XNU layout wants a plain `dsymutil`; Ubuntu ships it inside the llvm tree only
           d=$(ls /usr/lib/llvm-*/bin/dsymutil 2>/dev/null | head -1)
           [ -n "$d" ] || { echo "no dsymutil in the llvm tree"; exit 1; }
           sudo ln -sf "$d" /usr/local/bin/dsymutil
           dsymutil --version | head -1
-          # doconf is a csh script; /bin is /usr/bin here
-          sudo ln -sf /usr/bin/tcsh /usr/bin/csh
-          bwrap --version
       - name: libdispatch from source (the XNU toolchain's ld64 needs it; noble has no package)
         run: |
           set -euo pipefail
