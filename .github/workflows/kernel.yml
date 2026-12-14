@@ -92,11 +92,11 @@ jobs:
           df -h | head -3
           find out/kernel-hosted-ci-24B156 -path '*/logs/*' -type f 2>/dev/null | while read -r f; do
             echo "=== $f"
-            grep -nE "error|Error|Traceback|undefined|No such|cannot|failed" "$f" | grep -viE "warning" | head -40
+            grep -nE -B4 -A6 "error:|error generated|Error [0-9]|\*\*\* |Traceback" "$f" | grep -viE "warning" | head -120
           done
           find out/kernel -name '*.log' -type f 2>/dev/null | while read -r f; do
             echo "=== $f"
-            grep -nE "error|Error|Traceback|undefined|No such|cannot|failed" "$f" | grep -viE "warning" | head -40
+            grep -nE -B4 -A6 "error:|error generated|Error [0-9]|\*\*\* |Traceback" "$f" | grep -viE "warning" | head -120
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
