@@ -3215,10 +3215,11 @@ rm_offered(const char *process, char *why, size_t why_size)
 		 * directory is Data-backed and survives boots (the refused-AIR dumps do).
 		 * A preset MESA_SHADER_CACHE_DIR wins. */
 		if (!getenv("MESA_SHADER_CACHE_DIR")) {
-			/* this process's own temporary directory: the sandbox lets the plug-in
-			 * write there (the refused-AIR dumps land there), and per-process it
-			 * still persists across boots on the Data volume */
-			NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"oneios-radeon-shader-cache"];
+			/* Persistent Mesa shader cache: without it every process recompiles every
+			 * pipeline on every boot (15-50 ms each in backboardd's first minute).
+			 * Guest /var/tmp is volatile; /var/mobile is Data-backed and survives
+			 * boots. Use a fixed path so the cache survives across reboots. */
+			NSString *dir = @"/var/mobile/oneios-radeon-shader-cache";
 			NSError *dir_err = nil;
 			BOOL made = [[NSFileManager defaultManager] createDirectoryAtPath:dir
 			    withIntermediateDirectories:YES attributes:nil error:&dir_err];
