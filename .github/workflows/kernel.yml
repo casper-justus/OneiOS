@@ -118,8 +118,8 @@ jobs:
             [ -e "$a" ] || continue
             echo "== llvm-nm $a"; nm=$(command -v llvm-nm || ls /usr/lib/llvm-*/bin/llvm-nm 2>/dev/null | sort -V | tail -1); "$nm" "$a" 2>&1 | grep -iE "sheng|watchdog" | head -10
           done
-          echo "== the bootstrap log's last 60 lines verbatim"
-          tail -60 "$t"/logs/kernel-bootstrap.log 2>/dev/null
+          echo "== the real build's log (kernel.log), last 80 lines verbatim"
+          tail -80 "$t"/logs/kernel.log 2>/dev/null
           echo "== the kernel config (LD archives, storage)"
           find out/kernel-hosted-ci-24B156 -name '.config' -path '*oneios_hosted*' 2>/dev/null | head -1 | while read -r f; do
             grep -iE "EXTRA_LD_ARCHIVES|SOURCE_STORAGE|TRUST_CACHE" "$f" | head -10
