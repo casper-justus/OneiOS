@@ -115,7 +115,9 @@ jobs:
           grep -n "EXTRA_LD" "$t/.config" 2>/dev/null || echo "no EXTRA_LD in .config"
           ls -la "$t/tree/build/oneios-hosted-storage/" 2>/dev/null || echo "no storage build dir"
           for a in "$t"/tree/build/oneios-hosted-storage/*.a; do
-            [ -e "$a" ] || continue; echo "== nm $a"; nm "$a" 2>/dev/null | grep -i watchdog | head -5
+            [ -e "$a" ] || continue
+            echo "== nm $a"; command -v nm; nm "$a" 2>&1 | grep -i sheng | head -10
+            echo "== nm first lines"; nm "$a" 2>&1 | head -5
           done
           echo "== the kernel config (LD archives, storage)"
           find out/kernel-hosted-ci-24B156 -name '.config' -path '*oneios_hosted*' 2>/dev/null | head -1 | while read -r f; do
