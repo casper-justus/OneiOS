@@ -27,10 +27,15 @@ jobs:
       SETUP_QEMU: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Host tools (the XNU build's own deps - tcsh's tgetent, bison/flex, ...)
+      - name: Host tools (the XNU build's own deps - tcsh's tgetent, bison/flex, dsymutil, ...)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libtinfo-dev libncurses-dev bison flex cmake pkg-config
+          sudo apt-get install -y -qq libtinfo-dev libncurses-dev bison flex cmake pkg-config llvm
+          # the XNU layout wants a plain `dsymutil`; Ubuntu ships it inside the llvm tree only
+          d=$(ls /usr/lib/llvm-*/bin/dsymutil 2>/dev/null | head -1)
+          [ -n "$d" ] || { echo "no dsymutil in the llvm tree"; exit 1; }
+          sudo ln -sf "$d" /usr/local/bin/dsymutil
+          dsymutil --version | head -1
       - name: libdispatch from source (the XNU toolchain's ld64 needs it; noble has no package)
         run: |
           set -euo pipefail
