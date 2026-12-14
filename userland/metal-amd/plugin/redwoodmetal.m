@@ -3250,26 +3250,26 @@ rm_offered(const char *process, char *why, size_t why_size)
 		}
 	}
 
-	/* The struct Metal reads out of this device by raw pointer, filled here rather than on
-	 * demand: the pointer is handed out without a lock, from whichever thread a renderer
-	 * happens to be on, and here is the one moment when nobody can have asked yet. The
-	 * name is Apple's own rule for a device that declines -- its -name with the spaces
-	 * taken out (0x181a3ca0c) -- but the bytes are COPIED, which Apple's branch does not
-	 * need to do: it keeps the autoreleased -UTF8String in a struct on its own stack and is
-	 * done with it nine instructions later, while this one is answered to callers for as
-	 * long as the device lives. See -targetDeviceInfo. */
-	NSString *plain = [[self name] stringByReplacingOccurrencesOfString:@" "
-								 withString:@""];
-	const char *bytes = [plain UTF8String];
+		/* The struct Metal reads out of this device by raw pointer, filled here rather than on
+		 * demand: the pointer is handed out without a lock, from whichever thread a renderer
+		 * happens to be on, and here is the one moment when nobody can have asked yet. The
+		 * name is Apple's own rule for a device that declines -- its -name with the spaces
+		 * taken out (0x181a3ca0c) -- but the bytes are COPIED, which Apple's branch does not
+		 * need to do: it keeps the autoreleased -UTF8String in a struct on its own stack and is
+		 * done with it nine instructions later, while this one is answered to callers for as
+		 * long as the device lives. See -targetDeviceInfo. */
+		NSString *plain = [[self name] stringByReplacingOccurrencesOfString:@" "
+									 withString:@""];
+		const char *bytes = [plain UTF8String];
 
-	snprintf(_targetName, sizeof(_targetName), "%s", bytes != NULL ? bytes : "");
-	_target.target = 0;
-	_target.version = 0;
-	_target.name = _targetName;
-	m2m_log('I', "DEV", "targetDeviceInfo answers {0, 0, \"%s\"} -- _MTLDevice's own entry "
-	         "answers NULL and Metal reads it without looking, so the precompiled pipelines "
-	         "this device will be asked for are pipelines.%s\n", _target.name, _target.name);
-	return self;
+		snprintf(_targetName, sizeof(_targetName), "%s", bytes != NULL ? bytes : "");
+		_target.target = 0;
+		_target.version = 0;
+		_target.name = _targetName;
+		m2m_log('I', "DEV", "targetDeviceInfo answers {0, 0, \"%s\"} -- _MTLDevice's own entry "
+		         "answers NULL and Metal reads it without looking, so the precompiled pipelines "
+		         "this device will be asked for are pipelines.%s\n", _target.name, _target.name);
+		return self;
 }
 
 - (struct rwa_device *)mesaDevice
