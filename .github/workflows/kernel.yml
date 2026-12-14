@@ -27,7 +27,7 @@ jobs:
       SETUP_QEMU: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Host tools (the XNU build's own deps: tcsh's tgetent, bison/flex, ...)
+      - name: Host tools (the XNU build's own deps - tcsh's tgetent, bison/flex, ...)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libtinfo-dev libncurses-dev bison flex cmake pkg-config
