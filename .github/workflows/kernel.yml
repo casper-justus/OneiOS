@@ -31,6 +31,16 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libtinfo-dev libncurses-dev bison flex cmake pkg-config
+      - name: libdispatch from source (the XNU toolchain's ld64 needs it; noble has no package)
+        run: |
+          set -euo pipefail
+          [ -d wd-libdispatch/.git ] || { rm -rf wd-libdispatch; git clone -q --depth 1 https://github.com/swiftlang/swift-corelibs-libdispatch.git wd-libdispatch; }
+          CC=clang CXX=clang++ cmake -S wd-libdispatch -B wd-libdispatch/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local >/dev/null
+          cmake --build wd-libdispatch/build -j "$(nproc)" >/dev/null
+          sudo cmake --install wd-libdispatch/build >/dev/null
+          sudo ldconfig
+          sudo ln -sfn /usr/local/include/dispatch /usr/include/dispatch
+          ls /usr/local/include/dispatch/dispatch.h /usr/local/lib/libdispatch.so
       - name: Cache the pinned NDK
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
         with:
