@@ -3205,10 +3205,9 @@ rm_offered(const char *process, char *why, size_t why_size)
 		[self release];
 		return nil;
 	}
-	{
 		char why[256] = { 0 };
-
 		/* Persistent Mesa shader cache: without it every process recompiles every
+	{
 		 * pipeline on every boot (15-50 ms each in backboardd's first minute).
 		 * Guest /var/tmp is volatile and a sibling dir under /var/mobile/tmp is
 		 * outside this process's sandbox container; the process's own temporary
