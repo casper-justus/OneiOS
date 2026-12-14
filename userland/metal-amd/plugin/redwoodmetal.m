@@ -3243,7 +3243,6 @@ rm_offered(const char *process, char *why, size_t why_size)
 				[diag writeToFile:@"/var/tmp/oneios-cache-diag.txt"
 				    atomically:NO encoding:NSUTF8StringEncoding error:nil];
 			}
-		}
 		_mesa = mesa.device_open(why, sizeof(why));
 		/* the screen open's result, the one line that says whether this process has the GPU */
 		m2m_log(_mesa != NULL ? 'I' : 'E', "DEV", "screen %s\n",
