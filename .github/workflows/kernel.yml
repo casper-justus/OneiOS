@@ -32,6 +32,10 @@ jobs:
           set -euo pipefail
           wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 20
           echo "/usr/lib/llvm-20/bin" >> "$GITHUB_PATH"
+          # the XNU toolchain's host-cc wrapper execs /usr/bin/clang by absolute path
+          sudo ln -sf /usr/lib/llvm-20/bin/clang /usr/bin/clang
+          sudo ln -sf /usr/lib/llvm-20/bin/clang++ /usr/bin/clang++
+          /usr/bin/clang --version | head -1
       - name: Host tools (kernel/README.md's Linux package list)
         run: |
           sudo apt-get update -qq
