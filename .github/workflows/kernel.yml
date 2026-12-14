@@ -80,6 +80,8 @@ jobs:
       - name: IPSW inputs (kernelcache and device tree, from Apple)
         run: tools/oneios-tool/target/release/oneios-tool build fetch profiles/ios-27.2.1-iPhone18,2.toml
       - name: Build the hosted kernel and prelink its collection
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: tools/oneios-tool/target/release/oneios-tool build kernel --profile 24B156 --out ci
       - name: Build logs (why it failed)
         if: failure()
