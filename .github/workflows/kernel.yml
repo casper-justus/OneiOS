@@ -68,6 +68,15 @@ jobs:
         run: .github/scripts/setup-build.sh
       - name: Pinned references (XnuPrelink for the prelink)
         run: scripts/setup/get-references.sh XnuPrelink
+      - name: The /usr/bin shims the XNU build expects (sudo install; no namespace needed)
+        run: |
+          set -euo pipefail
+          bash kernel/fetch.sh Droid-VM-UniXNU
+          sudo install -m755 external/Droid-VM-UniXNU/scripts/linux/xcrun \
+                             external/Droid-VM-UniXNU/scripts/linux/plutil \
+                             external/Droid-VM-UniXNU/scripts/linux/codesign /usr/bin/
+          sudo ln -sf "$(command -v tcsh)" /usr/bin/csh
+          ls -la /usr/bin/xcrun /usr/bin/plutil /usr/bin/codesign /usr/bin/csh
       - name: IPSW inputs (kernelcache and device tree, from Apple)
         run: tools/oneios-tool/target/release/oneios-tool build fetch profiles/ios-27.2.1-iPhone18,2.toml
       - name: Build the hosted kernel and prelink its collection
