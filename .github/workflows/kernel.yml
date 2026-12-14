@@ -30,7 +30,7 @@ jobs:
       - name: Host tools (the XNU build's own deps - tcsh's tgetent, bison/flex, dsymutil, ...)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libtinfo-dev libncurses-dev bison flex cmake pkg-config llvm
+          sudo apt-get install -y -qq libtinfo-dev libncurses-dev bison flex cmake pkg-config llvm tcsh
           # the XNU layout wants a plain `dsymutil`; Ubuntu ships it inside the llvm tree only
           d=$(ls /usr/lib/llvm-*/bin/dsymutil 2>/dev/null | head -1)
           [ -n "$d" ] || { echo "no dsymutil in the llvm tree"; exit 1; }
@@ -69,6 +69,16 @@ jobs:
         run: tools/oneios-tool/target/release/oneios-tool build fetch profiles/ios-27.2.1-iPhone18,2.toml
       - name: Build the hosted kernel and prelink its collection
         run: tools/oneios-tool/target/release/oneios-tool build kernel --profile 24B156 --out ci
+      - name: Build logs (why it failed)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel-build-logs
+          path: |
+            out/kernel-hosted-ci-24B156/**/logs/**
+            out/kernel/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kernel-kc
