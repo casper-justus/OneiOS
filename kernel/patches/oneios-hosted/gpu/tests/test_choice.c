@@ -129,7 +129,7 @@ int main(void)
     CHECK(!oneios_gpu_radeon_open_allowed(0x4147));      // NativeAdreno's core
     CHECK(!oneios_gpu_radeon_open_allowed(0x41470000));
     CHECK(!oneios_gpu_radeon_open_allowed(0x4148));      // the display hand-off
-    CHECK(!oneios_gpu_radeon_open_allowed(1));           // IOGPU's device client
+    CHECK(oneios_gpu_radeon_open_allowed(1));            // IOGPU's device client (backboardd's Metal gate)
     CHECK(!oneios_gpu_radeon_open_allowed(0));
 
     if (failures) {

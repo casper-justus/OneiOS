@@ -190,9 +190,9 @@ void oneios_gpu_accelerator_properties(IOService *accelerator)
     if (accelerator && radeon()) accelerator->setProperty("OneiOSDrmContext", "amdgpu");
     if (accelerator && panfrost()) accelerator->setProperty("OneiOSDrmContext", "panfrost");
 }
-// The A56's accelerator serves open type 0x4149 (the virtgpu methods) and the plug-in's progress markers alone: no
-// NativeAdreno GPU core (0x4147, KGSL-shaped, unattached here), no display hand-off (0x4148), no IOGPU device (type 1,
-// iOS 16.5's stock Metal: NativeAdreno refuses it too). The first 16 refusals of a boot are logged.
+// The A56's accelerator serves open type 0x4149 (the virtgpu methods), the plug-in's progress markers, and type 1
+// (IOGPU's device client: Metal's own gate, which the plug-in's internal 0x4149 connection then backs): no NativeAdreno
+// GPU core (0x4147, KGSL-shaped, unattached here), no display hand-off (0x4148). The first 16 refusals of a boot are logged.
 bool oneios_gpu_open_refused(uint32_t type)
 {
     if (!(radeon() || panfrost()) || oneios_gpu_radeon_open_allowed(type)) return false;
