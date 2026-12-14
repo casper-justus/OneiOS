@@ -3205,45 +3205,40 @@ rm_offered(const char *process, char *why, size_t why_size)
 		[self release];
 		return nil;
 	}
-		char why[256] = { 0 };
-		/* Persistent Mesa shader cache: without it every process recompiles every
+	char why[256] = { 0 };
+
 	{
-		 * pipeline on every boot (15-50 ms each in backboardd's first minute).
-		 * Guest /var/tmp is volatile and a sibling dir under /var/mobile/tmp is
-		 * outside this process's sandbox container; the process's own temporary
-		 * directory is Data-backed and survives boots (the refused-AIR dumps do).
-		 * A preset MESA_SHADER_CACHE_DIR wins. */
 		/* Persistent Mesa shader cache: without it every process recompiles every
 		 * pipeline on every boot (15-50 ms each in backboardd's first minute).
 		 * Guest /var/tmp is volatile; /var/mobile is Data-backed and survives
 			 * boots. Use a fixed path so the cache survives across reboots. */
-			NSString *dir = @"/var/mobile/oneios-radeon-shader-cache";
-			NSError *dir_err = nil;
-			BOOL made = [[NSFileManager defaultManager] createDirectoryAtPath:dir
-			    withIntermediateDirectories:YES attributes:nil error:&dir_err];
-			if (!made) {
-				/* fall back to the temporary directory itself: Mesa creates its
-				 * index/ subdirectories under the cache dir it is given */
-				dir = NSTemporaryDirectory();
-			}
-			setenv("MESA_SHADER_CACHE_DIR", [dir UTF8String], 1);
-			/* 'E' so the line survives the log filters that drop 'I' here */
-			RW_AGAIN('E', "DEV", "shader cache: %s (made %d%s%s)\n", [dir UTF8String], made,
-			    dir_err ? " err=" : "", dir_err ? [[dir_err localizedDescription] UTF8String] : "");
-			/* the same, as a file: where this process's temporary directory
-			 * actually is has differed between builds, and the Data store is
-			 * the ground truth (apfs-ls after the boot) */
-			{
-				NSString *diag = [NSString stringWithFormat:@"tmp=%@\ncache=%@\nmade=%d err=%@\nenv=%s\n",
-				    NSTemporaryDirectory(), dir, made,
-				    dir_err ? [dir_err localizedDescription] : @"-", getenv("MESA_SHADER_CACHE_DIR")];
-				[diag writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"oneios-cache-diag.txt"]
-				    atomically:NO encoding:NSUTF8StringEncoding error:nil];
-				[diag writeToFile:@"/var/tmp/oneios-cache-diag.txt"
-				    atomically:NO encoding:NSUTF8StringEncoding error:nil];
-			}
-		_mesa = mesa.device_open(why, sizeof(why));
-		/* the screen open's result, the one line that says whether this process has the GPU */
+		NSString *dir = @"/var/mobile/oneios-radeon-shader-cache";
+		NSError *dir_err = nil;
+		BOOL made = [[NSFileManager defaultManager] createDirectoryAtPath:dir
+		    withIntermediateDirectories:YES attributes:nil error:&dir_err];
+		if (!made) {
+			/* fall back to the temporary directory itself: Mesa creates its
+			 * index/ subdirectories under the cache dir it is given */
+			dir = NSTemporaryDirectory();
+		}
+		setenv("MESA_SHADER_CACHE_DIR", [dir UTF8String], 1);
+		/* 'E' so the line survives the log filters that drop 'I' here */
+		RW_AGAIN('E', "DEV", "shader cache: %s (made %d%s%s)\n", [dir UTF8String], made,
+		    dir_err ? " err=" : "", dir_err ? [[dir_err localizedDescription] UTF8String] : "");
+		/* the same, as a file: where this process's temporary directory
+		 * actually is has differed between builds, and the Data store is
+		 * the ground truth (apfs-ls after the boot) */
+		{
+			NSString *diag = [NSString stringWithFormat:@"tmp=%@\ncache=%@\nmade=%d err=%@\nenv=%s\n",
+			    NSTemporaryDirectory(), dir, made,
+			    dir_err ? [dir_err localizedDescription] : @"-", getenv("MESA_SHADER_CACHE_DIR")];
+			[diag writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:@"oneios-cache-diag.txt"]
+			    atomically:NO encoding:NSUTF8StringEncoding error:nil];
+			[diag writeToFile:@"/var/tmp/oneios-cache-diag.txt"
+			    atomically:NO encoding:NSUTF8StringEncoding error:nil];
+		}
+	}
+	_mesa = mesa.device_open(why, sizeof(why));
 		m2m_log(_mesa != NULL ? 'I' : 'E', "DEV", "screen %s\n",
 		         _mesa != NULL ? mesa.device_name(_mesa) : why);
 		if (_mesa == NULL) {

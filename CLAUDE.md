@@ -86,6 +86,10 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > display hot path. Compute it directly on the GPU (Vulkan/KGSL/Metal) whenever possible, or split it across
 > multithreaded CPU workers (e.g. `COPY_POOL` / parallel strips) when CPU work is unavoidable — never single-threaded.
 
+- **Run everything yourself — ask the user nothing.** Build, test, lint, and verify locally on the build laptop. Do not
+  ask the user for permission, confirmation, decisions, or passwords before running anything. Every build, test, lint,
+  and formatter check runs on the Linux build laptop; run them locally before asking the owner for anything. If a build
+  takes minutes, start it in tmux with a log and continue with other work while waiting.
 - **Guard XNU diagnostic hooks before any dereference (2026-11-29).** In `kernel/patches/oneios-hosted/`, every
   diagnostic or optional hook must check its boot-arg/enabled gate *before* evaluating caller arguments or casting or
   dereferencing any IOKit/XNU pointer (never pass `((IODataQueueInternal *) ...)->...` or `OSDynamicCast(...)` inside
@@ -138,32 +142,38 @@ not; mark guesses as guesses.
 | `oneios-tool` (any command) | `tools/oneios-tool/README.md`, `docs/building.md` section 10 (phone and cycle: sections 6 and 7) |
 | A reference repo or pin | `docs/references.md`, `scripts/setup/get-references.sh` |
 
-## The build host and long jobs
+## Build on CI, not locally
 
-- **Every build, test, release, and phone boot runs on the Linux build laptop (updated 2026-12-11):** `ssh akshay@100.76.16.53`
-  (Linux, 20 cores; checkout `/home/akshay/Documents/GitHub/OneiOS` with `secrets/oneios-debug.keystore` and `inputs/`).
-  Drive the phone directly from this machine over local `adb` (USB or wireless ADB; check `adb devices -l` and
-  `adb mdns services`) using `oneios-tool phone` — do **not** assume the phone is on the Mac or hand off to the Mac for
-  phone boots. Run long jobs in tmux with their output in a log that ends with a line such as `EXIT=$?`, and follow that
-  log with the Monitor tool. Releases are made here (`scripts/release/release.sh`).
-- The Mac (`/Users/akshaycm/Documents/GitRepos/OneiOS`) is only an optional secondary machine for editing/pushing, not
-  the phone host. Its own build path (Xcode, the NDK, Apple's `container` for `runtime/host-tests.sh`) still works, but
-  do not run builds, tests, or phone boots there.
-- Builds: `oneios-tool build all --profile 24B156` for the complete flow, or standalone stages such as
-  `oneios-tool build kernel --profile 24B156 --out <name>` (never the default tree), `build runtime`, `build guest`,
-  `build image`, and `build package` (`docs/building.md`, `kernel/prelink/README.md`). `scripts/bg.sh NAME CMD` runs a
-  job in tmux if it must outlive the session.
-- Never end your turn while one of your builds, copies or boots runs: wait for its notice, read the result, commit.
-- **Disk:** check `df -h /System/Volumes/Data` before a kernel build or a copy. Do not keep copies of `data.img` (a
-  32 GiB sparse file): read iOS's log with `phone pull-log`. Remove a worktree and its branch once it is merged.
-- **Clean out old builds and logs regularly (owner's rule, 2026-12-06).** At the end of a work block, and before a
-  kernel build when less than 100 GiB is free, run `./clean.sh` (a dry run), then `./clean.sh --yes kernel tests
-  release logs worktrees` (`build` only when no other agent builds or tests). Also remove what `clean.sh` does not
-  know: the dated per-boot folders and logs in `out/` (`out/bootN-*`, `out/*-YYYYMMDD*`) once their findings are in
-  the docs, a superseded `out/kernel-hosted-*` or Metal tree, and worktrees under `~/.t3/worktrees/OneiOS` whose
-  branch is pushed and unused for 2 days. Keep what the phone runs now and the one you can stage back (`phone sums`),
-  the latest boot's logs, `out/dsc-*`, `out/dsc-index`, `inputs/` and `secrets/`. Archive uncommitted work
-  (`git diff`, the untracked files) to `out/worktree-archive-DATE/` before removing a worktree that has any.
+- **All builds run in CI on GitHub Actions, never locally.** Push changes to the fork
+  (`github.com/casper-justus/OneiOS`) and CI builds the host tool, runtime, guest plug-in,
+  and addon automatically. Do not attempt local builds — they will fail (the build laptop
+  lacks the iOS SDK, clang toolchain, and NDK configuration). The CI workflow is
+  `.github/workflows/metal-amd.yml` for the guest Metal plug-in; `build and release` for
+  the runtime package. Check CI status with `gh run list`.
+- The phone host machine (`akshay@100.76.16.53`) is used **only** for phone operations:
+  staging runtimes/addons, switching sessions, pulling logs, and managing configurations.
+  Do not run builds, tests, or compiles there.
+- Build artifacts are produced by CI and downloaded via `gh run download`:
+  - Host tool: from `build and release` workflow (`oneios-tool` binary)
+  - Guest plug-in: from `metal-amd` workflow (`OneiOSRadeonMetal.gpuaddon`)
+  - Runtime: from `build and release` (`oneios-runtime-*.tar.zst`)
+- **Never run `cargo build`, `cargo test`, or `oneios-tool build` locally.** These will
+  fail because the iOS SDK, NDK toolchain stubs, and cross-compilation targets are not
+  installed on the build laptop. All compilation happens in CI.
+- **Disk:** check `df -h /System/Volumes/Data` before copying large artifacts. Do not keep
+  copies of `data.img` (a 32 GiB sparse file): read iOS's log with `phone pull-log`. Remove
+  a worktree and its branch once it is merged.
+- **Clean out old builds and logs regularly (owner's rule, 2026-12-06).** At the end of a
+  work block, and before a kernel build when less than 100 GiB is free, run `./clean.sh`
+  (a dry run), then `./clean.sh --yes kernel tests release logs worktrees` (`build` only
+  when no other agent builds or tests). Also remove what `clean.sh` does not know: the
+  dated per-boot folders and logs in `out/` (`out/bootN-*`, `out/*-YYYYMMDD*`) once their
+  findings are in the docs, a superseded `out/kernel-hosted-*` or Metal tree, and
+  worktrees under `~/.t3/worktrees/OneiOS` whose branch is pushed and unused for 2 days.
+  Keep what the phone runs now and the one you can stage back (`phone sums`), the latest
+  boot's logs, `out/dsc-*`, `out/dsc-index`, `inputs/` and `secrets/`. Archive uncommitted
+  work (`git diff`, the untracked files) to `out/worktree-archive-DATE/` before removing a
+  worktree that has any.
 
 ## The phone
 
