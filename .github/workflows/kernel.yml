@@ -75,7 +75,7 @@ jobs:
       - name: NDK 28.2.13676358, Rust targets and oneios-tool
         run: .github/scripts/setup-build.sh
       - name: Pinned references (XnuPrelink for the prelink, the guest driver kits)
-        run: scripts/setup/get-references.sh XnuPrelink NativeHidInput NativeMobileDisplay NativeAdreno AdrenoPM4 ArmSmmu4K
+        run: scripts/setup/get-references.sh XnuPrelink NativeHidInput NativeMobileDisplay NativeAdreno AdrenoPM4 ArmSmmu4K NativeMetal mesa-droidvm virglrenderer
       - name: The /usr/bin shims the XNU build expects (sudo install; no namespace needed)
         run: |
           set -euo pipefail
