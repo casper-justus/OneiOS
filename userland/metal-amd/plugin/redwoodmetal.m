@@ -3239,14 +3239,14 @@ rm_offered(const char *process, char *why, size_t why_size)
 		}
 	}
 	_mesa = mesa.device_open(why, sizeof(why));
-		m2m_log(_mesa != NULL ? 'I' : 'E', "DEV", "screen %s\n",
-		         _mesa != NULL ? mesa.device_name(_mesa) : why);
-		if (_mesa == NULL) {
-			m2m_log('E', "DEV", "no GPU screen; declining Metal device\n");
-			[self release];
-			return nil;
-		}
+	m2m_log(_mesa != NULL ? 'I' : 'E', "DEV", "screen %s\n",
+	         _mesa != NULL ? mesa.device_name(_mesa) : why);
+	if (_mesa == NULL) {
+		m2m_log('E', "DEV", "no GPU screen; declining Metal device\n");
+		[self release];
+		return nil;
 	}
+}
 
 	/* The struct Metal reads out of this device by raw pointer, filled here rather than on
 	 * demand: the pointer is handed out without a lock, from whichever thread a renderer
