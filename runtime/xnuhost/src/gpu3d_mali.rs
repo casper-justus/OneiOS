@@ -781,7 +781,7 @@ impl Mali {
                 };
                 drop(st);
                 let mut st = self.st();
-                self.object_for(&mut *st, ctx_id, res).inspect_err(|e| {
+                self.object_for(&mut st, ctx_id, res).inspect_err(|e| {
                     err!(self, "gpu: mali: context {ctx_id}: CREATE_BO blob {res}: {e}");
                 })?;
                 Ok(None)
@@ -791,7 +791,7 @@ impl Mali {
                 let c = st.ctx.get(&ctx_id).ok_or(Errno(libc::EINVAL))?;
                 let res = le::u32(req, ccmd::GET_BO_OFFSET_RES_ID);
                 let mut rsp = self.rsp(c, req, 16)?;
-                match self.object_for(&mut *st, ctx_id, res) {
+                match self.object_for(&mut st, ctx_id, res) {
                     Ok((va, _, _)) => {
                         le::put_u32(&mut rsp.0, ccmd::GET_BO_OFFSET_RSP_RET, 0);
                         le::put_u64(&mut rsp.0, ccmd::GET_BO_OFFSET_RSP_OFFSET, va);
@@ -809,7 +809,7 @@ impl Mali {
                 let c = st.ctx.get(&ctx_id).ok_or(Errno(libc::EINVAL))?;
                 let res = le::u32(req, ccmd::MMAP_BO_RES_ID);
                 let mut rsp = self.rsp(c, req, 16)?;
-                match self.object_for(&mut *st, ctx_id, res) {
+                match self.object_for(&mut st, ctx_id, res) {
                     Ok((va, _, _)) => {
                         le::put_u32(&mut rsp.0, ccmd::MMAP_BO_RSP_RET, 0);
                         le::put_u64(&mut rsp.0, ccmd::MMAP_BO_RSP_OFFSET, va);
@@ -847,7 +847,7 @@ impl Mali {
             let mut st = self.st();
             let mut ranges = Vec::with_capacity(res_ids.len());
             for &res in &res_ids {
-                let (va, size, host) = self.object_for(&mut *st, ctx_id, res).inspect_err(|e| {
+                let (va, size, host) = self.object_for(&mut st, ctx_id, res).inspect_err(|e| {
                     err!(self, "gpu: mali: context {ctx_id}: SUBMIT payload res {res}: {e}");
                 })?;
                 ranges.push(SyncRange { addr: va, gpu_addr: host as u64, len: size });
