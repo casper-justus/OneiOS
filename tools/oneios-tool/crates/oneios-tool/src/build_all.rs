@@ -24,6 +24,8 @@ const DEFAULT_VERSION: &str = "0.0.0-dev";
 enum Profile {
     #[value(name = "24B156")]
     B156,
+    #[value(name = "24B91034", alias = "duo")]
+    B91034,
     #[value(name = "24A446")]
     A446,
 }
@@ -32,6 +34,7 @@ impl Profile {
     fn build(self) -> &'static str {
         match self {
             Self::B156 => "24B156",
+            Self::B91034 => "24B91034",
             Self::A446 => "24A446",
         }
     }
@@ -39,6 +42,7 @@ impl Profile {
     fn file(self) -> &'static str {
         match self {
             Self::B156 => "ios-27.2.1-iPhone18,2.toml",
+            Self::B91034 => "ios-27.2.1-iPhone19,4.toml",
             Self::A446 => "ios-27.0.1-iPhone18,2.toml",
         }
     }
@@ -85,6 +89,9 @@ struct Options {
     /// Build the experimental iOS 16.5 Radeon kit as an additional guest lane.
     #[arg(long)]
     with_radeon: bool,
+    /// Build and stage both Rust iKernel ports, the GPU stack and 24B156 native guest services.
+    #[arg(long)]
+    with_ikernel: bool,
     /// Omit the camera plugin from the guest kit and image.
     #[arg(long)]
     no_camera: bool,
@@ -113,6 +120,7 @@ struct Plan {
     sapd: PathBuf,
     kit: PathBuf,
     radeon: PathBuf,
+    ikernel: PathBuf,
     image_out: PathBuf,
     runtime_stage: PathBuf,
 }
@@ -134,6 +142,7 @@ impl Plan {
             sapd: root.join("out/sapd"),
             kit: root.join("out/kit").join(&options.package_version),
             radeon: root.join("out/metal-amd"),
+            ikernel: root.join("out/ikernel"),
             image_out,
             runtime_stage,
             options,
@@ -225,15 +234,24 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
     let helpers = Lane::new("helpers", jobs, vec!["helpers".into(), "core".into(), text(&plan.helpers)]);
 
     let runtime_or_package = if plan.options.no_package {
-        Lane::new("runtime", jobs, vec!["runtime".into(), text(&plan.runtime_stage)])
+        let mut runtime_args = vec!["runtime".into()];
+        if plan.options.with_ikernel {
+            runtime_args.push("--with-ikernel".into());
+        }
+        runtime_args.push(text(&plan.runtime_stage));
+        Lane::new("runtime", jobs, runtime_args)
     } else {
-        let mut package =
-            Lane::new("package", jobs, vec!["package".into(), "all".into(), plan.options.package_version.clone()])
-                .env("KERNEL_DIR", text(&plan.hosted_kernel))
-                .env("METAL_DIR", text(&plan.guest))
-                .env("ONEIOS_GPUADDON", text(&plan.guest.join("kernel.kc.gpuaddon")))
-                .env("REQUIRE_KERNEL", "1")
-                .env("REQUIRE_METAL", "1");
+        let mut package_args = vec!["package".into()];
+        if plan.options.with_ikernel {
+            package_args.push("--with-ikernel".into());
+        }
+        package_args.extend(["all".into(), plan.options.package_version.clone()]);
+        let mut package = Lane::new("package", jobs, package_args)
+            .env("KERNEL_DIR", text(&plan.hosted_kernel))
+            .env("METAL_DIR", text(&plan.guest))
+            .env("ONEIOS_GPUADDON", text(&plan.guest.join("kernel.kc.gpuaddon")))
+            .env("REQUIRE_KERNEL", "1")
+            .env("REQUIRE_METAL", "1");
         if plan.options.no_camera {
             // An inherited CAMERA_DIR must not undo an explicit opt-out.
             package.remove_env.push("CAMERA_DIR");
@@ -243,6 +261,9 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
         if plan.options.with_radeon {
             package = package.env("METAL_AMD_DIR", text(&plan.radeon)).env("REQUIRE_METAL_AMD", "1");
         }
+        if plan.options.with_ikernel {
+            package = package.env("IKERNEL_DIR", text(&plan.ikernel));
+        }
         package
     };
     let mut lanes = vec![kernel, guest, helpers];
@@ -251,6 +272,29 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
             "radeon",
             jobs,
             vec!["guest".into(), "radeon".into(), "--out".into(), text(&plan.radeon)],
+        ));
+    }
+    if plan.options.with_ikernel && !plan.options.no_package {
+        lanes.push(Lane::new(
+            "ikernel",
+            jobs,
+            vec![
+                "ikernel".into(),
+                "rust".into(),
+                "gpuhost".into(),
+                "gpu".into(),
+                "guest".into(),
+                "--guest-parts".into(),
+                crate::build_ikernel::runtime_guest_parts()
+                    .iter()
+                    .map(|part| part.to_possible_value().unwrap().get_name().to_owned())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                "--gpu-parts".into(),
+                "lib,driver,bundle".into(),
+                "--out".into(),
+                text(&plan.ikernel),
+            ],
         ));
     }
     lanes.push(runtime_or_package);
@@ -695,6 +739,12 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
             return 1;
         }
     };
+    if options.with_ikernel {
+        if let Err(error) = crate::build_ikernel::check_rust_ports(&root) {
+            eprintln!("build all: {error}");
+            return 1;
+        }
+    }
     let plan = Plan::new(&root, options);
     let tool = match stable_tool(&root) {
         Ok(tool) => tool,
@@ -745,6 +795,7 @@ mod tests {
         assert!(!options.no_package);
         assert!(!options.no_image);
         assert!(!options.no_pack);
+        assert!(!options.with_ikernel);
         assert!(!options.no_camera);
         assert!(!options.no_sapd);
         assert!(!options.no_kit);
@@ -753,8 +804,13 @@ mod tests {
     }
 
     #[test]
-    fn parser_accepts_both_profiles_and_every_opt_out() {
-        for (word, profile) in [("24B156", Profile::B156), ("24A446", Profile::A446)] {
+    fn parser_accepts_all_profiles_and_every_opt_out() {
+        for (word, profile) in [
+            ("24B156", Profile::B156),
+            ("24A446", Profile::A446),
+            ("24B91034", Profile::B91034),
+            ("duo", Profile::B91034),
+        ] {
             let options = parse(&[
                 "--profile",
                 word,
@@ -817,6 +873,47 @@ mod tests {
             assert!(!lanes.iter().any(|lane| lane.name == "runtime"));
             assert_eq!(fetch_lane(&plan, jobs).jobs, jobs);
         }
+    }
+
+    #[test]
+    fn ikernel_runs_once_only_when_requested() {
+        let default_plan = Plan::new(Path::new("/repo"), parse(&[]).unwrap());
+        let default_lanes = build_lanes(&default_plan, 12);
+        assert!(!default_lanes.iter().any(|lane| lane.name == "ikernel"));
+        let pkg = default_lanes.iter().find(|lane| lane.name == "package").unwrap();
+        assert!(!pkg.args.contains(&"--with-ikernel".to_owned()));
+        assert!(!pkg.env.iter().any(|(k, _)| *k == "IKERNEL_DIR"));
+
+        let pkg_plan = Plan::new(Path::new("/repo"), parse(&["--with-ikernel"]).unwrap());
+        let pkg_lanes = build_lanes(&pkg_plan, 12);
+        let native: Vec<_> = pkg_lanes.iter().filter(|lane| lane.name == "ikernel").collect();
+        assert_eq!(native.len(), 1);
+        assert_eq!(
+            native[0].args,
+            [
+                "ikernel",
+                "rust",
+                "gpuhost",
+                "gpu",
+                "guest",
+                "--guest-parts",
+                "audio,camera,dns,gpsd,netbench",
+                "--gpu-parts",
+                "lib,driver,bundle",
+                "--out",
+                "/repo/out/ikernel"
+            ]
+        );
+        assert_eq!(native[0].jobs, 12);
+        let pkg = pkg_lanes.iter().find(|lane| lane.name == "package").unwrap();
+        assert!(pkg.args.contains(&"--with-ikernel".to_owned()));
+        assert!(pkg.env.contains(&("IKERNEL_DIR", "/repo/out/ikernel".into())));
+
+        let rt_plan = Plan::new(Path::new("/repo"), parse(&["--with-ikernel", "--no-package"]).unwrap());
+        let rt_lanes = build_lanes(&rt_plan, 12);
+        assert!(!rt_lanes.iter().any(|lane| lane.name == "ikernel"));
+        let rt = rt_lanes.iter().find(|lane| lane.name == "runtime").unwrap();
+        assert_eq!(rt.args, ["runtime", "--with-ikernel", "/repo/out/runtime/0.0.0-dev"]);
     }
 
     #[test]

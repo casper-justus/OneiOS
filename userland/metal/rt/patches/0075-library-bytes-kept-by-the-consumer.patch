@@ -1,0 +1,234 @@
+# OneiOS rt patch 0075: a metallib parsed from bytes the consumer keeps (`Library::parse_trusted_shared`,
+# `LibraryStorage`), not copied.
+#
+# trap2/blob0 (2026-12-13, S25 Ultra): Instagram's makes of its 4935 KiB metallib took 300-706 ms, the copy and
+# parse 247-688 ms with +5000-11000 task faults (about 30 us each on the phone). The bridge read the file into a
+# buffer (ig6's pread, 1200 fresh pages) and the parse copied it again into the library's own bytes (1200 more).
+# A library's bytes may now be a `LibraryStorage` (the bridge's read-only mapping of the file): the parse reads
+# the header and the function list where they lie, and a function's bitcode is read (faulted in, from the page
+# cache) only when it is compiled. Anything but a plain metallib (a universal file, a bare module, a Core Image
+# kernel library) gives `None` and is parsed with a copy as before. `Library::bytes_shared` says which.
+# Tests: tests/library_shared.rs (the same library as parse_trusted, its bytes the storage's own pointer).
+--- a/crates/metal2vulkan/src/library/function.rs
++++ b/crates/metal2vulkan/src/library/function.rs
+@@ -40,13 +40,47 @@
+ 
+ #[derive(Debug, PartialEq, Eq)]
+ struct LibraryInner {
+-    bytes: Box<[u8]>,
++    bytes: LibraryBytes,
+     content_hash: Hash256,
+     functions: Vec<FunctionEntry>,
+     /// What a metallib says of dynamic libraries; a bare module says nothing.
+     dynamic: Dynamic,
+ }
+ 
++/// Bytes a [`Library`] is parsed from and keeps, owned by someone else (OneiOS rt 0075): a file's
++/// mapping the consumer made, kept as long as a library made from it lives. The library's bytes are
++/// these, not a copy: a function's bitcode is read where it lies when it is compiled.
++pub trait LibraryStorage: Send + Sync + std::fmt::Debug {
++    /// The bytes, the same slice for as long as the storage lives.
++    fn bytes(&self) -> &[u8];
++}
++
++/// A library's bytes: its own copy, or a [`LibraryStorage`] (OneiOS rt 0075).
++#[derive(Debug)]
++enum LibraryBytes {
++    Owned(Box<[u8]>),
++    Shared(Arc<dyn LibraryStorage>),
++}
++
++impl std::ops::Deref for LibraryBytes {
++    type Target = [u8];
++
++    fn deref(&self) -> &[u8] {
++        match self {
++            LibraryBytes::Owned(b) => b,
++            LibraryBytes::Shared(s) => s.bytes(),
++        }
++    }
++}
++
++impl PartialEq for LibraryBytes {
++    fn eq(&self, other: &LibraryBytes) -> bool {
++        **self == **other
++    }
++}
++
++impl Eq for LibraryBytes {}
++
+ /// A library's type, install name, dependencies, and (a dynamic library's) module.
+ #[derive(Debug, PartialEq, Eq)]
+ struct Dynamic {
+@@ -202,6 +236,32 @@
+         })
+     }
+ 
++    /// [`Library::parse_trusted`] of `storage`'s bytes, keeping `storage` as the library's bytes,
++    /// not a copy of them (OneiOS rt 0075: a 4.9 MB metallib's make copied every byte into fresh
++    /// pages, some 1200 page faults on the phone, and the consumer's read of the file as many again).
++    /// `None` for anything but a plain metallib (a universal file's slice, a bare module, a Core Image
++    /// kernel library: parse those with [`Library::parse_trusted`]).
++    pub fn parse_trusted_shared(storage: Arc<dyn LibraryStorage>) -> Option<Result<Library, Error>> {
++        let bytes = storage.bytes();
++        if !bytes.starts_with(b"MTLB") || !matches!(bytes.get(10), Some(0 | 2)) {
++            return None;
++        }
++        crate::pipeline::compile::guarded(|| match container::parse_metallib_trusted(bytes) {
++            Some(Ok(Container::Metallib(ml))) => {
++                let whole = trusted_content_hash(&ml);
++                from_metallib_into(&ml, Some(whole), Some(storage.clone())).map(Some)
++            }
++            Some(Ok(Container::Module(_))) | None => Ok(None),
++            Some(Err(e)) => Err(e.into()),
++        })
++        .transpose()
++    }
++
++    /// Whether the library's bytes are a [`LibraryStorage`]'s, not its own copy (OneiOS rt 0075).
++    pub fn bytes_shared(&self) -> bool {
++        matches!(self.0.bytes, LibraryBytes::Shared(_))
++    }
++
+     /// A key of a metallib's bytes that reads few of them (OneiOS rt 0074), for a consumer that keeps
+     /// what [`Library::parse`] gave ([`Library::content_hash`], [`Library::function_hashes`]) to
+     /// parse the same bytes again with [`Library::parse_known`]: the SHA-256 of the length, the bytes
+@@ -413,6 +473,15 @@
+ /// The library of the metallib `ml`, its content hash `whole` where [`parse_hashed`] computed it
+ /// over `ml`'s bytes, else computed here.
+ fn from_metallib(ml: &container::Metallib<'_>, whole: Option<Hash256>) -> Result<Library, Error> {
++    from_metallib_into(ml, whole, None)
++}
++
++/// [`from_metallib`], its bytes `storage` where given (OneiOS rt 0075: `ml` parsed from them), else a copy.
++fn from_metallib_into(
++    ml: &container::Metallib<'_>,
++    whole: Option<Hash256>,
++    storage: Option<Arc<dyn LibraryStorage>>,
++) -> Result<Library, Error> {
+     let bytes = ml.bytes;
+     let mut functions = Vec::with_capacity(ml.functions.len());
+     for f in &ml.functions {
+@@ -476,8 +545,11 @@
+             .transpose()?,
+     };
+     Ok(Library(Arc::new(LibraryInner {
+-        bytes: bytes.into(),
+         content_hash: whole.unwrap_or_else(|| container::sha256(bytes)),
++        bytes: match storage {
++            Some(s) => LibraryBytes::Shared(s),
++            None => LibraryBytes::Owned(bytes.into()),
++        },
+         functions,
+         dynamic,
+     })))
+@@ -560,7 +632,7 @@
+         });
+     }
+     Ok(Library(Arc::new(LibraryInner {
+-        bytes: bytes.into(),
++        bytes: LibraryBytes::Owned(bytes.into()),
+         content_hash: hash,
+         functions,
+         dynamic: Dynamic::none(),
+--- a/crates/metal2vulkan/src/library/mod.rs
++++ b/crates/metal2vulkan/src/library/mod.rs
+@@ -41,5 +41,5 @@
+ pub use dynamic::DynamicLibrary;
+ pub use function::{
+     Function, FunctionConstant, FunctionConstantValue, FunctionConstantValues, FunctionInfo,
+-    FunctionStage, Library, LibraryType,
++    FunctionStage, Library, LibraryStorage, LibraryType,
+ };
+--- a/crates/metal2vulkan/src/tests/mod.rs
++++ b/crates/metal2vulkan/src/tests/mod.rs
+@@ -222,6 +222,7 @@
+ mod library_entries_decode_once;
+ mod library_hash_beside;
+ mod library_known;
++mod library_shared;
+ mod module_version_1;
+ mod profile_fingerprint_derived;
+ mod public_fixtures_engine;
+--- /dev/null
++++ b/crates/metal2vulkan/src/tests/library_shared.rs
+@@ -0,0 +1,79 @@
++//! OneiOS rt 0075: a metallib parsed from a storage the consumer keeps (`Library::parse_trusted_shared`)
++//! is the library `parse_trusted` gives, its bytes the storage's own (no copy), and anything but a plain
++//! metallib is left to `parse_trusted`. No GPU is used.
++
++use std::sync::Arc;
++
++use metal2vulkan_devtools::metallib::{metallib, universal, wrap, MtlbFunction, UniversalHeader};
++
++use crate::library::{Library, LibraryStorage};
++
++#[derive(Debug)]
++struct Kept(Vec<u8>);
++
++impl LibraryStorage for Kept {
++    fn bytes(&self) -> &[u8] {
++        &self.0
++    }
++}
++
++fn library_of(count: usize, size: usize) -> Vec<u8> {
++    let names: Vec<String> = (0..count).map(|i| format!("kernel_{i:04}")).collect();
++    let functions: Vec<MtlbFunction<'_>> = (names.iter().enumerate())
++        .map(|(i, name)| {
++            let mut stream = b"BC\xc0\xde".to_vec();
++            stream.extend((0..size).map(|at| (at ^ (i * 7)) as u8));
++            MtlbFunction {
++                name,
++                type_code: 2,
++                bitcode: wrap(&stream),
++                constants: Vec::new(),
++                public: Vec::new(),
++                tags: Vec::new(),
++            }
++        })
++        .collect();
++    metallib(&functions)
++}
++
++#[test]
++fn a_metallib_parsed_from_a_kept_storage_is_the_trusted_parse_without_a_copy() {
++    let bytes = library_of(16, 8 << 10);
++    let trusted = Library::parse_trusted(&bytes).expect("parses");
++    let storage: Arc<dyn LibraryStorage> = Arc::new(Kept(bytes.clone()));
++    let shared = Library::parse_trusted_shared(storage.clone())
++        .expect("a plain metallib")
++        .expect("parses");
++    assert!(shared.bytes_shared() && !trusted.bytes_shared());
++    assert_eq!(shared, trusted, "the same library");
++    assert_eq!(shared.content_hash(), trusted.content_hash());
++    assert_eq!(
++        shared.bytes().as_ptr(),
++        storage.bytes().as_ptr(),
++        "its bytes are the storage's, not a copy"
++    );
++    let a: Vec<_> = trusted.functions().map(|f| f.name.to_string()).collect();
++    let b: Vec<_> = shared.functions().map(|f| f.name.to_string()).collect();
++    assert_eq!(a, b);
++    // each function's bitcode read where it lies
++    for name in &b {
++        let f = shared.function(name).expect("a function");
++        let t = trusted.function(name).expect("a function");
++        assert_eq!(f.info().name, t.info().name);
++    }
++    drop(trusted);
++    let kept = shared.clone();
++    drop(shared);
++    assert_eq!(kept.bytes().as_ptr(), storage.bytes().as_ptr(), "the storage lives with the library");
++}
++
++#[test]
++fn anything_but_a_plain_metallib_is_left_to_the_copy() {
++    let bytes = library_of(2, 1 << 10);
++    let wrapped = universal(UniversalHeader::MachO, &[(0x0100_0017, &bytes)]);
++    assert!(Library::parse_trusted_shared(Arc::new(Kept(wrapped))).is_none());
++    assert!(Library::parse_trusted_shared(Arc::new(Kept(b"BC\xc0\xde".to_vec()))).is_none());
++    let mut broken = bytes.clone();
++    broken.truncate(200);
++    assert!(matches!(Library::parse_trusted_shared(Arc::new(Kept(broken))), Some(Err(_))));
++}

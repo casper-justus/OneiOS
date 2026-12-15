@@ -3,7 +3,7 @@
 # clones unless an owner's own script says so, and the kernel's four sources stay in kernel/pins.sh).
 # Usage: get-references.sh            fetch every missing repo of the main table
 #        get-references.sh -a         the main table and the extra one
-#        get-references.sh NAME...    fetch the named repos (either table)
+#        get-references.sh NAME...    fetch the named repos (XnuPrelink also fetches XnuPrelink-kb-fixtures)
 #        get-references.sh -l         list both tables and the on-disk state
 # A directory that already exists is never changed (-l says "differs" when it is not at the pin).
 # REF_DIR=... puts the clones in another folder. Each fetch is a shallow fetch of the pinned commit; if the
@@ -24,9 +24,10 @@ DEST=${REF_DIR:-$REPO/external}
 # metal2vulkan, mesa-droidvm  the Metal plug-in's translator and Turnip's source, at the pins of the kernel base's
 #                   scripts/data/gpu-metal-vulkan-inputs.json and adreno-compiler-inputs.json. userland/metal/build.sh
 #                   patches copies of them (patches/metal2vulkan, patches/mesa of Droid-VM-UniXNU); these stay as fetched.
+#                   Native iKernel uses a separate GPU cache at a8ff25327 with iDroid 4bab8721 patches (metal2vulkan-base/series).
 #                   metal2vulkan stays at 624bab3 (2026-11-23): upstream development replaced the runtime the bridge and its
 #                   51 patches are written for (5d725aeec); docs/gpu.md section 7, "metal2vulkan's upstream".
-#                   metal2vulkan-rt (userland/metal/rt): its pin, development 89fb42079, is fetched into this same clone by
+#                   metal2vulkan-rt (userland/metal/rt): its pin, development d8735b75, is fetched into this same clone by
 #                   userland/metal/rt/build.sh source (a worktree in out/m2v-rt/src); this table keeps 624bab3.
 # NativeMobileDisplay  the IOMobileFramebuffer backend (GopFramebuffer fork), at the kernel base's drivers/GopFramebuffer.
 # NativeHidInput    UniXNU/ShengHidInput at the commit UniXNU-droidvm's ipados27 build-droidvm-hid-input.py pins (its
@@ -42,6 +43,7 @@ DEST=${REF_DIR:-$REPO/external}
 #                   base's kits/XnuPrelink submodule at b74ed7c). Needed: from 2b7baca it retargets the `<stub>.original`
 #                   branches of the hosted kernel's archives (native_original_branches); b74ed7c leaves all 507 of them
 #                   pointing past the collection and the kernel panics at the GPU's start (phone, 2026-11-12).
+# XnuPrelink-kb-fixtures  reviewed 26C5035r symbols for app kb, pinned independently of the matcher engine.
 # Jesvi-iOS        iOS 16.5 on the Galaxy S20 (HakiOS-based; MIT outside xnu/, APSL in xnu/): Metal over Mesa Gallium without
 #                   Vulkan (tools/mesa/air: the AIR frontend, air_metal.c; userland/src/redwoodmetal.m: the Metal device
 #                   classes). The A56's Metal plug-in is ported from these (docs/a56-gpu.md). Source only: its prebuilt/
@@ -69,6 +71,7 @@ droidvm-meta-repo    https://github.com/Droid-VM/droidvm-meta-repo.git    a18ec7
 macOS-DroidVM        https://github.com/Droid-VM/macOS-DroidVM.git        77f761485bfc2c2e379ee49eb5c6a25c19b98739 main
 gunyah_host_mod      https://github.com/Droid-VM/gunyah_host_mod.git      44e8ae5a088a3a35290a5cacb205640cff187b99 droidvm
 XnuPrelink           https://github.com/UniXNU/XnuPrelink.git             9b950f2e104da77f494e8f2735c6f044f0e4db4d main
+XnuPrelink-kb-fixtures https://github.com/UniXNU/XnuPrelink.git             e1b222b7403073fbfd79fedbcbbb2632a313abbd main
 Jesvi-iOS            https://github.com/jesvi-eulah/Jesvi-iOS.git         a13e4060dbc81b9db54f4688efbd51e695998420 main
 OneiOS-A56           https://github.com/Musicalista/OneiOS-A56.git        c83b9cae30207d8256cdbf1ad6bb4d81405df8cd main
 Apkeep               https://github.com/EFForg/apkeep.git                 3356f137e34b50c3ae198d23d09dd2aab8799310 v1.1.0
@@ -122,10 +125,31 @@ list() { # TABLE LABEL
   done
 }
 
+check_kb_fixture() (
+  [ "$1" = XnuPrelink-kb-fixtures ] || exit 0
+  d=$2
+  pin=$3
+  actual=$(git -C "$d" rev-parse HEAD) || exit 1
+  [ "$actual" = "$pin" ] || {
+    echo "$d: fixture reference is not at $pin" >&2
+    exit 1
+  }
+  fixture=fixtures/fileset-26C5035r-symbols.json
+  blob=$(git -C "$d" hash-object "$fixture") || exit 1
+  [ "$blob" = 21551d0e5aadc048aa8547fc0a6bf3d1cb37fccf ] || {
+    echo "$d: unexpected KB fixture blob $blob" >&2
+    exit 1
+  }
+)
+
 fetch() { # NAME URL COMMIT BRANCH
   name=$1 url=$2 commit=$3 branch=${4:-}
   d=$DEST/$name
-  if [ -e "$d" ]; then echo "$name: $d exists, not changed"; return 0; fi
+  if [ -e "$d" ]; then
+    echo "$name: $d exists, not changed"
+    check_kb_fixture "$name" "$d" "$commit"
+    return $?
+  fi
   tmp=$d.partial
   rm -rf "$tmp"
   mkdir -p "$tmp"
@@ -143,6 +167,7 @@ fetch() { # NAME URL COMMIT BRANCH
   if [ "$head" != "$commit" ]; then echo "$name: HEAD $head is not the pin $commit" >&2; rm -rf "$tmp"; return 1; fi
   mv "$tmp" "$d"
   echo "$name: $d at $commit"
+  check_kb_fixture "$name" "$d" "$commit"
 }
 
 fetch_table() { # TABLE
@@ -172,6 +197,11 @@ else
     if [ -z "$row" ]; then echo "$want: not in the tables (see -l)" >&2; fail=1; continue; fi
     # shellcheck disable=SC2086
     fetch $row || fail=1
+    if [ "$want" = XnuPrelink ]; then
+      supplement=$(rows "$TABLE" | awk '$1 == "XnuPrelink-kb-fixtures"')
+      # shellcheck disable=SC2086
+      fetch $supplement || fail=1
+    fi
   done
 fi
 exit $fail

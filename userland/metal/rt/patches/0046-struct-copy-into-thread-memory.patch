@@ -1,0 +1,1097 @@
+# A byte copy of a struct holding handles into thread memory is the moves of its members
+#
+# The NRFV4 video processor's `RawDFSyntheticReferenceCRG::kernelRawDFDeepShadowRecovery` (iOS
+# 27's cameracaptured, the still photo's deep-shadow recovery) passes `CRG::texture2d` objects (a
+# texture and its extent) and band samplers by value: each is copied with `llvm.memcpy` out of a
+# constant argument buffer into a stack object, and from one stack object into another, and the
+# inlined callee loads the texture back from the stack. The copy moved bytes, so `forward` found
+# no store of the handle field, the loaded texture had no argument-buffer member, and
+# `memory::handles::loaded_member` refused the pipeline: `Lowering(Access)
+# (air.sample_texture_2d.v4f16); needs NotImplemented ... block 1, instruction 48`. A new canon
+# pass, `struct_copy`, runs before `forward` and rewrites such a copy as the moves of its members:
+# a non-volatile `memcpy` (or a `memmove` from another space) of a constant length, whose
+# destination is one thread `alloca` (count 1) through constant GEPs and casts, whose bytes start
+# and end at member boundaries inside the object, and whose members hold at least one pointer, in
+# at most 256 moves (padding moved as bytes); a copy out of thread memory only when an earlier
+# rewritten copy filled its source (a stack object its own stores filled keeps its byte copy, which
+# the forwarding cells move whole, so their strategies stay as they were). Each handle field is
+# then one store of the handle the member holds, read back by `forward` as the member's own load.
+# `pieces` takes the source's address space and the copy's alignment (a move's alignment is what
+# the copy's and its offset keep), which `table_copy` gives as thread memory and 1. A copy
+# through the middle of a handle stays a byte copy and stays refused. Test: `tests::engine_struct_copy`.
+diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
+index c3eca2a..6473673 100644
+--- a/crates/metal2vulkan-air/src/canon/mod.rs
++++ b/crates/metal2vulkan-air/src/canon/mod.rs
+@@ -152,6 +152,7 @@ mod speculate;
+ #[cfg(test)]
+ mod speculate_tests;
+ mod static_init;
++mod struct_copy;
+ mod table_copy;
+ #[cfg(test)]
+ mod tests;
+@@ -704,11 +705,13 @@ pub fn specialize_dynamic(
+     // left of removed: a closure's captured addresses are the captured objects' own (`forward`).
+     // It runs over the body SCCP specialized to the constants, whose size is the variant's, not
+     // the whole function's; SCCP runs again over a body it changed, to fold what the values it
+-    // read decide.
++    // read decide. A byte copy of a struct holding handles into thread memory is first the moves
++    // of its members (`struct_copy`), so each handle field is one store of the handle it holds.
+     let params: Vec<TypeId> = match parts.funcs.get(func).and_then(|f| parts.types.get(f.ty)) {
+         Some(Type::Function { params, .. }) => params.to_vec(),
+         _ => return Err(invariant("the entry's type is not a function")),
+     };
++    let body = struct_copy::expand(body, &mut parts, m)?;
+     let (forwarded, changed) = forward::forward(body, &parts, &params, m)?;
+     let mut body = if changed {
+         let solved = solve(&forwarded, &mut parts, &fcs, &name, m)?;
+diff --git a/crates/metal2vulkan-air/src/canon/pieces.rs b/crates/metal2vulkan-air/src/canon/pieces.rs
+index 9e4e977..5bbbb01 100644
+--- a/crates/metal2vulkan-air/src/canon/pieces.rs
++++ b/crates/metal2vulkan-air/src/canon/pieces.rs
+@@ -1,9 +1,11 @@
+ //! A body rebuilt with some memory copies replaced by the typed moves they are.
+ //!
+-//! A `memcpy` of a texture table's handles ([`super::table_copy`]) moves bytes that lowering
+-//! reads as pointers. Each such call is replaced, in its place, by [`Piece`]s: a typed load from
+-//! the source and a store of it into the destination, each at a constant byte distance from the
+-//! call's own pointer operands.
++//! A `memcpy` of a texture table's handles ([`super::table_copy`]), or of a struct holding handles
++//! into thread memory ([`super::struct_copy`]), moves bytes that lowering reads as pointers. Each
++//! such call is replaced, in its place, by [`Piece`]s: a typed load from the source and a store of
++//! it into the destination, each at a constant byte distance from the call's own pointer operands,
++//! each address in its operand's address space, at the alignment the copy states and the distance
++//! keeps.
+ 
+ use crate::budget::Meter;
+ use crate::error::Error;
+@@ -28,11 +30,15 @@ impl Piece {
+     }
+ }
+ 
+-/// A copy's replacement: its source and destination operands, and its pieces in order.
++/// A copy's replacement: its source and destination operands, and its pieces in order. The
++/// destination is a thread pointer, the source one of `src_space`; `align` (bytes, a power of two)
++/// is what both operands are known aligned to, 1 when the copy states nothing.
+ #[derive(Clone, Debug)]
+ pub(super) struct Replacement {
+     pub src: Value,
+     pub dst: Value,
++    pub src_space: AddrSpace,
++    pub align: u64,
+     pub pieces: Vec<Piece>,
+ }
+ 
+@@ -50,14 +56,24 @@ impl Replacement {
+     }
+ }
+ 
+-/// The types and constants the pieces' addresses are built from: a byte, a thread pointer, and
+-/// each distance's `i64` constant, sorted by distance.
++/// The types and constants the pieces' addresses are built from: a byte, the pointer type of each
++/// address space a copy's operand is in, and each distance's `i64` constant, sorted by distance.
+ struct Vocab<'a> {
+     pub i8t: TypeId,
+-    pub thread: TypeId,
++    pub ptrs: &'a [(AddrSpace, TypeId)],
+     pub offsets: &'a [(u64, ConstId)],
+ }
+ 
++impl Vocab<'_> {
++    fn ptr(&self, space: AddrSpace) -> Result<TypeId, Error> {
++        self.ptrs
++            .iter()
++            .find(|(s, _)| *s == space)
++            .map(|(_, t)| *t)
++            .ok_or_else(|| invariant("a piece's address space"))
++    }
++}
++
+ /// `body` with each call of `replaced` (sorted by instruction) replaced by its pieces, in its
+ /// place. A replaced instruction is a call that returns nothing, so nothing uses it.
+ fn rebuild(
+@@ -112,9 +128,10 @@ fn rebuild(
+                     return Err(invariant("a replaced instruction that is no call"));
+                 }
+                 let ends = (map(r.src)?, map(r.dst)?);
++                let ptrs = (v.ptr(r.src_space)?, v.ptr(AddrSpace::Thread)?);
+                 for p in &r.pieces {
+                     m.tick(1)?;
+-                    emit(&mut out, inst.ty, p, ends, v, m)?;
++                    emit(&mut out, inst.ty, p, (ends, ptrs, r.align), v, m)?;
+                 }
+             } else {
+                 let mut kind = inst.kind.clone();
+@@ -148,44 +165,51 @@ fn rebuild(
+     Ok(out)
+ }
+ 
+-/// Emit piece `p` of a copy into `out`, `(src, dst)` its pointer operands in the output and
+-/// `void` its type. Its accesses assume no alignment: the copy's operands promise none.
++/// Emit piece `p` of a copy into `out`, `(src, dst)` its pointer operands in the output, of the
++/// pointer types `(src_ptr, dst_ptr)`, `align` what both are aligned to, and `void` its type. Its
++/// accesses are aligned to the largest power of two that divides both `align` and the piece's
++/// distance: 1 where the copy's operands promise nothing.
+ fn emit(
+     out: &mut Body,
+     void: TypeId,
+     p: &Piece,
+-    (src, dst): (Value, Value),
++    ((src, dst), (src_ptr, dst_ptr), align): ((Value, Value), (TypeId, TypeId), u64),
+     v: &Vocab<'_>,
+     m: &mut Meter,
+ ) -> Result<(), Error> {
+-    let byte = Align::from_bytes(1);
+     let at = p.at;
+-    let address = |out: &mut Body, base: Value, m: &mut Meter| -> Result<Value, Error> {
+-        if at == 0 {
+-            return Ok(base);
+-        }
+-        let off = v
+-            .offsets
+-            .binary_search_by_key(&at, |(a, _)| *a)
+-            .ok()
+-            .and_then(|k| v.offsets.get(k))
+-            .map(|(_, c)| *c)
+-            .ok_or_else(|| invariant("a piece's distance"))?;
+-        out.push_inst(
+-            Inst {
+-                ty: v.thread,
+-                kind: InstKind::Gep {
+-                    src_ty: v.i8t,
+-                    base,
+-                    indices: Box::new([Value::Const(off)]),
+-                    inbounds: true,
+-                },
+-            },
+-            m,
+-        )
+-        .map(Value::Inst)
++    let held = match at {
++        0 => align.max(1),
++        _ => align.max(1).min(1 << at.trailing_zeros().min(63)),
+     };
+-    let from = address(out, src, m)?;
++    let byte = Align::from_bytes(held);
++    let address =
++        |out: &mut Body, base: Value, ptr: TypeId, m: &mut Meter| -> Result<Value, Error> {
++            if at == 0 {
++                return Ok(base);
++            }
++            let off = v
++                .offsets
++                .binary_search_by_key(&at, |(a, _)| *a)
++                .ok()
++                .and_then(|k| v.offsets.get(k))
++                .map(|(_, c)| *c)
++                .ok_or_else(|| invariant("a piece's distance"))?;
++            out.push_inst(
++                Inst {
++                    ty: ptr,
++                    kind: InstKind::Gep {
++                        src_ty: v.i8t,
++                        base,
++                        indices: Box::new([Value::Const(off)]),
++                        inbounds: true,
++                    },
++                },
++                m,
++            )
++            .map(Value::Inst)
++        };
++    let from = address(out, src, src_ptr, m)?;
+     let value = out.push_inst(
+         Inst {
+             ty: p.ty,
+@@ -199,7 +223,7 @@ fn emit(
+         },
+         m,
+     )?;
+-    let to = address(out, dst, m)?;
++    let to = address(out, dst, dst_ptr, m)?;
+     out.push_inst(
+         Inst {
+             ty: void,
+@@ -216,27 +240,38 @@ fn emit(
+     Ok(())
+ }
+ 
+-/// Replace each of `replaced` (sorted by instruction) in the body of entry `func` by its pieces
+-/// ([`rebuild`]), interning the constants their addresses step by.
+-pub(super) fn replace(
++/// The types and constants of `replaced`'s pieces: a byte, each operand's pointer type, and each
++/// distance's `i64` constant, interned; the ledger bytes the two lists hold.
++struct Interned {
++    i8t: TypeId,
++    ptrs: Vec<(AddrSpace, TypeId)>,
++    offsets: Vec<(u64, ConstId)>,
++    charged: usize,
++}
++
++impl Interned {
++    fn vocab(&self) -> Vocab<'_> {
++        Vocab {
++            i8t: self.i8t,
++            ptrs: &self.ptrs,
++            offsets: &self.offsets,
++        }
++    }
++}
++
++fn intern(
+     parts: &mut ModuleParts,
+-    func: FuncId,
+     replaced: &[(InstId, Replacement)],
+     m: &mut Meter,
+-) -> Result<(), Error> {
+-    if replaced.is_empty() {
+-        return Ok(());
+-    }
++) -> Result<Interned, Error> {
+     let i8t = parts.types.intern(Type::Int(8), m)?;
+     let i64t = parts.types.intern(Type::Int(64), m)?;
+-    let thread = parts.types.intern(
+-        Type::Ptr {
+-            space: AddrSpace::Thread,
+-        },
+-        m,
+-    )?;
++    let mut spaces = vec![AddrSpace::Thread];
+     let mut ats: Vec<u64> = Vec::new();
+     for (_, r) in replaced {
++        if !spaces.contains(&r.src_space) {
++            spaces.push(r.src_space);
++        }
+         for p in &r.pieces {
+             m.tick(1)?;
+             if p.at != 0 {
+@@ -245,6 +280,11 @@ pub(super) fn replace(
+             }
+         }
+     }
++    let mut ptrs = Vec::new();
++    m.reserve(&mut ptrs, spaces.len())?;
++    for space in spaces {
++        ptrs.push((space, parts.types.intern(Type::Ptr { space }, m)?));
++    }
+     ats.sort_unstable();
+     ats.dedup();
+     let mut offsets: Vec<(u64, ConstId)> = Vec::new();
+@@ -259,21 +299,36 @@ pub(super) fn replace(
+         )?;
+         offsets.push((at, c));
+     }
++    m.release(ats.capacity() * std::mem::size_of::<u64>());
++    let charged = ptrs.capacity() * std::mem::size_of::<(AddrSpace, TypeId)>()
++        + offsets.capacity() * std::mem::size_of::<(u64, ConstId)>();
++    Ok(Interned {
++        i8t,
++        ptrs,
++        offsets,
++        charged,
++    })
++}
++
++/// Replace each of `replaced` (sorted by instruction) in the body of entry `func` by its pieces
++/// ([`rebuild`]), interning the constants their addresses step by.
++pub(super) fn replace(
++    parts: &mut ModuleParts,
++    func: FuncId,
++    replaced: &[(InstId, Replacement)],
++    m: &mut Meter,
++) -> Result<(), Error> {
++    if replaced.is_empty() {
++        return Ok(());
++    }
++    let interned = intern(parts, replaced, m)?;
+     let body = parts
+         .funcs
+         .get(func)
+         .and_then(|f| f.body.as_ref())
+         .ok_or_else(|| invariant("the entry has no body"))?;
+-    let v = Vocab {
+-        i8t,
+-        thread,
+-        offsets: &offsets,
+-    };
+-    let rebuilt = rebuild(body, replaced, &v, m);
+-    m.release(
+-        ats.capacity() * std::mem::size_of::<u64>()
+-            + offsets.capacity() * std::mem::size_of::<(u64, ConstId)>(),
+-    );
++    let rebuilt = rebuild(body, replaced, &interned.vocab(), m);
++    m.release(interned.charged);
+     let rebuilt = rebuilt?;
+     let f = parts
+         .funcs
+@@ -285,6 +340,20 @@ pub(super) fn replace(
+     Ok(())
+ }
+ 
++/// `body` with each of `replaced` (sorted by instruction) replaced by its pieces ([`rebuild`]),
++/// for a pass that holds the entry's body itself; `body` is left for the caller to release.
++pub(super) fn replace_body(
++    body: &Body,
++    parts: &mut ModuleParts,
++    replaced: &[(InstId, Replacement)],
++    m: &mut Meter,
++) -> Result<Body, Error> {
++    let interned = intern(parts, replaced, m)?;
++    let rebuilt = rebuild(body, replaced, &interned.vocab(), m);
++    m.release(interned.charged);
++    rebuilt
++}
++
+ /// The base `v` addresses and its byte offset from it: through `getelementptr`s at constant,
+ /// non-negative indices and bitcasts, at most [`STEPS`] of them, to the first value that is
+ /// neither. `None` when one of those steps is not constant.
+diff --git a/crates/metal2vulkan-air/src/canon/struct_copy.rs b/crates/metal2vulkan-air/src/canon/struct_copy.rs
+new file mode 100644
+index 0000000..dbe8ed3
+--- /dev/null
++++ b/crates/metal2vulkan-air/src/canon/struct_copy.rs
+@@ -0,0 +1,342 @@
++//! A byte copy of a struct holding handles into thread memory, as the member moves it is.
++//!
++//! Metal's compiler passes a struct by value (a `CRG::texture2d` of a texture and its extent, a
++//! sampler object holding two of them) by copying it into a stack object with `llvm.memcpy`, from
++//! an argument buffer in `constant` or `device` memory or from another stack object, and the
++//! callee, once inlined, loads the texture back from the stack object. Lowering reads a handle
++//! loaded from an argument buffer as the member it reads (a heap handle, `memory::handles`), and
++//! [`super::forward`] reads a stack field one store wrote as the value it stored; but a byte copy
++//! is no store of a value, so the handle loaded back from the stack had no member, and such a
++//! module was refused `Lowering(Access)` (the camera's `NRFV4` video processor's
++//! `RawDFSyntheticReferenceCRG::kernelRawDFDeepShadowRecovery`).
++//!
++//! [`expand`] makes each such copy the moves of the members it covers ([`super::pieces`]): for
++//! each scalar, vector, or pointer of the destination object's type in the copied bytes, a load of
++//! that type from the source at its distance from the copy's start and a store of it into the
++//! destination at the same distance, and a byte move for each byte between them (padding), in the
++//! copy's place, in order. Each access is aligned to what the copy's operands state and the
++//! distance keeps. A copy is rewritten when it is a non-volatile `llvm.memcpy` (or an
++//! `llvm.memmove` from another address space) of a constant length into a thread pointer derived
++//! from one `alloca` of a sized type by `getelementptr`s at constant, non-negative indices and
++//! bitcasts, the copied bytes lie in the object, start and end at member boundaries of its type,
++//! hold at most [`MAX_PIECES`] moves, and hold a pointer. A copy out of thread memory is rewritten
++//! only when its source is an object an earlier rewritten copy filled (a struct passed on from one
++//! stack object to the next): a stack object its own stores filled keeps its byte copy, which the
++//! translator's forwarding cells (`lower::access::cell`) move whole. Both forms move the same
++//! bytes (a `memcpy`'s operands do not overlap, and a `memmove` between address spaces cannot), so
++//! every load and store afterwards reads and writes what it did. Any other copy stays as it was.
++
++use crate::budget::Meter;
++use crate::error::Error;
++use crate::intrinsics::LlvmIntrinsic;
++use crate::ir::{AddrSpace, Body, Call, Callee, InstId, InstKind, Layout, ModuleParts, Type};
++use crate::ir::{TypeId, TypeLayouts, TypeTable, Value};
++
++use super::pieces::{int, offset_from, replace_body, Piece, Replacement};
++
++/// The most moves one copy is rewritten into.
++pub(super) const MAX_PIECES: usize = 256;
++
++/// The deepest member followed in the destination object's type.
++const MAX_DEPTH: usize = 8;
++
++/// Rewrite each byte copy of a struct holding handles into thread memory in `body` (module docs).
++pub(super) fn expand(body: Body, parts: &mut ModuleParts, m: &mut Meter) -> Result<Body, Error> {
++    let any = body.insts.iter().any(|(_, i)| match &i.kind {
++        InstKind::Call(call) => copy_space(call).is_some(),
++        _ => false,
++    });
++    if !any {
++        return Ok(body);
++    }
++    let byte = parts.types.intern(Type::Int(8), m)?;
++    let layouts = TypeLayouts::new(&parts.data_layout, &parts.types, m)?;
++    let copies = copies(&body, parts, (&layouts, byte), m);
++    m.release(parts.types.len() * std::mem::size_of::<Option<Layout>>());
++    let copies = copies?;
++    if copies.is_empty() {
++        return Ok(body);
++    }
++    let rebuilt = replace_body(&body, parts, &copies, m);
++    m.release(
++        copies.capacity() * std::mem::size_of::<(InstId, Replacement)>()
++            + copies.iter().map(|(_, r)| r.bytes()).sum::<usize>(),
++    );
++    let rebuilt = rebuilt?;
++    body.release(m);
++    Ok(rebuilt)
++}
++
++/// The source's address space of `call` when it is a non-volatile byte copy into thread memory
++/// that both forms move alike: a `memcpy`, or a `memmove` from another address space.
++fn copy_space(call: &Call) -> Option<AddrSpace> {
++    match call.callee {
++        Callee::Llvm {
++            op:
++                LlvmIntrinsic::Memcpy {
++                    dst: AddrSpace::Thread,
++                    src,
++                    volatile: false,
++                    ..
++                },
++            ..
++        } => Some(src),
++        Callee::Llvm {
++            op:
++                LlvmIntrinsic::Memmove {
++                    dst: AddrSpace::Thread,
++                    src,
++                    volatile: false,
++                    ..
++                },
++            ..
++        } if src != AddrSpace::Thread => Some(src),
++        _ => None,
++    }
++}
++
++/// The copies of `body` to rewrite, in body order, each with its moves.
++fn copies(
++    body: &Body,
++    parts: &ModuleParts,
++    (layouts, byte): (&TypeLayouts, TypeId),
++    m: &mut Meter,
++) -> Result<Vec<(InstId, Replacement)>, Error> {
++    let mut out = Vec::new();
++    let mut leaves = Vec::new();
++    let mut scratch = Vec::new();
++    // The objects a rewritten copy filled, in body order.
++    let mut filled: Vec<InstId> = Vec::new();
++    for (id, inst) in body.insts.iter() {
++        m.tick(1)?;
++        let InstKind::Call(call) = &inst.kind else {
++            continue;
++        };
++        let Some(src_space) = copy_space(call) else {
++            continue;
++        };
++        let [dst, src, len, volatile] = *call.args else {
++            continue;
++        };
++        if int(parts, volatile) != Some(0) {
++            continue;
++        }
++        let Some(len) = int(parts, len).filter(|&n| n > 0) else {
++            continue;
++        };
++        let Some((root, object, from)) = alloca_type(body, parts, layouts, dst) else {
++            continue;
++        };
++        // A copy out of thread memory is rewritten only from an object a rewritten copy filled
++        // before it: every other stack object keeps its copy, which the forwarding cells move.
++        if src_space == AddrSpace::Thread
++            && alloca_type(body, parts, layouts, src).is_none_or(|(s, _, _)| !filled.contains(&s))
++        {
++            continue;
++        }
++        let Some(end) = from.checked_add(len) else {
++            continue;
++        };
++        if layouts.alloc_size(object).is_none_or(|size| end > size) {
++            continue;
++        }
++        leaves.clear();
++        if !walk((&parts.types, layouts), object, 0, 0, &mut leaves, m)? {
++            continue;
++        }
++        if !moves(
++            (parts, layouts, byte),
++            &leaves,
++            (from, end),
++            m,
++            &mut scratch,
++        )? {
++            continue;
++        }
++        let mut pieces = Vec::new();
++        m.reserve(&mut pieces, scratch.len())?;
++        pieces.extend_from_slice(&scratch);
++        m.reserve(&mut out, 1)?;
++        out.push((
++            id,
++            Replacement {
++                src,
++                dst,
++                src_space,
++                align: copy_align(call),
++                pieces,
++            },
++        ));
++        if !filled.contains(&root) {
++            m.reserve(&mut filled, 1)?;
++            filled.push(root);
++        }
++    }
++    m.release(
++        leaves.capacity() * std::mem::size_of::<(u64, TypeId)>()
++            + scratch.capacity() * std::mem::size_of::<Piece>()
++            + filled.capacity() * std::mem::size_of::<InstId>(),
++    );
++    Ok(out)
++}
++
++/// The alignment (bytes) both of `call`'s pointer operands state, 1 when either states none.
++fn copy_align(call: &Call) -> u64 {
++    let stated = |k: usize| {
++        call.attrs
++            .as_ref()
++            .and_then(|a| a.params.get(k))
++            .and_then(|p| p.align)
++            .map_or(1, |a| a.bytes())
++    };
++    stated(0).min(stated(1)).max(1)
++}
++
++/// The `alloca` (one element) thread pointer `v` points into, its type, and the byte offset in it,
++/// through `getelementptr`s at constant indices and bitcasts.
++fn alloca_type(
++    body: &Body,
++    parts: &ModuleParts,
++    layouts: &TypeLayouts,
++    v: Value,
++) -> Option<(InstId, TypeId, u64)> {
++    let (base, at) = offset_from(body, parts, layouts, v)?;
++    let Value::Inst(i) = base else {
++        return None;
++    };
++    match &body.insts.get(i)?.kind {
++        InstKind::Alloca { ty, count, .. } if int(parts, *count) == Some(1) => Some((i, *ty, at)),
++        _ => None,
++    }
++}
++
++/// Append the scalars, vectors, and pointers of `ty` at distance `at`, in layout order, to `out`;
++/// `false` when a type has no layout, or `ty` is too deep or has more than [`MAX_PIECES`] of them.
++fn walk(
++    (types, layouts): (&TypeTable, &TypeLayouts),
++    ty: TypeId,
++    at: u64,
++    depth: usize,
++    out: &mut Vec<(u64, TypeId)>,
++    m: &mut Meter,
++) -> Result<bool, Error> {
++    m.tick(1)?;
++    if depth > MAX_DEPTH {
++        return Ok(false);
++    }
++    match types.get(ty) {
++        Some(Type::Array { elem, len }) => {
++            if *len > MAX_PIECES as u64 {
++                return Ok(false);
++            }
++            let Some(size) = layouts.alloc_size(*elem) else {
++                return Ok(false);
++            };
++            for k in 0..*len {
++                let Some(step) = k.checked_mul(size).and_then(|s| at.checked_add(s)) else {
++                    return Ok(false);
++                };
++                if !walk((types, layouts), *elem, step, depth + 1, out, m)? {
++                    return Ok(false);
++                }
++            }
++            Ok(true)
++        }
++        Some(Type::Struct { fields, .. }) => {
++            let Some(offsets) = layouts.field_offsets(ty) else {
++                return Ok(false);
++            };
++            if fields.len() != offsets.len() {
++                return Ok(false);
++            }
++            for (f, off) in fields.iter().zip(offsets.iter()) {
++                let Some(step) = at.checked_add(*off) else {
++                    return Ok(false);
++                };
++                if !walk((types, layouts), *f, step, depth + 1, out, m)? {
++                    return Ok(false);
++                }
++            }
++            Ok(true)
++        }
++        Some(
++            Type::Vector { .. }
++            | Type::Ptr { .. }
++            | Type::Int(_)
++            | Type::Half
++            | Type::BFloat
++            | Type::Float
++            | Type::Double,
++        ) => {
++            if out.len() >= MAX_PIECES || layouts.alloc_size(ty).is_none() {
++                return Ok(false);
++            }
++            m.reserve(out, 1)?;
++            out.push((at, ty));
++            Ok(true)
++        }
++        _ => Ok(false),
++    }
++}
++
++/// The moves of the copied bytes `from..end` of an object whose members are `leaves` (each its
++/// distance and type, in layout order): each member in them, and a byte for each byte no member
++/// covers, at its distance from `from`, into `pieces`. `false` when a member straddles either end, none of them is
++/// a pointer, or the moves number more than [`MAX_PIECES`].
++fn moves(
++    (parts, layouts, byte): (&ModuleParts, &TypeLayouts, TypeId),
++    leaves: &[(u64, TypeId)],
++    (from, end): (u64, u64),
++    m: &mut Meter,
++    pieces: &mut Vec<Piece>,
++) -> Result<bool, Error> {
++    pieces.clear();
++    let mut next = from;
++    let mut pointer = false;
++    for &(at, ty) in leaves {
++        m.tick(1)?;
++        let Some(bytes) = layouts.store_size(ty) else {
++            return Ok(false);
++        };
++        let Some(last) = at.checked_add(bytes) else {
++            return Ok(false);
++        };
++        if last <= from || at >= end {
++            continue;
++        }
++        if at < from || last > end {
++            return Ok(false);
++        }
++        // The bytes before this member that no member covers: one byte move each.
++        while next < at {
++            if pieces.len() >= MAX_PIECES {
++                return Ok(false);
++            }
++            m.reserve(pieces, 1)?;
++            pieces.push(Piece {
++                at: next - from,
++                ty: byte,
++            });
++            next += 1;
++        }
++        if pieces.len() >= MAX_PIECES {
++            return Ok(false);
++        }
++        pointer |= matches!(parts.types.get(ty), Some(Type::Ptr { .. }));
++        m.reserve(pieces, 1)?;
++        pieces.push(Piece { at: at - from, ty });
++        next = next.max(last);
++    }
++    while next < end {
++        if pieces.len() >= MAX_PIECES {
++            return Ok(false);
++        }
++        m.reserve(pieces, 1)?;
++        pieces.push(Piece {
++            at: next - from,
++            ty: byte,
++        });
++        next += 1;
++    }
++    Ok(pointer)
++}
+diff --git a/crates/metal2vulkan-air/src/canon/table_copy.rs b/crates/metal2vulkan-air/src/canon/table_copy.rs
+index fb1e613..b9afee3 100644
+--- a/crates/metal2vulkan-air/src/canon/table_copy.rs
++++ b/crates/metal2vulkan-air/src/canon/table_copy.rs
+@@ -127,7 +127,16 @@ fn copies(
+             });
+         }
+         m.reserve(&mut out, 1)?;
+-        out.push((id, Replacement { src, dst, pieces }));
++        out.push((
++            id,
++            Replacement {
++                src,
++                dst,
++                src_space: AddrSpace::Thread,
++                align: 1,
++                pieces,
++            },
++        ));
+     }
+     Ok(out)
+ }
+diff --git a/crates/metal2vulkan/src/tests/engine_struct_copy.rs b/crates/metal2vulkan/src/tests/engine_struct_copy.rs
+new file mode 100644
+index 0000000..22f78ae
+--- /dev/null
++++ b/crates/metal2vulkan/src/tests/engine_struct_copy.rs
+@@ -0,0 +1,361 @@
++//! A byte copy of a struct holding a texture into thread memory (`air::canon::struct_copy`).
++//!
++//! The shape is the camera's `NRFV4` video processor's
++//! `RawDFSyntheticReferenceCRG::kernelRawDFDeepShadowRecovery` (iOS 27's `cameracaptured`): a
++//! `CRG::texture2d` (a texture and its extent) is passed by value, copied with `llvm.memcpy` out
++//! of an argument buffer into a stack object, and from one stack object into another, and the
++//! inlined callee loads the texture back from the stack. The copy moved bytes, so the loaded
++//! texture had no argument-buffer member, and the pipeline was refused `Lowering(Access)
++//! NotImplemented`. Copied as the moves of its members, each handle field is one store of the
++//! member's handle, which `forward` reads back as the member's own load.
++//!
++//! The argument buffer `ab` holds two `read_write` textures `m0`, `m1`, each followed by an `int2`
++//! origin `o0`, `o1`. The kernels read texel `(gid + o.x, o.y)` of a texture into `dst[gid]`:
++//!
++//! - `sc_copy` copies `{m0, o0}` into a stack `Tex` and reads it;
++//! - `sc_chain` copies the whole buffer into a stack `[2 x Tex]`, then its second element into the
++//!   first field of a stack `Pair` (a thread-to-thread copy), and reads it: `m1` at `o1`;
++//! - `sc_member` reads `m0` at `o0` straight from the buffer: the control, whose outcome on each
++//!   profile the copies keep;
++//! - `sc_partial` copies bytes 4..16 only, through the middle of the handle: it stays refused.
++//!
++//! `llvm-as` assembles the module; without it the tests skip visibly. No GPU is used.
++
++use std::collections::BTreeMap;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++use super::engine_word_phases::identity_profiles;
++use crate::budget::SPIRV_WORDS;
++use crate::device::DeviceProfile;
++use crate::error::{Error, Feature, LowerFamily, Needs};
++use crate::library::{FunctionArtifact, FunctionConstantValues};
++use crate::pipeline::compile::{compile_bitcode, EntryRef};
++use crate::pipeline::lower_inputs::LoweringInputs;
++use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage, SyntheticBinding};
++use crate::pipeline::testing::{
++    link_and_validate, llvm_assemble, meter, typed_module_specialized, AssembleError,
++};
++use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Resources};
++use crate::spirv::testing::committed_profiles;
++
++const MODULE: &str = r#"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++%struct.Tex = type { ptr addrspace(1), <2 x i32> }
++%struct.AB = type { %struct.Tex, %struct.Tex }
++%struct.Pair = type <{ %struct.Tex, %struct.Tex, i8, [7 x i8] }>
++
++define void @sc_copy(ptr addrspace(2) %ab, ptr addrspace(1) %dst, i32 %gid) {
++entry:
++  %a = alloca %struct.Tex, align 8
++  call void @llvm.memcpy.p0.p2.i64(ptr align 8 %a, ptr addrspace(2) align 8 %ab, i64 16, i1 false)
++  %pt = getelementptr inbounds %struct.Tex, ptr %a, i64 0, i32 0
++  %t = load ptr addrspace(1), ptr %pt, align 8
++  %po = getelementptr inbounds %struct.Tex, ptr %a, i64 0, i32 1
++  %o = load <2 x i32>, ptr %po, align 8
++  call void @read(ptr addrspace(1) %t, <2 x i32> %o, ptr addrspace(1) %dst, i32 %gid)
++  ret void
++}
++
++define void @sc_chain(ptr addrspace(2) %ab, ptr addrspace(1) %dst, i32 %gid) {
++entry:
++  %all = alloca [2 x %struct.Tex], align 8
++  %pair = alloca %struct.Pair, align 8
++  call void @llvm.memcpy.p0.p2.i64(ptr align 8 %all, ptr addrspace(2) align 8 %ab, i64 32, i1 false)
++  %second = getelementptr inbounds [2 x %struct.Tex], ptr %all, i64 0, i64 1
++  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %pair, ptr align 8 %second, i64 16, i1 false)
++  %flag = getelementptr inbounds %struct.Pair, ptr %pair, i64 0, i32 2
++  store i8 1, ptr %flag, align 1
++  %pt = getelementptr inbounds %struct.Pair, ptr %pair, i64 0, i32 0, i32 0
++  %t = load ptr addrspace(1), ptr %pt, align 8
++  %po = getelementptr inbounds %struct.Pair, ptr %pair, i64 0, i32 0, i32 1
++  %o = load <2 x i32>, ptr %po, align 8
++  call void @read(ptr addrspace(1) %t, <2 x i32> %o, ptr addrspace(1) %dst, i32 %gid)
++  ret void
++}
++
++define void @sc_member(ptr addrspace(2) %ab, ptr addrspace(1) %dst, i32 %gid) {
++entry:
++  %pt = getelementptr inbounds %struct.AB, ptr addrspace(2) %ab, i64 0, i32 0, i32 0
++  %t = load ptr addrspace(1), ptr addrspace(2) %pt, align 8
++  %po = getelementptr inbounds %struct.AB, ptr addrspace(2) %ab, i64 0, i32 0, i32 1
++  %o = load <2 x i32>, ptr addrspace(2) %po, align 8
++  call void @read(ptr addrspace(1) %t, <2 x i32> %o, ptr addrspace(1) %dst, i32 %gid)
++  ret void
++}
++
++define void @sc_partial(ptr addrspace(2) %ab, ptr addrspace(1) %dst, i32 %gid) {
++entry:
++  %a = alloca %struct.Tex, align 8
++  %d = getelementptr inbounds i8, ptr %a, i64 4
++  %s = getelementptr inbounds i8, ptr addrspace(2) %ab, i64 4
++  call void @llvm.memcpy.p0.p2.i64(ptr align 4 %d, ptr addrspace(2) align 4 %s, i64 12, i1 false)
++  %pt = getelementptr inbounds %struct.Tex, ptr %a, i64 0, i32 0
++  %t = load ptr addrspace(1), ptr %pt, align 8
++  %po = getelementptr inbounds %struct.Tex, ptr %a, i64 0, i32 1
++  %o = load <2 x i32>, ptr %po, align 8
++  call void @read(ptr addrspace(1) %t, <2 x i32> %o, ptr addrspace(1) %dst, i32 %gid)
++  ret void
++}
++
++define internal void @read(ptr addrspace(1) %t, <2 x i32> %o, ptr addrspace(1) %dst, i32 %gid) {
++entry:
++  %g = insertelement <2 x i32> zeroinitializer, i32 %gid, i64 0
++  %c = add <2 x i32> %g, %o
++  %smp = call ptr addrspace(2) @air.get_read_sampler()
++  %x = call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %smp, <2 x i32> %c, <2 x i32> zeroinitializer, i32 0, i32 3)
++  %xv = extractvalue { <4 x float>, i8 } %x, 0
++  %p = getelementptr inbounds <4 x float>, ptr addrspace(1) %dst, i32 %gid
++  store <4 x float> %xv, ptr addrspace(1) %p, align 16
++  ret void
++}
++
++declare void @llvm.memcpy.p0.p2.i64(ptr noalias nocapture writeonly, ptr addrspace(2) noalias nocapture readonly, i64, i1 immarg)
++declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
++declare ptr addrspace(2) @air.get_read_sampler()
++declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++
++!air.kernel = !{!30, !31, !32, !33}
++!air.version = !{!20}
++!air.language_version = !{!21}
++
++!1 = !{}
++!12 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 32, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !13, !"air.arg_type_size", i32 32, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"AB", !"air.arg_name", !"ab"}
++!13 = !{i32 0, i32 8, i32 0, !"texture2d<float, read_write>", !"m0", !"air.indirect_argument", !14, i32 8, i32 8, i32 0, !"int2", !"o0", !"air.indirect_argument", !15, i32 16, i32 8, i32 0, !"texture2d<float, read_write>", !"m1", !"air.indirect_argument", !16, i32 24, i32 8, i32 0, !"int2", !"o1", !"air.indirect_argument", !17}
++!14 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<float, read_write>", !"air.arg_name", !"m0"}
++!15 = !{i32 1, !"air.indirect_constant", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"int2", !"air.arg_name", !"o0"}
++!16 = !{i32 2, !"air.texture", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<float, read_write>", !"air.arg_name", !"m1"}
++!17 = !{i32 3, !"air.indirect_constant", !"air.location_index", i32 3, i32 1, !"air.arg_type_name", !"int2", !"air.arg_name", !"o1"}
++!18 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"dst"}
++!19 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
++!22 = !{!12, !18, !19}
++!30 = !{ptr @sc_copy, !1, !22}
++!31 = !{ptr @sc_chain, !1, !22}
++!32 = !{ptr @sc_member, !1, !22}
++!33 = !{ptr @sc_partial, !1, !22}
++!20 = !{i32 2, i32 8, i32 0}
++!21 = !{!"Metal", i32 4, i32 0, i32 0}
++"#;
++
++/// The copying kernels of [`MODULE`].
++const COPIES: [&str; 2] = ["sc_copy", "sc_chain"];
++
++/// The control kernel: the member read straight from the argument buffer.
++const CONTROL: &str = "sc_member";
++
++/// The resource IDs of the two member textures.
++const IDS: [u64; 2] = [0x0000_0001_0000_0010, 0x0000_0001_0000_0020];
++
++/// The origins `o0` and `o1`.
++const ORIGINS: [[i32; 2]; 2] = [[1, 0], [2, 1]];
++
++/// [`MODULE`] assembled, or `None` (skipped visibly) without `llvm-as`.
++fn module() -> Option<Vec<u8>> {
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    let dir = std::env::temp_dir().join(format!(
++        "m2v-struct-copy-{}-{}",
++        std::process::id(),
++        NEXT.fetch_add(1, Ordering::Relaxed)
++    ));
++    std::fs::create_dir_all(&dir).expect("scratch");
++    let ll = dir.join("struct_copy.ll");
++    std::fs::write(&ll, MODULE).expect("write");
++    let r = llvm_assemble(&ll);
++    let _ = std::fs::remove_dir_all(&dir);
++    match r {
++        Ok(b) => Some(b),
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED: {why}");
++            None
++        }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the module: {why}"),
++    }
++}
++
++/// `entry` compiled on `p`.
++fn compile(
++    bc: &[u8],
++    entry: &str,
++    p: &DeviceProfile,
++) -> Result<std::sync::Arc<FunctionArtifact>, Error> {
++    compile_bitcode(
++        bc,
++        EntryRef::Name(entry),
++        &FunctionConstantValues::defaults(),
++        p,
++        &LoweringInputs::new(),
++        &mut meter(),
++        SPIRV_WORDS,
++    )
++}
++
++/// Every committed profile under the resident tables, then under the identity domains.
++fn profiles() -> Vec<(String, DeviceProfile)> {
++    let mut all = committed_profiles().expect("profiles");
++    all.extend(
++        identity_profiles()
++            .into_iter()
++            .map(|(stem, p)| (format!("{stem} (identity)"), p)),
++    );
++    all
++}
++
++/// Each kernel that copies the struct into thread memory, out of the argument buffer or from
++/// another stack object, compiles wherever the member read straight from the buffer does, and
++/// validates; where the control is refused, the copy is refused the same way. Before, both were
++/// refused `Lowering(Access)` on every profile.
++#[test]
++fn a_struct_copied_into_thread_memory_reads_its_texture_where_the_member_does() {
++    let Some(bc) = module() else { return };
++    let mut made = 0;
++    for (stem, p) in profiles() {
++        let control = compile(&bc, CONTROL, &p);
++        for entry in COPIES {
++            match (&control, compile(&bc, entry, &p)) {
++                (Ok(_), Ok(a)) => {
++                    link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem} {entry}: {e}"));
++                    made += 1;
++                }
++                (Err(want), Err(got)) => {
++                    assert_eq!(format!("{got}"), format!("{want}"), "{stem} {entry}")
++                }
++                (Ok(_), Err(e)) => panic!("{stem} {entry}: {e}"),
++                (Err(want), Ok(_)) => {
++                    panic!("{stem} {entry}: made where the control is refused: {want}")
++                }
++            }
++        }
++    }
++    assert!(made > 0, "no profile made the copies");
++}
++
++/// A copy that starts in the middle of the handle is not the moves of whole members: it stays a
++/// byte copy, and the handle loaded back from the stack stays `Lowering(Access) NotImplemented`.
++#[test]
++fn a_copy_through_the_middle_of_a_handle_stays_refused() {
++    let Some(bc) = module() else { return };
++    for (stem, p) in profiles() {
++        if compile(&bc, CONTROL, &p).is_err() {
++            continue;
++        }
++        match compile(&bc, "sc_partial", &p) {
++            Err(Error::Unsupported(u)) => {
++                assert_eq!(u.feature, Feature::Lowering(LowerFamily::Access), "{stem}");
++                assert_eq!(u.needs, Needs::NotImplemented, "{stem}");
++            }
++            other => panic!("{stem}: {:?}", other.map(|_| ())),
++        }
++    }
++}
++
++/// Over the CPU interpreter on lavapipe's profile, `sc_copy` reads `m0` at `o0` and `sc_chain`
++/// `m1` at `o1`: the copied handle is the member's, and the copied origin its own.
++#[test]
++fn the_copied_struct_reads_its_member_s_texels_at_its_origin() {
++    let Some(bc) = module() else { return };
++    let p = committed_profiles()
++        .expect("profiles")
++        .into_iter()
++        .find(|(stem, _)| stem == "lavapipe")
++        .map(|(_, p)| p)
++        .expect("lavapipe");
++    let fl = |v: f32| v.to_bits();
++    const WIDTH: u32 = 8;
++    const HEIGHT: u32 = 2;
++    // Texel (x, y) of member k: (k + 1, x, y, 1).
++    let texels = |k: usize| -> Vec<[u32; 4]> {
++        (0..HEIGHT)
++            .flat_map(|y| {
++                (0..WIDTH).map(move |x| [fl(k as f32 + 1.0), fl(x as f32), fl(y as f32), fl(1.0)])
++            })
++            .collect()
++    };
++    let at = |k: usize, gid: u32| -> [u32; 4] {
++        let [ox, oy] = ORIGINS[k];
++        let (x, y) = (gid as i32 + ox, oy);
++        texels(k)[(y as u32 * WIDTH + x as u32) as usize]
++    };
++    // The argument buffer: `{m0, o0, m1, o1}`.
++    let ab: Vec<u8> = (0..2)
++        .flat_map(|k| {
++            let mut b = IDS[k].to_le_bytes().to_vec();
++            b.extend(ORIGINS[k].iter().flat_map(|v| v.to_le_bytes()));
++            b
++        })
++        .collect();
++    // The table: the null entry, then each member at element `k + 1`, sorted by id.
++    let table: Vec<u8> = [(0u64, 0u32, 0u32), (IDS[0], 1, 0), (IDS[1], 2, 0)]
++        .into_iter()
++        .flat_map(|(id, element, flags)| {
++            [id as u32, (id >> 32) as u32, element, flags]
++                .into_iter()
++                .flat_map(u32::to_le_bytes)
++        })
++        .collect();
++    let run = |entry: &str| -> Vec<[u32; 4]> {
++        let (plan, m) =
++            typed_module_specialized(&bc, entry, &p, &FunctionConstantValues::defaults())
++                .unwrap_or_else(|e| panic!("{entry}: {e}"));
++        let class = (plan.families.texture.heap.values())
++            .find_map(|h| h.class)
++            .expect("a heap class");
++        let slot = ResourceSlot {
++            stage: Stage::Kernel,
++            kind: ResourceKind::Heap(crate::pipeline::sym::HandleClass::Image(class)),
++            index: 0,
++        };
++        let mut images = vec![{
++            let mut img = Image::new(slot, [1, 1, 1], 1, 1, 1).at_element(0);
++            img.robust = Some([0, 0, 0, fl(1.0)]);
++            img
++        }];
++        for k in 0..2 {
++            let mut img = Image::new(slot, [WIDTH, HEIGHT, 1], 1, 1, 1).at_element(k as u32 + 1);
++            img.robust = Some([0, 0, 0, fl(1.0)]);
++            img.texels = texels(k);
++            images.push(img);
++        }
++        let buffer = |kind, index, bytes| Buffer {
++            slot: Some(ResourceSlot {
++                stage: Stage::Kernel,
++                kind,
++                index,
++            }),
++            address: None,
++            bytes,
++        };
++        let mut spec = BTreeMap::new();
++        spec.extend(crate::pipeline::threadgroup_constants([1, 1, 1]));
++        let res = Resources {
++            buffers: vec![
++                buffer(ResourceKind::Buffer, 0, ab.clone()),
++                buffer(ResourceKind::Buffer, 1, vec![0xab; 64]),
++                buffer(
++                    ResourceKind::Synthetic(SyntheticBinding::HandleTable),
++                    0,
++                    table.clone(),
++                ),
++            ],
++            push: vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)],
++            spec,
++        };
++        let cfg = Config {
++            workgroups: [4, 1, 1],
++            ..Config::default()
++        };
++        let (out, _) =
++            run_with_images(&m, &cfg, res, images).unwrap_or_else(|e| panic!("{entry}: {e:?}"));
++        out.buffers[1]
++            .chunks(16)
++            .map(|t| {
++                let w = |i: usize| u32::from_le_bytes(t[4 * i..4 * i + 4].try_into().unwrap());
++                [w(0), w(1), w(2), w(3)]
++            })
++            .collect()
++    };
++    let want = |k: usize| -> Vec<[u32; 4]> { (0..4).map(|g| at(k, g)).collect() };
++    assert_eq!(run(CONTROL), want(0), "the control");
++    assert_eq!(run("sc_copy"), want(0), "sc_copy");
++    assert_eq!(run("sc_chain"), want(1), "sc_chain");
++}
+diff --git a/crates/metal2vulkan/src/tests/mod.rs b/crates/metal2vulkan/src/tests/mod.rs
+index 1b16df3..8d2b1ca 100644
+--- a/crates/metal2vulkan/src/tests/mod.rs
++++ b/crates/metal2vulkan/src/tests/mod.rs
+@@ -174,6 +174,7 @@ mod engine_stage_io_tail;
+ mod engine_stage_root_attributes;
+ mod engine_stencil;
+ mod engine_stitched;
++mod engine_struct_copy;
+ mod engine_swizzled_storage;
+ mod engine_table_copies;
+ mod engine_tables;

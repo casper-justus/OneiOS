@@ -1,0 +1,409 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS maintainers <oneios@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:31:36 +0530
+Subject: [PATCH] OneiOS: add QueuePriority scheduling on the shared VkQueue
+
+Add QueuePriority::{Background, Normal, High} and
+Device::new_command_queue_with_priority so interactive compositor and
+display-sink queues are staged and submitted ahead of background
+wallpaper/thumbnail queues on the device's single VkQueue.
+
+- Background queues keep at most one submission in flight (room_for),
+  preventing long wallpaper or thumbnail passes (25-27 ms/CB on Adreno 750)
+  from stacking 2-3 deep ahead of backboardd / ScanoutDraw.
+- next_ready, unheld, and goes_before prefer higher effective priority
+  while preserving strict commit order within the same priority tier.
+- higher_waits_for_signal provides priority inheritance whenever a
+  higher-priority queue waits on an event signaled by a lower-priority
+  queue, preventing priority inversion on shared IOSurface fences.
+---
+ crates/metal2vulkan-runtime/src/lib.rs    |   2 +-
+ crates/metal2vulkan-runtime/src/queue.rs  |  32 ++++
+ crates/metal2vulkan-runtime/src/submit.rs | 212 +++++++++++++++++----
+ 3 files changed, 210 insertions(+), 36 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index a1918655d7c01a7b76611aafce7d6e4621eebe7e..091a3e369edaa375fb76547547e5520d92697a22 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -174,7 +174,7 @@ pub use pass::{
+ pub use pipeline::{ComputePipelineState, DispatchVariant};
+ pub use pixel_format_info::{PixelFormatInfo, TextureLevelInfo, TextureLevelQuery};
+ pub use positions::SamplePosition;
+-pub use queue::CommandQueue;
++pub use queue::{CommandQueue, QueuePriority};
+ pub use render::RenderPipelineState;
+ pub use render_encoder::{
+     IndexBuffer, PatchIndexBuffers, RenderCommandEncoder, ScissorRect, Viewport,
+diff --git a/crates/metal2vulkan-runtime/src/queue.rs b/crates/metal2vulkan-runtime/src/queue.rs
+index eb492a4d941a2572bdf3b2da4326a67f926feed8..509c60ea12adcb4d13fdfbeac623a2060b3ba012 100644
+--- a/crates/metal2vulkan-runtime/src/queue.rs
++++ b/crates/metal2vulkan-runtime/src/queue.rs
+@@ -9,6 +9,25 @@ use crate::kept::Objects;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+
++/// Scheduling priority of a [`CommandQueue`] on the device's shared `VkQueue`.
++///
++/// Higher-priority queues are staged and submitted ahead of lower-priority queues when ready,
++/// while [`QueuePriority::Background`] queues keep at most one submission in flight on the shared
++/// `VkQueue` unless a higher-priority queue is waiting on one of their event signals. Queues of the
++/// same priority preserve strict commit order.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
++pub enum QueuePriority {
++    /// Background work (e.g. wallpaper or off-screen thumbnail generation): capped at one
++    /// submission in flight on the shared `VkQueue` so long background passes cannot stack ahead
++    /// of interactive frames.
++    Background = 0,
++    /// Default application command queue priority.
++    #[default]
++    Normal = 1,
++    /// Interactive compositor, display presentation, and surface-transfer work.
++    High = 2,
++}
++
+ /// `MTLCommandQueue`: one FIFO on the submit thread. Every queue submits to the device's one
+ /// `VkQueue`.
+ ///
+@@ -45,6 +64,8 @@ pub(crate) struct QueueInner {
+     core: Weak<Core>,
+     /// Its number on the device: the device's queues are numbered from 1 in the order made.
+     pub(crate) number: u64,
++    /// Scheduling priority on the device's shared `VkQueue`.
++    pub(crate) priority: QueuePriority,
+     /// Its last command buffers committed, for a lost device's fault report.
+     pub(crate) recent: Recent,
+ }
+@@ -69,6 +90,16 @@ impl Device {
+     ///
+     /// Err: [`Refusal::NoCommandBuffers`] for a count of 0.
+     pub fn new_command_queue(&self, max_command_buffer_count: u32) -> Result<CommandQueue, Error> {
++        self.new_command_queue_with_priority(max_command_buffer_count, QueuePriority::Normal)
++    }
++
++    /// No Metal counterpart: [`Self::new_command_queue`] with an explicit scheduling [`QueuePriority`]
++    /// on the device's shared `VkQueue`.
++    pub fn new_command_queue_with_priority(
++        &self,
++        max_command_buffer_count: u32,
++        priority: QueuePriority,
++    ) -> Result<CommandQueue, Error> {
+         if max_command_buffer_count == 0 {
+             return Err(Error::Refused(Refusal::NoCommandBuffers));
+         }
+@@ -88,6 +119,7 @@ impl Device {
+                 counters: core.counters.clone(),
+                 core: Arc::downgrade(core),
+                 number,
++                priority,
+                 recent: Recent::default(),
+             })
+         });
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 1a7023372ae97e83fd11d6f20bef98f036bcfc78..540f0abe9aebb3521ffda856c1d75e8e976b7363 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -85,7 +85,7 @@ use crate::fill;
+ use crate::handed::{self, Hand, Handed, HandedList, Owed};
+ use crate::memory::{Block, BlockId, Due, Pass, Wake, QUIET_NANOS};
+ use crate::over::{self, Leans, PrivateOvers};
+-use crate::queue::QueueInner;
++use crate::queue::{QueueInner, QueuePriority};
+ use crate::record::{self, Reach, Recorder};
+ use crate::staging::{At, Oldest, Region, Stage, BAND_LEN, REGIONS, REGION_LEN};
+ use crate::texture::{Homing, Image, OverCopy, Restoring, TextureInner, TextureObject, Zeroing};
+@@ -166,6 +166,20 @@ pub(crate) fn room(in_flight: &VecDeque<(u64, u64)>, run: u64) -> bool {
+     in_flight.len() < 2 || (in_flight.len() < IN_FLIGHT && behind <= GROUP_RUN)
+ }
+
++/// Queue-priority variant of [`room`]: [`QueuePriority::Background`] queues keep at most one
++/// submission in flight on the device's shared `VkQueue` so long background passes cannot stack
++/// ahead of interactive [`QueuePriority::High`] or [`QueuePriority::Normal`] work.
++pub(crate) fn room_for(
++    priority: QueuePriority,
++    in_flight: &VecDeque<(u64, u64)>,
++    run: u64,
++) -> bool {
++    match priority {
++        QueuePriority::Background => in_flight.is_empty(),
++        QueuePriority::Normal | QueuePriority::High => room(in_flight, run),
++    }
++}
++
+ /// The calls the uploads not yet submitted record at most: a call past them waits for them to
+ /// complete.
+ pub(crate) const UPLOAD_ENTRIES: usize = 4096;
+@@ -2416,19 +2430,77 @@ impl WorkState {
+         }
+     }
+
++    /// Whether any higher-priority queue's head is currently blocked waiting on an event value
++    /// that a segment of `pending` signals (priority inheritance so interactive work waiting on
++    /// a background producer is never held behind the background single-flight room cap).
++    fn higher_waits_for_signal(&self, priority: QueuePriority, pending: &Pending) -> bool {
++        if priority == QueuePriority::High {
++            return false;
++        }
++        let mut signals = pending
++            .gpu
++            .segments
++            .iter()
++            .flat_map(|segment| segment.signals.iter());
++        let Some(first_sig) = signals.next() else {
++            return false;
++        };
++        let all_signals = std::iter::once(first_sig).chain(signals);
++        for other in &self.fifos {
++            if other.queue.priority <= priority {
++                continue;
++            }
++            let Some(Entry {
++                pending: Some(other_pending),
++                error: None,
++                ..
++            }) = other.entries.front()
++            else {
++                continue;
++            };
++            let Some(segment) = other_pending.gpu.segments.get(other_pending.next) else {
++                continue;
++            };
++            for (wait_ev, wait_val) in &segment.waits {
++                let state = lock(&wait_ev.state);
++                let met = state.floor >= *wait_val || state.submitted >= *wait_val;
++                drop(state);
++                if met {
++                    continue;
++                }
++                if all_signals
++                    .clone()
++                    .any(|(sig_ev, sig_val)| Arc::ptr_eq(sig_ev, wait_ev) && *sig_val >= *wait_val)
++                {
++                    return true;
++                }
++            }
++        }
++        false
++    }
++
+     /// The FIFO whose command buffer goes next, and whether its head waits for room
+     /// ([`waits_for_room`](Self::waits_for_room)). First a head scheduled while held for room that
+-    /// no longer waits, the earliest held: it was scheduled before anything that comes next.
+-    /// Else, of the committed heads that are ended or whose next segment is ready, and of the
+-    /// first command buffers not yet scheduled behind heads that wait, ended or with every
+-    /// segment's waits met, the earliest committed.
++    /// no longer waits, highest effective priority then earliest held: it was scheduled before
++    /// anything that comes next. Else, of the committed heads that are ended or whose next segment
++    /// is ready, and of the first command buffers not yet scheduled behind heads that wait, ended
++    /// or with every segment's waits met, highest effective priority then earliest committed.
+     fn next_ready(&self) -> Option<(usize, bool)> {
+-        let mut held: Option<(u64, usize)> = None;
+-        let mut best: Option<(usize, bool, u64)> = None;
++        let mut held: Option<(QueuePriority, u64, usize)> = None;
++        let mut best: Option<(QueuePriority, usize, bool, u64)> = None;
+         for (index, fifo) in self.fifos.iter().enumerate() {
+             let waits = self.waits_for_room(fifo);
++            let base_prio = fifo.queue.priority;
+             if let (false, Some(at)) = (waits, fifo.entries.front().and_then(|head| head.held)) {
+-                held = held.filter(|&(first, _)| first < at).or(Some((at, index)));
++                let eff_prio = fifo
++                    .head()
++                    .filter(|p| self.higher_waits_for_signal(base_prio, p))
++                    .map_or(base_prio, |_| QueuePriority::High);
++                if held.is_none_or(|(p, first, _)| {
++                    (eff_prio, std::cmp::Reverse(at)) > (p, std::cmp::Reverse(first))
++                }) {
++                    held = Some((eff_prio, at, index));
++                }
+                 continue;
+             }
+             let entry = match waits {
+@@ -2443,7 +2515,14 @@ impl WorkState {
+             else {
+                 continue;
+             };
+-            if best.is_some_and(|(.., seq)| seq < pending.seq) {
++            let eff_prio = if !waits && self.higher_waits_for_signal(base_prio, pending) {
++                QueuePriority::High
++            } else {
++                base_prio
++            };
++            if best.is_some_and(|(p, _, _, seq)| {
++                (p, std::cmp::Reverse(seq)) >= (eff_prio, std::cmp::Reverse(pending.seq))
++            }) {
+                 continue;
+             }
+             let from = if waits { 0 } else { pending.next };
+@@ -2453,10 +2532,11 @@ impl WorkState {
+                 from + 1
+             };
+             if error.is_some() || pending.gpu.segments[from..to].iter().all(ready) {
+-                best = Some((index, waits, pending.seq));
++                best = Some((eff_prio, index, waits, pending.seq));
+             }
+         }
+-        (held.map(|(_, index)| (index, false))).or(best.map(|(index, waits, _)| (index, waits)))
++        (held.map(|(_, _, index)| (index, false)))
++            .or(best.map(|(_, index, waits, _)| (index, waits)))
+     }
+
+     /// Whether the head of `fifo` waits in its list, not staged, for room: committed, with
+@@ -2479,15 +2559,25 @@ impl WorkState {
+         let segments = &pending.gpu.segments;
+         let signals = (segments.iter()).any(|segment| !segment.signals.is_empty());
+         let (segment, run) = (&segments[0], fifo.queue.expected_run());
++        let inherited = signals && self.higher_waits_for_signal(fifo.queue.priority, pending);
+         match &fifo.group {
+             Some(group) => {
++                let goes = fifo.goes(self.stop) || (inherited && room(&fifo.in_flight, group.run));
+                 !group.leans.conflicts(&segment.overs)
+                     && (signals || !group.takes(run, fifo.queue.retired()))
+-                    && !fifo.goes(self.stop)
++                    && !goes
+             }
+             None => {
+-                let room = room(&fifo.in_flight, run.unwrap_or(u64::MAX));
+-                signals && !(self.stop || fifo.send_through >= head.place || room)
++                let has_room = if inherited {
++                    room(&fifo.in_flight, run.unwrap_or(u64::MAX))
++                } else {
++                    room_for(
++                        fifo.queue.priority,
++                        &fifo.in_flight,
++                        run.unwrap_or(u64::MAX),
++                    )
++                };
++                signals && !(self.stop || fifo.send_through >= head.place || has_room)
+             }
+         }
+     }
+@@ -2598,6 +2688,20 @@ impl WorkState {
+             fifo.send_through = fifo.send_through.max(place);
+             return Step::Goes(other);
+         }
++        // If a higher-priority queue is waiting on an event that this lower-priority head signals,
++        // flush any earlier group held ahead of it immediately so the interactive waiter is not delayed.
++        if let Some(head_pending) = self.fifos[index].head() {
++            let prio = self.fifos[index].queue.priority;
++            let flush_before = head_pending.next == 0;
++            if self.higher_waits_for_signal(prio, head_pending) {
++                let place = self.fifos[index].entries.front().map_or(0, |e| e.place);
++                let fifo = &mut self.fifos[index];
++                fifo.send_through = fifo.send_through.max(place);
++                if flush_before && fifo.group.is_some() {
++                    return Step::Goes(index);
++                }
++            }
++        }
+         let fifo = &mut self.fifos[index];
+         let Some(entry) = fifo.entries.front_mut() else {
+             return Step::Idle;
+@@ -2838,7 +2942,7 @@ impl WorkState {
+         batch.apart = apart(batch.starts.len() as u64, fifo.queue.expected_run());
+         // A group held that goes with room goes as a completion left it, whatever else would have
+         // sent it now.
+-        batch.held &= room(&fifo.in_flight, batch.run);
++        batch.held &= room_for(fifo.queue.priority, &fifo.in_flight, batch.run);
+         if batch.held {
+             core.counters.held_start();
+         }
+@@ -2982,29 +3086,44 @@ impl WorkState {
+         }
+     }
+
+-    /// The first FIFO whose group goes at the end of a pass ([`Fifo::goes`]).
++    /// The highest-priority FIFO whose group goes at the end of a pass ([`Fifo::goes`]), breaking
++    /// ties by earliest committed.
+     fn unheld(&self) -> Option<usize> {
+-        (self.fifos.iter()).position(|fifo| fifo.goes(self.stop))
+-    }
+-
+-    /// The FIFO, other than the one at `index`, whose group goes now ([`Fifo::goes`]) and whose
+-    /// first command buffer was committed first, before every command buffer the group at `index`
+-    /// holds ([`Fifo::first_committed`]): it goes before that group. So a group that goes at a
+-    /// signal, as a host wait sends it, or at the end of a pass goes no sooner than another
+-    /// queue's group that goes now and was committed before it, the part of a command buffer
+-    /// before its event wait included: Metal submits a command buffer committed to a queue with
+-    /// nothing ahead of it at its commit, and its hazard tracking orders after that part a command
+-    /// buffer of another queue, committed later, that shares a tracked resource with it (the
+-    /// runtime README's M3 Max rows, and the conformance case event-signaller-of-a-wait). Both go
+-    /// now either way: neither waits for anything more.
++        (self.fifos.iter().enumerate())
++            .filter(|(_, fifo)| fifo.goes(self.stop))
++            .max_by_key(|(_, fifo)| {
++                (
++                    fifo.queue.priority,
++                    std::cmp::Reverse(fifo.first_committed()),
++                )
++            })
++            .map(|(index, _)| index)
++    }
++
++    /// The FIFO, other than the one at `index`, whose group goes now ([`Fifo::goes`]) and should
++    /// go before the group at `index`: either strictly higher priority, or same priority with an
++    /// earlier first commit ([`Fifo::first_committed`]). Same-priority queues preserve Metal's
++    /// cross-queue commit order; lower-priority background queues never hold back higher-priority
++    /// compositor or display groups.
+     fn goes_before(&self, index: usize) -> Option<usize> {
++        let priority = self.fifos[index].queue.priority;
+         let before = self.fifos[index].first_committed();
+         (0..self.fifos.len())
+-            .filter(|&other| other != index && self.fifos[other].goes(self.stop))
+-            .map(|other| (other, self.fifos[other].first_committed()))
+-            .filter(|&(_, first)| first < before)
+-            .min_by_key(|&(_, first)| first)
+-            .map(|(other, _)| other)
++            .filter(|&other| {
++                other != index
++                    && self.fifos[other].goes(self.stop)
++                    && self.fifos[other].queue.priority >= priority
++            })
++            .map(|other| {
++                (
++                    other,
++                    self.fifos[other].queue.priority,
++                    self.fifos[other].first_committed(),
++                )
++            })
++            .filter(|&(_, other_prio, first)| other_prio > priority || first < before)
++            .max_by_key(|&(_, other_prio, first)| (other_prio, std::cmp::Reverse(first)))
++            .map(|(other, _, _)| other)
+     }
+ }
+
+@@ -3042,7 +3161,8 @@ impl Fifo {
+     /// waits for the round to end.
+     fn goes(&self, stop: bool) -> bool {
+         self.group.as_ref().is_some_and(|group| {
+-            stop || self.send_through >= group.first || room(&self.in_flight, group.run)
++            stop || self.send_through >= group.first
++                || room_for(self.queue.priority, &self.in_flight, group.run)
+         })
+     }
+
+@@ -4317,3 +4437,25 @@ impl Upload {
+         (read, recycle)
+     }
+ }
++
++#[cfg(test)]
++mod priority_tests {
++    use super::*;
++
++    #[test]
++    fn background_queue_caps_in_flight_at_one_while_normal_and_high_keep_room() {
++        let empty = VecDeque::new();
++        let one_long = VecDeque::from([(1, 25_000_000)]);
++        let two_short = VecDeque::from([(1, 1_000_000), (2, 1_000_000)]);
++
++        assert!(room_for(QueuePriority::Background, &empty, 25_000_000));
++        assert!(!room_for(QueuePriority::Background, &one_long, 1_000_000));
++        assert!(!room_for(QueuePriority::Background, &two_short, 1_000_000));
++
++        assert!(room_for(QueuePriority::Normal, &one_long, 25_000_000));
++        assert!(room_for(QueuePriority::High, &one_long, 25_000_000));
++        assert!(room_for(QueuePriority::High, &two_short, 1_000_000));
++        assert!(QueuePriority::High > QueuePriority::Normal);
++        assert!(QueuePriority::Normal > QueuePriority::Background);
++    }
++}

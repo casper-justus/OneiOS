@@ -6,13 +6,15 @@
 //! come, CAPTURE set up at the SOURCE_CHANGE, each picture's buffer queued again, a drain at the end.
 //!
 //! ```text
-//!   encctl decode FILE [WIDTH HEIGHT [OUT]]
+//!   encctl decode FILE [WIDTH HEIGHT [OUT]] [--strip-td] [--av1-td] [--av1-sizes] [--av1-seq]
 //! ```
 //!
 //! FILE is an IVF file (VP9 or AV1: its header names the codec and the size) or an Annex-B stream (`.h264`/`.264`,
 //! `.hevc`/`.265`/`.h265`; WIDTH x HEIGHT, default 1920x1080 (an IVF's own; 0 0 keeps it), is what the decoder is opened at, as the guest opens it at
 //! the description's size). OUT gets the pictures as raw NV12 (`ffmpeg -f rawvideo -pix_fmt nv12 -s WxH -i OUT
-//! out.png` shows one). On the Mac: `ffmpeg -f lavfi -i testsrc2=s=1280x720:r=30 -t 2 -c:v libvpx-vp9 t.ivf` (or
+//! out.png` shows one). For AV1, `--strip-td` feeds the frames without their temporal delimiters (as MP4 samples,
+//! and so VideoToolbox's, are) and `--av1-td` turns decoder-av1-td on (rt-av1). `--av1-sizes` turns
+//! decoder-av1-sizes on. On the Mac: `ffmpeg -f lavfi -i testsrc2=s=1280x720:r=30 -t 2 -c:v libvpx-vp9 t.ivf` (or
 //! `-c:v libaom-av1 -cpu-used 8`, or `-c:v libx264 -bsf:v h264_mp4toannexb t.h264`), then `adb push`.
 //!
 //! The last line: `encctl: decode FILE: VP9 1280x720: N of N frames decoded, pictures WxH at a stride of S, decode
@@ -88,6 +90,27 @@ pub fn split_annexb(codec: u32, data: &[u8]) -> Vec<&[u8]> {
     units
 }
 
+/// An AV1 frame without its temporal delimiter OBUs (obu_type 2), as AV1 in MP4 stores a sample. OBUs without a size
+/// field run to the end and are kept as they are.
+pub fn strip_temporal_delimiters(frame: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(frame.len());
+    let mut at = 0;
+    while at < frame.len() {
+        let header = frame[at];
+        let (kind, extension, sized) = ((header >> 3) & 0xf, usize::from(header & 4 != 0), header & 2 != 0);
+        let Some((size, length)) = sized.then(|| crate::decoder::leb128(frame, at + 1 + extension)).flatten() else {
+            out.extend_from_slice(&frame[at..]);
+            break;
+        };
+        let end = (at + 1 + extension + length + size as usize).min(frame.len());
+        if kind != 2 {
+            out.extend_from_slice(&frame[at..end]);
+        }
+        at = end;
+    }
+    out
+}
+
 fn fail(text: &str) -> i32 {
     eprintln!("error: {text}");
     1
@@ -106,10 +129,33 @@ fn decode_backend(pool: crate::decoder::PoolMem) -> Arc<dyn crate::decoder::Deco
 
 /// `encctl decode FILE [WIDTH HEIGHT [OUT]]`: its exit code.
 pub fn decode(args: &[String]) -> i32 {
-    let Some(path) = args.first() else { return fail("usage: encctl decode FILE [WIDTH HEIGHT [OUT]]") };
+    // rt-av1: --strip-td feeds an IVF's AV1 frames without their temporal delimiters, as an MP4 sample (and so
+    // VideoToolbox's) has them; --av1-td turns decoder-av1-td on, which puts one back before each.
+    let strip_td = args.iter().any(|a| a == "--strip-td");
+    if args.iter().any(|a| a == "--av1-td") {
+        crate::switches::set_decoder_av1_td(true);
+    }
+    if args.iter().any(|a| a == "--av1-sizes") {
+        crate::switches::set_decoder_av1_sizes(true);
+    }
+    if args.iter().any(|a| a == "--av1-seq") {
+        crate::switches::set_decoder_av1_seq(true);
+    }
+    let args: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).cloned().collect();
+    let Some(path) = args.first() else {
+        return fail(
+            "usage: encctl decode FILE [WIDTH HEIGHT [OUT]] [--strip-td] [--av1-td] [--av1-sizes] [--av1-seq]",
+        );
+    };
     let Ok(data) = std::fs::read(path) else { return fail(&format!("cannot read {path}")) };
     let num = |i: usize| args.get(i).map(|a| onecamera::util::atoi(a) as u32);
+    let stripped: Vec<Vec<u8>>;
     let (codec, w, h, frames) = match read_ivf(&data) {
+        Some((codec, w, h, frames)) if strip_td && codec == MEDIA_PIXFMT_AV1 => {
+            stripped = frames.iter().map(|f| strip_temporal_delimiters(f)).collect();
+            println!("encctl: --strip-td: AV1 frames fed without their temporal delimiters (as MP4 samples)");
+            (codec, w, h, stripped.iter().map(Vec::as_slice).collect())
+        }
         Some(ivf) => ivf,
         None => {
             let lower = path.to_lowercase();
@@ -298,6 +344,17 @@ pub fn decode(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// --strip-td (rt-av1): an IVF frame as ffmpeg writes it (a temporal delimiter first) made an MP4 sample.
+    #[test]
+    fn strip_td_removes_only_temporal_delimiters() {
+        let ivf_frame = [0x12, 0, 0x0a, 2, 0xaa, 0xbb, 0x32, 2, 1, 1];
+        assert_eq!(strip_temporal_delimiters(&ivf_frame), [0x0a, 2, 0xaa, 0xbb, 0x32, 2, 1, 1]);
+        // with an extension byte, and an unsized last OBU kept to the end
+        assert_eq!(strip_temporal_delimiters(&[0x16, 0x08, 0, 0x30, 9, 9]), [0x30, 9, 9]);
+        assert_eq!(strip_temporal_delimiters(&[0x32, 2, 1, 1]), [0x32, 2, 1, 1]);
+        assert!(!crate::decoder::starts_with_td(&strip_temporal_delimiters(&ivf_frame)));
+    }
 
     #[test]
     fn ivf_frames_are_read() {

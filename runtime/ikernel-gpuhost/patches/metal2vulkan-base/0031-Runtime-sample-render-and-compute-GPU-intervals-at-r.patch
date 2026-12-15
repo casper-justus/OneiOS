@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 22:51:15 +0800
+Subject: [PATCH] Runtime: sample render and compute GPU intervals at retirement
+
+Adapted from tiann/iDroid 4bab87218827e9e350e56895a2470362c061c0e1
+gpu/patches/metal2vulkan/0031-Runtime-sample-render-and-compute-GPU-intervals-at-r.patch
+---
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 57df5c8b4e154a4be86a84c362564146ad73caf3..fdc17894032d086dcebcf5cd97378d956d6534d3 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -439,6 +439,7 @@ impl Pushed {
+
+ /// What the GPU uses: the recorder, the segments, and the blocks kept until retirement.
+ pub(crate) struct Gpu {
++    trace: Option<Box<crate::pass_trace::Trace>>,
+     pub(crate) recorder: Option<Recorder>,
+     pub(crate) segments: Vec<Segment>,
+     /// Each heap's block the commands use (`useHeap:`), once: a block released meanwhile is
+@@ -653,6 +654,7 @@ impl CommandBuffer {
+                         reads_unbound: false,
+                         writes_unbound: false,
+                         gpu: Gpu {
++                            trace: None,
+                             recorder: None,
+                             segments: vec![Segment::default()],
+                             blocks: Vec::new(),
+@@ -1043,13 +1045,16 @@ impl CommandBuffer {
+         (building.device.core().counters).add(&mut building.tally);
+         let Building {
+             device,
+-            gpu,
++            mut gpu,
+             handlers,
+             stamps,
+             presents,
+             ..
+         } = *building;
+         state.times.kernel_start = times::host_time();
++        if let Some(trace) = &mut gpu.trace {
++            trace.committed = state.times.kernel_start;
++        }
+         state.stamps = stamps;
+         // Its drawables are presented: the presentation engine's once it has run.
+         for (drawable, _) in &presents {
+@@ -1484,6 +1489,10 @@ impl Building {
+         self.gpu.is_empty() && self.presents.is_empty()
+     }
+
++    pub(crate) fn pass_trace(&mut self) -> Option<&mut crate::pass_trace::Trace> {
++        self.gpu.trace.as_deref_mut()
++    }
++
+     /// Begins the last segment's command buffer. The command buffer's first takes its pair of
+     /// timestamp queries from the device's pools and begins with the start timestamp, or, where
+     /// it gets none, counts it untimed.
+@@ -1512,6 +1521,7 @@ impl Building {
+         let command = recorder.next(&core.device)?;
+         if !self.started {
+             self.started = true;
++            self.gpu.trace = crate::pass_trace::Trace::sample(&core.device);
+             self.stamps = core.stamps.take(&core.device, &core.counters);
+             match self.stamps {
+                 Some(pair) => times::write_start(&core.device, command, pair.pool, pair.first),
+@@ -2821,7 +2831,7 @@ pub(crate) fn retire(
+     }
+     // What was released while it was in flight may go (`crate::memory::Wait`).
+     core.pool.ended(gpu.unbound.is_some());
+-    let (stamps, stages) = {
++    let (stamps, stages, trace_scheduled) = {
+         let mut state = lock(&inner.state);
+         // One whose timestamps were read has the times they place, as Metal reports the run of a
+         // command buffer that ended with an error after the GPU ran it as well as one that
+@@ -2851,6 +2861,9 @@ pub(crate) fn retire(
+         // not for a GPU end of its own.
+         let stages = (gpu_times.filter(|_| !gpu.copy_in_only))
+             .map(|(start, end)| (state.times.kernel_end, start, end));
++        // The trace reads its own queries only on success, even without clock calibration.
++        let trace_scheduled =
++            (error.is_none() && !gpu.copy_in_only).then_some(state.times.kernel_end);
+         state.status = match error {
+             Some(_) => CommandBufferStatus::Error,
+             None => CommandBufferStatus::Completed,
+@@ -2858,9 +2871,10 @@ pub(crate) fn retire(
+         state.error = error;
+         inner.queue.recent.retired(state.recent, error);
+         inner.changed.notify_all();
+-        (state.stamps.take(), stages)
++        (state.stamps.take(), stages, trace_scheduled)
+     };
+     let Gpu {
++        trace,
+         recorder,
+         segments,
+         blocks,
+@@ -2923,6 +2937,9 @@ pub(crate) fn retire(
+     if let Some(recorder) = recorder {
+         core.recorders.give_back(core, recorder);
+     }
++    if let Some(trace) = trace {
++        trace.retire(core, trace_scheduled, gpu_times, retiring);
++    }
+     ring.give_back(core);
+     queries.give_back(core);
+     sets.give_back(core, &core.buffer_sets);
+@@ -2981,6 +2998,7 @@ impl Drop for CbInner {
+             }
+             let core = device.core();
+             let Gpu {
++                trace,
+                 recorder,
+                 segments,
+                 mut kept,
+@@ -2994,6 +3012,9 @@ impl Drop for CbInner {
+             if let Some(recorder) = recorder {
+                 core.recorders.give_back(core, recorder);
+             }
++            if let Some(trace) = trace {
++                trace.retire(core, None, None, 0);
++            }
+             ring.give_back(core);
+             if let Some(pair) = stamps {
+                 core.stamps.give_back(pair);
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 219fa28c8594f90b5a0eca5038c0c70fd09def32..0554d54b327eadc5a03dccc7691158ac1cf5dff5 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1520,6 +1520,9 @@ fn begin(
+             building.count(Metric::OtherBarriers);
+         }
+     }
++    if let Some(trace) = building.pass_trace() {
++        trace.render(device, command, &pass, descriptor);
++    }
+     Ok((pass, command, visibility))
+ }
+
+@@ -6115,6 +6118,9 @@ impl RenderCommandEncoder {
+             loop_ends(core, building, self.command);
+             self.pass.end(&core.device, self.command);
+         }
++        if let Some(trace) = building.pass_trace() {
++            trace.interrupt();
++        }
+         building.count(Metric::RenderingInterrupts);
+         // The rendering's end resolved each resolve of the pass, as the encoder's end does again.
+         if self.pass.resolving {
+@@ -6208,6 +6214,9 @@ impl RenderCommandEncoder {
+                 self.pass.end(device, self.command);
+             }
+         }
++        if let Some(trace) = building.pass_trace() {
++            trace.end(device, self.command);
++        }
+         self.copy_results(&mut building);
+         if self.pass.resolving {
+             for _ in self.pass.resolves() {

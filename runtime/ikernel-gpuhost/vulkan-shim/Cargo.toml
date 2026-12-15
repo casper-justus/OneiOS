@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "vulkan-shim"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "libidroid_vulkan.so: Rust port of iDroid's gpu/host/vulkan_shim.c, the Vulkan loader of a gpu-host given --driver"
+publish = false
+
+[lib]
+name = "idroid_vulkan"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = "0.2"

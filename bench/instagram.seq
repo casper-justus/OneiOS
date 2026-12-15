@@ -1,0 +1,10 @@
+# Instagram's feed flicked at high pace: 15 flicks down, 5 up, 10 down
+repeat 15
+swipe 50 80 50 20 90 6; wait 60
+end
+repeat 5
+swipe 50 20 50 80 90 6; wait 60
+end
+repeat 10
+swipe 50 80 50 25 80 6; wait 40
+end

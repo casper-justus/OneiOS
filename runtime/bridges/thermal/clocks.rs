@@ -25,6 +25,9 @@ pub struct PolicyClocks {
     pub top_khz: u64,
     /// time_in_state: (kHz, time in 10 ms units since boot)
     pub time: Vec<(u64, u64)>,
+    /// scaling_max_freq at this sample (0: unreadable): the policy's ceiling now, every frequency QoS request's (a thermal
+    /// cooling device, One UI's limits) together; below the top it explains clocks that never ramp whatever the load
+    pub max_khz: u64,
 }
 
 /// One sample of every policy and of each CPU's ticks.
@@ -77,6 +80,11 @@ pub fn cpu_ticks(stat: &str) -> Vec<(u64, u64)> {
     out
 }
 
+/// A cpufreq file of one number in kHz (0: unreadable).
+fn read_khz(root: &str, dir: &str, name: &str) -> u64 {
+    read_text(root, &format!("{dir}/{name}"), 63).and_then(|t| t.trim().parse().ok()).unwrap_or(0)
+}
+
 fn parse_time_in_state(text: &str) -> Vec<(u64, u64)> {
     text.lines()
         .filter_map(|l| {
@@ -95,6 +103,9 @@ impl Clocks {
     /// the host's cpufreq policies, only re-reads `stats/time_in_state` for those policies instead of probing all
     /// `policy0..policy15` and re-reading static `cpuinfo_max_freq`/`related_cpus` every 30 s.
     pub(crate) fn read_with_stat(root: &str, stat_text: Option<&str>, prev: Option<&Clocks>) -> Clocks {
+        Self::sample(root, stat_text, prev, true)
+    }
+    pub(super) fn sample(root: &str, stat_text: Option<&str>, prev: Option<&Clocks>, detailed: bool) -> Clocks {
         let mut out = Clocks { ms: monotonic_ms(), ..Clocks::default() };
         if let Some(text) = stat_text {
             out.cpu = cpu_ticks(text);
@@ -115,6 +126,7 @@ impl Clocks {
                     cpus: old.cpus.clone(),
                     top_khz: old.top_khz.max(listed),
                     time,
+                    max_khz: if detailed { read_khz(root, &dir, "scaling_max_freq") } else { 0 },
                 });
             }
             return out;
@@ -131,7 +143,8 @@ impl Clocks {
                 .and_then(|t| t.trim().parse::<u64>().ok())
                 .unwrap_or(0);
             let cpus = read_text(root, &format!("{dir}/related_cpus"), 255).map(|t| cpu_list(&t)).unwrap_or_default();
-            out.policies.push(PolicyClocks { policy: n, cpus, top_khz: max.max(listed), time });
+            let max_khz = if detailed { read_khz(root, &dir, "scaling_max_freq") } else { 0 };
+            out.policies.push(PolicyClocks { policy: n, cpus, top_khz: max.max(listed), time, max_khz });
         }
         out
     }
@@ -140,7 +153,7 @@ impl Clocks {
     ///   "30 s clocks: policy0 (cpu0-1) busy 92%, mean 1766 of 2266 MHz, at the top 41%, under half 20%; ..."
     /// busy: the policy's CPUs' non-idle ticks over all their ticks; mean: time_in_state's mean frequency over the
     /// interval (idle time included, at whatever clock the policy idled); at the top: at 95% of the top or more; under
-    /// half: at half the top or less.
+    /// half: at half the top or less; ceiling now: scaling_max_freq at the later sample, said only under 95% of the top.
     pub fn line(was: &Clocks, now: &Clocks) -> Option<String> {
         let ms = now.ms.saturating_sub(was.ms);
         let mut parts = Vec::new();
@@ -185,6 +198,10 @@ impl Clocks {
                 pct(top, t),
                 pct(low, t)
             ));
+            // the ceiling at this sample when it is under the top's 95%: no load raises the clock past it
+            if p.max_khz != 0 && p.max_khz * 100 < p.top_khz * 95 {
+                parts.last_mut().unwrap().push_str(&format!(", ceiling now {} MHz", p.max_khz / 1000));
+            }
         }
         (!parts.is_empty()).then(|| format!("{} s clocks: {}", (ms + 500) / 1000, parts.join("; ")))
     }

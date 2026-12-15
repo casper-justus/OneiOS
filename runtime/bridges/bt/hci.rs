@@ -130,9 +130,6 @@ impl Hci {
         if kind == H4_COMMAND {
             let (instead, adv_replayed_first) = {
                 let mut i = self.lock();
-                if packet.len() >= 3 && le::u16(packet, 0) == 0x0c03 {
-                    i.active_handles.clear();
-                }
                 let prev = i.adv.replayed;
                 let cmds = i.scan.command(packet).or_else(|| i.adv.command(packet));
                 (cmds, prev == 0 && i.adv.replayed != 0)
@@ -195,6 +192,10 @@ impl Hci {
         if kind == H4_EVENT {
             let (step, first_scan, adv_step, first_adv) = {
                 let mut i = self.lock();
+                if reset_status(packet) == Some(0) {
+                    i.scan.reset();
+                    i.adv.reset();
+                }
                 track_connection_handles(&mut i.active_handles, packet);
                 let switched = i.scan.switched;
                 let step = i.scan.event(packet);
@@ -290,13 +291,23 @@ impl Drop for Hci {
     }
 }
 
+/// HCI Reset takes effect at successful Command Complete, even when connection events
+/// arrive between submission and completion. A rejected reset leaves live links intact.
+pub fn reset_status(event: &[u8]) -> Option<u8> {
+    match event {
+        [0x0e, 4, _, 0x03, 0x0c, status] => Some(*status),
+        _ => None,
+    }
+}
+
 /// Maintain the set of active ACL/LE connection handles from standard HCI connection/disconnection events.
-fn track_connection_handles(handles: &mut HashSet<u16>, e: &[u8]) {
+pub fn track_connection_handles(handles: &mut HashSet<u16>, e: &[u8]) {
     let n = e.len();
     if n < 2 || e[1] as usize + 2 != n {
         return;
     }
     match e[0] {
+        0x0e if reset_status(e) == Some(0) => handles.clear(),
         // Connection Complete (0x03): status[2], handle[3..5]
         0x03 if n >= 5 && e[2] == 0x00 => {
             handles.insert(le::u16(e, 3) & 0x0fff);
@@ -475,7 +486,31 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // tests/test_bridges.c test_le_scan
+    #[test]
+    fn reset_commits_only_on_success_and_retires_late_connections() {
+        let (_, rec, h) = fake();
+        h.open().unwrap();
+        h.set_state(HciState::On);
+        let acl = [0, 0x20, 1, 0, 0xaa];
+        let mut connected = [0; 21];
+        connected[..4].copy_from_slice(&[0x3e, 19, 1, 0]);
+        h.deliver(H4_EVENT, &connected);
+        h.send(H4_COMMAND, &[3, 12, 0]).unwrap();
+        h.deliver(H4_EVENT, &[0x0e, 4, 1, 3, 12, 0x0c]);
+        h.deliver(H4_ACL, &acl);
+        assert_eq!(rec.lock().unwrap().last, acl, "failed reset preserves live handle zero");
+
+        h.send(H4_COMMAND, &[3, 12, 0]).unwrap();
+        h.deliver(H4_EVENT, &connected);
+        h.deliver(H4_EVENT, &[0x0e, 4, 1, 3, 12, 0]);
+        let before = rec.lock().unwrap().packets;
+        h.deliver(H4_ACL, &acl);
+        assert_eq!(rec.lock().unwrap().packets, before, "late connection retired by reset");
+        h.deliver(H4_EVENT, &connected);
+        h.deliver(H4_ACL, &acl);
+        assert_eq!(rec.lock().unwrap().packets, before + 2, "fresh connection may reuse handle zero");
+    }
+
     #[test]
     fn le_scan_through_the_controller() {
         let mask = [0x01u8, 0x20, 8, 0x10, 0x10, 0, 0, 0, 0, 0, 0]; // ext adv report on, legacy off
@@ -560,22 +595,26 @@ pub(crate) mod tests {
         h.deliver(H4_EVENT, &[0x0e, 4, 1, 0x35, 0x20, 0x42]);
         assert_eq!(rec.lock().unwrap().packets, 1);
 
+        // A rejected reset cannot discard the deferred address.
+        h.send(H4_COMMAND, &[3, 12, 0]).unwrap();
+        h.deliver(H4_EVENT, &[0x0e, 4, 1, 3, 12, 0x0c]);
+
         // 2. bluetoothd sends 0x2036; controller replies status 0, tx_power 20.
         assert!(h.send(H4_COMMAND, &set_params).is_ok());
-        assert_eq!(radio.r.lock().unwrap().sends, 2);
+        assert_eq!(radio.r.lock().unwrap().sends, 3);
         h.deliver(H4_EVENT, &[0x0e, 5, 1, 0x36, 0x20, 0x00, 20]);
         // Guest got 0x2036 CC, AND controller received replayed 0x2035 immediately!
-        assert_eq!(rec.lock().unwrap().packets, 2);
-        assert_eq!(radio.r.lock().unwrap().sends, 3);
+        assert_eq!(rec.lock().unwrap().packets, 3);
+        assert_eq!(radio.r.lock().unwrap().sends, 4);
         assert_eq!(radio.r.lock().unwrap().last, set_addr);
 
         // 3. Controller accepts replayed 0x2035 -> swallowed, not forwarded to guest.
         h.deliver(H4_EVENT, &[0x0e, 4, 1, 0x35, 0x20, 0x00]);
-        assert_eq!(rec.lock().unwrap().packets, 2);
+        assert_eq!(rec.lock().unwrap().packets, 3);
 
         // 4. bluetoothd sends 0x2039 -> goes straight through without extra 0x2035.
         assert!(h.send(H4_COMMAND, &enable).is_ok());
-        assert_eq!(radio.r.lock().unwrap().sends, 4);
+        assert_eq!(radio.r.lock().unwrap().sends, 5);
         assert_eq!(radio.r.lock().unwrap().last, enable);
     }
 

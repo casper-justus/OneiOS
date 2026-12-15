@@ -122,19 +122,62 @@ mod async_driver {
         attempts
     }
 
+    /// The platform's software decoders of a codec (decoder-fallback's last attempts, rt-dec2): Android's Codec2
+    /// components, which always give pictures MediaCodec can hand over as bytes (AV1: dav1d, then libgav1).
+    pub(crate) fn software_names(codec: u32) -> &'static [&'static CStr] {
+        match codec {
+            MEDIA_PIXFMT_H264 => &[c"c2.android.avc.decoder"],
+            MEDIA_PIXFMT_HEVC => &[c"c2.android.hevc.decoder"],
+            MEDIA_PIXFMT_VP9 => &[c"c2.android.vp9.decoder"],
+            MEDIA_PIXFMT_AV1 => &[c"c2.android.av1-dav1d.decoder", c"c2.android.av1.decoder"],
+            _ => &[],
+        }
+    }
+
+    /// [`open_attempts`], then with decoder-fallback the software decoders ([`software_names`]).
+    pub(crate) fn attempts_with_software(codec: u32, software: bool) -> Vec<OpenAttempt> {
+        let mut attempts = open_attempts(codec);
+        if software {
+            for name in software_names(codec) {
+                attempts.push(OpenAttempt {
+                    codec_name: Some(name),
+                    low_latency: false,
+                    decode_order: false,
+                    non_realtime_priority: false,
+                });
+            }
+        }
+        attempts
+    }
+
     /// Runs [`open_attempts`] in order, skipping redundant retries for a missing named codec (`NotFound`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_with_fallback<T>(
         codec: u32,
         mut try_open: impl FnMut(OpenAttempt) -> Result<T, AttemptError>,
     ) -> Result<(T, OpenAttempt), AttemptError> {
+        open_skipping(&open_attempts(codec), |_| false, |_, attempt| try_open(attempt)).map(|(v, a, _)| (v, a))
+    }
+
+    /// `attempts` in order but those `skip` names (by index; never the last one left), skipping redundant retries
+    /// for a missing named codec (`NotFound`). The value, the attempt and its index.
+    pub(crate) fn open_skipping<T>(
+        attempts: &[OpenAttempt],
+        skip: impl Fn(usize) -> bool,
+        mut try_open: impl FnMut(usize, OpenAttempt) -> Result<T, AttemptError>,
+    ) -> Result<(T, OpenAttempt, usize), AttemptError> {
         let mut missing_named: Option<&'static CStr> = None;
         let mut last_err = AttemptError::NotFound;
-        for attempt in open_attempts(codec) {
+        let last = attempts.len().saturating_sub(1);
+        for (i, &attempt) in attempts.iter().enumerate() {
             if attempt.codec_name.is_some() && attempt.codec_name == missing_named {
                 continue;
             }
-            match try_open(attempt) {
-                Ok(v) => return Ok((v, attempt)),
+            if i < last && skip(i) {
+                continue;
+            }
+            match try_open(i, attempt) {
+                Ok(v) => return Ok((v, attempt, i)),
                 Err(AttemptError::NotFound) => {
                     if let Some(name) = attempt.codec_name {
                         missing_named = Some(name);
@@ -145,6 +188,63 @@ mod async_driver {
             }
         }
         Err(last_err)
+    }
+
+    /// What a drain's end showed (rt-dec2): the frames fed before it, the pictures the codec gave for them, its output
+    /// buffers of no bytes so far, and whether the last output format the codec said had a stride (None: none said).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct DrainVerdict {
+        pub(crate) fed: u64,
+        pub(crate) out: u64,
+        pub(crate) empty: u64,
+        pub(crate) strided: Option<bool>,
+    }
+
+    /// Called on `dec-worker` at each drain's end.
+    pub(crate) type DrainHook = Box<dyn FnMut(DrainVerdict) + Send>;
+
+    /// What a [`Fallback`] made of a drain's end.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Strike {
+        /// a picture came out: the attempt's strikes start again
+        Fine,
+        /// frames fed and no picture: the attempt's strikes in a row
+        Lost(u32),
+        /// as Lost, and the attempt is left for the codec from now on (decoder-fallback)
+        Left(u32),
+    }
+
+    /// decoder-fallback's memory, the helper process's (rt-dec2): per codec and open attempt, its drains in a row that
+    /// ended with frames fed and no picture, and whether it is left.
+    #[derive(Default)]
+    pub(crate) struct Fallback {
+        state: Mutex<std::collections::HashMap<(u32, usize), (u32, bool)>>,
+    }
+
+    impl Fallback {
+        /// A drain's end of `attempt` (an index of the codec's attempts). `leave`: decoder-fallback is on.
+        pub(crate) fn verdict(&self, codec: u32, attempt: usize, v: DrainVerdict, leave: bool) -> Option<Strike> {
+            if v.fed == 0 {
+                return None; // a drain of nothing says nothing
+            }
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let e = st.entry((codec, attempt)).or_default();
+            if v.out > 0 {
+                e.0 = 0;
+                return Some(Strike::Fine);
+            }
+            e.0 += 1;
+            if leave && !e.1 && e.0 >= crate::switches::FALLBACK_STRIKES {
+                e.1 = true;
+                return Some(Strike::Left(e.0));
+            }
+            Some(Strike::Lost(e.0))
+        }
+
+        /// Whether `attempt` of `codec` is left.
+        pub(crate) fn left(&self, codec: u32, attempt: usize) -> bool {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner).get(&(codec, attempt)).is_some_and(|e| e.1)
+        }
     }
 
     /// Lifecycle methods of an asynchronous codec executed exclusively on the per-session `dec-worker` thread (never on
@@ -161,7 +261,7 @@ mod async_driver {
     pub(crate) enum AsyncEvent {
         Input(u64, usize),
         Output(u64, usize, OutInfo),
-        Format(Option<OutLayout>, String),
+        Format(Option<OutLayout>, String, bool),
         Error(i32, i32, String),
         Feed(Vec<u8>, i64),
         Capture(u32, u64, u64),
@@ -214,11 +314,11 @@ mod async_driver {
             self.push(AsyncEvent::Output(gen, index, info));
         }
 
-        pub(crate) fn push_format(&self, layout: Option<OutLayout>, said: String) {
+        pub(crate) fn push_format(&self, layout: Option<OutLayout>, said: String, strided: bool) {
             if self.flushing.load(Ordering::Acquire) {
                 return;
             }
-            self.push(AsyncEvent::Format(layout, said));
+            self.push(AsyncEvent::Format(layout, said, strided));
         }
 
         pub(crate) fn push_error(&self, error: i32, action: i32, detail: String) {
@@ -255,6 +355,7 @@ mod async_driver {
             mut core: Core,
             log: DecodeLog,
             what: String,
+            mut hook: Option<DrainHook>,
         ) -> Result<AsyncDecoder, String> {
             let worker_inbox = Arc::clone(&inbox);
             let worker = std::thread::Builder::new()
@@ -262,6 +363,7 @@ mod async_driver {
                 .spawn(move || {
                     let mut cur_gen = worker_inbox.generation.load(Ordering::Acquire);
                     let mut errors = 0u32;
+                    let mut strided: Option<bool> = None;
                     loop {
                         match worker_inbox.pop() {
                             AsyncEvent::Input(gen, index) => {
@@ -272,9 +374,15 @@ mod async_driver {
                             AsyncEvent::Output(gen, index, info) => {
                                 if gen == cur_gen {
                                     core.output_available(&mut codec, index, info);
+                                    if let Some((fed, out)) = core.take_drain() {
+                                        if let Some(hook) = hook.as_mut() {
+                                            hook(DrainVerdict { fed, out, empty: core.empty, strided });
+                                        }
+                                    }
                                 }
                             }
-                            AsyncEvent::Format(layout, said) => {
+                            AsyncEvent::Format(layout, said, has_stride) => {
+                                strided = Some(has_stride);
                                 (log)(layout.is_none(), &format!("decoder: {what}: {said}"));
                                 core.format_changed(layout);
                             }
@@ -289,7 +397,32 @@ mod async_driver {
                                     );
                                 }
                             }
-                            AsyncEvent::Feed(data, pts) => core.feed(&mut codec, &data, pts),
+                            AsyncEvent::Feed(data, pts) => {
+                                let missing = core.td_missing;
+                                let dropped = core.seq_dropped;
+                                core.feed(&mut codec, &data, pts);
+                                if dropped == 0 && core.seq_dropped == 1 {
+                                    (log)(
+                                        false,
+                                        &format!(
+                                            "decoder: {what}: a frame with more than one sequence header (the av1C's, then the stream's own): only the last kept (decoder-av1-seq=1)"
+                                        ),
+                                    );
+                                }
+                                if missing == 0 && core.td_missing == 1 {
+                                    (log)(false, &crate::decoder::td_line(&what, core.td_added == 1));
+                                }
+                                if let Some(first) = core.first_av1.take() {
+                                    (log)(
+                                        false,
+                                        &format!(
+                                            "decoder: {what}: first frame {first}; sizes added {} (decoder-av1-sizes={})",
+                                            if core.sizes_added != 0 { "to its last OBU" } else { "to none" },
+                                            u8::from(crate::switches::decoder_av1_sizes())
+                                        ),
+                                    );
+                                }
+                            }
                             AsyncEvent::Capture(index, offset, size) => core.capture(&mut codec, index, offset, size),
                             AsyncEvent::ResetCapture => core.reset_capture(),
                             AsyncEvent::Drain => core.drain(&mut codec),
@@ -372,7 +505,10 @@ pub type DecodeLog = std::sync::Arc<dyn Fn(bool, &str) + Send + Sync>;
 
 #[cfg(target_os = "android")]
 mod ffi {
-    use super::async_driver::{open_with_fallback, AsyncCodec, AsyncDecoder, AsyncInbox, AttemptError};
+    use super::async_driver::{
+        attempts_with_software, open_skipping, AsyncCodec, AsyncDecoder, AsyncInbox, AttemptError, DrainHook,
+        DrainVerdict, Fallback, Strike,
+    };
     use super::DecodeLog;
     use crate::backend_ndk::{set_open_step, BufferInfo, COLOR_FORMAT_NV12};
     use crate::decoder::{Core, DecCodec, DecodeBackend, DecodeSink, Decoder, OutInfo, OutLayout, PoolMem};
@@ -571,7 +707,7 @@ mod ffi {
             return;
         }
         // SAFETY: `user` is our `AsyncInbox`; `format` is valid for the duration of this callback.
-        let (ib, layout, said) = unsafe {
+        let (ib, layout, said, strided) = unsafe {
             let ib = inbox(user);
             let int = |key: &CStr| {
                 let mut v = 0;
@@ -597,9 +733,9 @@ mod ffi {
                 crop,
                 if layout.is_some() { "taken" } else { "NOT TAKEN (no picture comes out)" }
             );
-            (ib, layout, said)
+            (ib, layout, said, stride.is_some())
         };
-        ib.push_format(layout, said);
+        ib.push_format(layout, said, strided);
     }
 
     unsafe extern "C" fn on_error(
@@ -617,15 +753,58 @@ mod ffi {
         ib.push_error(error, action, detail);
     }
 
+    /// The drain hook of a decoder opened with attempt `index` of `codec` (rt-dec2): each drain that ends with frames fed
+    /// and no picture is said (the first 3 of an attempt in a row, then every 100th), and with decoder-fallback
+    /// ([`crate::switches::FALLBACK_STRIKES`] in a row) the attempt is left for the codec: the next open takes the next.
+    fn drain_hook(
+        fallback: &Arc<Fallback>,
+        log: &DecodeLog,
+        codec: u32,
+        index: usize,
+        leave: bool,
+        what: String,
+    ) -> DrainHook {
+        let (fallback, log) = (Arc::clone(fallback), log.clone());
+        Box::new(move |v: DrainVerdict| {
+            let stride = match v.strided {
+                Some(true) => "its output format had a stride",
+                Some(false) => "its output format never had a stride",
+                None => "no output format came",
+            };
+            match fallback.verdict(codec, index, v, leave) {
+                Some(Strike::Lost(n)) if n <= 3 || n % 100 == 0 => (log)(
+                    true,
+                    &format!(
+                        "decoder: {what}: a drain ended with {} frame(s) fed and no picture ({stride}; empty outputs {}); \
+                         {n} such drain(s) in a row{}",
+                        v.fed,
+                        v.empty,
+                        if leave { "" } else { " (decoder-fallback=0: kept)" }
+                    ),
+                ),
+                Some(Strike::Left(n)) => (log)(
+                    true,
+                    &format!(
+                        "decoder: {what}: {n} drains in a row ended with frames fed and no picture ({stride}): left for \
+                         this codec (decoder-fallback=1), the next open takes the next decoder"
+                    ),
+                ),
+                _ => {}
+            }
+        })
+    }
+
     /// The backend ("mediacodec").
     pub struct NdkDecodeBackend {
         pool: PoolMem,
         log: DecodeLog,
+        /// decoder-fallback's memory: the drains that lost every picture, by codec and open attempt (rt-dec2)
+        fallback: Arc<Fallback>,
     }
 
     impl NdkDecodeBackend {
         pub fn new(pool: PoolMem, log: DecodeLog) -> NdkDecodeBackend {
-            NdkDecodeBackend { pool, log }
+            NdkDecodeBackend { pool, log, fallback: Arc::default() }
         }
     }
 
@@ -640,23 +819,29 @@ mod ffi {
             let what = format!("{} {width}x{height}", codec_name(codec));
             // SAFETY: NDK calls with valid C strings; every object made here is deleted here or by `dec-worker`.
             unsafe {
-                let opened = open_with_fallback(codec, |attempt| {
-                    set_open_step(2);
-                    let c = match attempt.codec_name {
-                        Some(name) => AMediaCodec_createCodecByName(name.as_ptr()),
-                        None => AMediaCodec_createDecoderByType(mime(codec).as_ptr()),
-                    };
-                    if c.is_null() {
-                        return Err(AttemptError::NotFound);
-                    }
-                    let inbox = AsyncInbox::new();
-                    let callback_ref = Arc::into_raw(Arc::clone(&inbox));
-                    let cleanup = |step: &'static str, rc: i32| {
-                        inbox.set_flushing(true);
-                        AMediaCodec_delete(c);
-                        drop(Arc::from_raw(callback_ref));
-                        if let Some(name) = attempt.codec_name {
-                            (self.log)(
+                let leave = crate::switches::decoder_fallback();
+                let attempts = attempts_with_software(codec, leave);
+                let fallback = Arc::clone(&self.fallback);
+                let opened = open_skipping(
+                    &attempts,
+                    |i| leave && fallback.left(codec, i),
+                    |_, attempt| {
+                        set_open_step(2);
+                        let c = match attempt.codec_name {
+                            Some(name) => AMediaCodec_createCodecByName(name.as_ptr()),
+                            None => AMediaCodec_createDecoderByType(mime(codec).as_ptr()),
+                        };
+                        if c.is_null() {
+                            return Err(AttemptError::NotFound);
+                        }
+                        let inbox = AsyncInbox::new();
+                        let callback_ref = Arc::into_raw(Arc::clone(&inbox));
+                        let cleanup = |step: &'static str, rc: i32| {
+                            inbox.set_flushing(true);
+                            AMediaCodec_delete(c);
+                            drop(Arc::from_raw(callback_ref));
+                            if let Some(name) = attempt.codec_name {
+                                (self.log)(
                                 false,
                                 &format!(
                                     "decoder: {what}: {} (priority={}, decode-order={}) {step} failed ({rc}); trying fallback",
@@ -665,60 +850,61 @@ mod ffi {
                                     u8::from(attempt.decode_order),
                                 ),
                             );
+                            }
+                            Err(AttemptError::Failed { step, rc })
+                        };
+                        let callbacks =
+                            Callbacks { input: on_input, output: on_output, format: on_format, error: on_error };
+                        let rc = AMediaCodec_setAsyncNotifyCallback(c, callbacks, callback_ref as *mut c_void);
+                        if rc != AMEDIA_OK {
+                            return cleanup("AMediaCodec_setAsyncNotifyCallback", rc);
                         }
-                        Err(AttemptError::Failed { step, rc })
-                    };
-                    let callbacks =
-                        Callbacks { input: on_input, output: on_output, format: on_format, error: on_error };
-                    let rc = AMediaCodec_setAsyncNotifyCallback(c, callbacks, callback_ref as *mut c_void);
-                    if rc != AMEDIA_OK {
-                        return cleanup("AMediaCodec_setAsyncNotifyCallback", rc);
-                    }
-                    let f = AMediaFormat_new();
-                    AMediaFormat_setString(f, AMEDIAFORMAT_KEY_MIME, mime(codec).as_ptr());
-                    AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_WIDTH, width as i32);
-                    AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_HEIGHT, height as i32);
-                    AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_COLOR_FORMAT, COLOR_FORMAT_NV12);
-                    if attempt.low_latency {
-                        // Android 11+ KEY_LOW_LATENCY (`AMEDIAFORMAT_KEY_LOW_LATENCY` = "low-latency"): enables
-                        // low-latency decoder work mode (`V4L2_CID_MPEG_VIDC_LOWLATENCY_REQUEST` on Iris 3.3).
-                        AMediaFormat_setInt32(f, c"low-latency".as_ptr(), 1);
-                    }
-                    if attempt.decode_order {
-                        // Qualcomm SM8650 Iris 3.3 (`libqcodec2_v4l2codec.so` `PictureOrderOutputHelper` + `msm_video.ko`
-                        // `msm_vidc_adjust_output_order`): `"low-latency" = 1` alone leaves `OUTPUT_ORDER = DISPLAY_ORDER`,
-                        // holding frame 0 in DPB on B-frame streams (`max_num_reorder_frames > 0`, e.g. Safari/YouTube
-                        // 640x360 avc1.4D401E) until subsequent frames or EOS. Setting
-                        // `vendor.qti-ext-dec-picture-order.enable = 1` calls `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE = 1`
-                        // (`DISPLAY_DELAY = 0`) + `V4L2_CID_MPEG_VIDC_LOWLATENCY_REQUEST = 1`, switching Iris 3.3 to
-                        // `OUTPUT_ORDER = DECODE_ORDER` so frame 0 emits immediately (~5-25 ms); `CCodecConfig` ignores
-                        // this vendor key on non-QTI HALs.
-                        AMediaFormat_setInt32(f, c"vendor.qti-ext-dec-picture-order.enable".as_ptr(), 1);
-                    }
-                    if attempt.non_realtime_priority {
-                        // Let Iris 3.3 DCVS scale video/DDR/LLCC clocks down to playback FPS (priority=1 non-realtime).
-                        AMediaFormat_setInt32(f, c"priority".as_ptr(), 1);
-                    }
-                    // Output linear 8-bit NV12 directly without extra UBWC detiling in Codec2 (ignored on non-QTI HALs).
-                    AMediaFormat_setInt32(f, c"vendor.qti-ext-dec-linear-color-format.value".as_ptr(), 1);
-                    // the guest's OUTPUT buffers hold up to 4 MiB (media_device DEC_OUTPUT_MAX)
-                    let input = if u64::from(width) * u64::from(height) > 1920 * 1088 { 4 << 20 } else { 2 << 20 };
-                    AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, input);
-                    set_open_step(3);
-                    let rc = AMediaCodec_configure(c, f, std::ptr::null_mut(), std::ptr::null_mut(), 0);
-                    AMediaFormat_delete(f);
-                    if rc != AMEDIA_OK {
-                        return cleanup("AMediaCodec_configure", rc);
-                    }
-                    set_open_step(4);
-                    let rc = AMediaCodec_start(c);
-                    if rc != AMEDIA_OK {
-                        return cleanup("AMediaCodec_start", rc);
-                    }
-                    Ok((c, inbox, callback_ref))
-                });
+                        let f = AMediaFormat_new();
+                        AMediaFormat_setString(f, AMEDIAFORMAT_KEY_MIME, mime(codec).as_ptr());
+                        AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_WIDTH, width as i32);
+                        AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_HEIGHT, height as i32);
+                        AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_COLOR_FORMAT, COLOR_FORMAT_NV12);
+                        if attempt.low_latency {
+                            // Android 11+ KEY_LOW_LATENCY (`AMEDIAFORMAT_KEY_LOW_LATENCY` = "low-latency"): enables
+                            // low-latency decoder work mode (`V4L2_CID_MPEG_VIDC_LOWLATENCY_REQUEST` on Iris 3.3).
+                            AMediaFormat_setInt32(f, c"low-latency".as_ptr(), 1);
+                        }
+                        if attempt.decode_order {
+                            // Qualcomm SM8650 Iris 3.3 (`libqcodec2_v4l2codec.so` `PictureOrderOutputHelper` + `msm_video.ko`
+                            // `msm_vidc_adjust_output_order`): `"low-latency" = 1` alone leaves `OUTPUT_ORDER = DISPLAY_ORDER`,
+                            // holding frame 0 in DPB on B-frame streams (`max_num_reorder_frames > 0`, e.g. Safari/YouTube
+                            // 640x360 avc1.4D401E) until subsequent frames or EOS. Setting
+                            // `vendor.qti-ext-dec-picture-order.enable = 1` calls `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE = 1`
+                            // (`DISPLAY_DELAY = 0`) + `V4L2_CID_MPEG_VIDC_LOWLATENCY_REQUEST = 1`, switching Iris 3.3 to
+                            // `OUTPUT_ORDER = DECODE_ORDER` so frame 0 emits immediately (~5-25 ms); `CCodecConfig` ignores
+                            // this vendor key on non-QTI HALs.
+                            AMediaFormat_setInt32(f, c"vendor.qti-ext-dec-picture-order.enable".as_ptr(), 1);
+                        }
+                        if attempt.non_realtime_priority {
+                            // Let Iris 3.3 DCVS scale video/DDR/LLCC clocks down to playback FPS (priority=1 non-realtime).
+                            AMediaFormat_setInt32(f, c"priority".as_ptr(), 1);
+                        }
+                        // Output linear 8-bit NV12 directly without extra UBWC detiling in Codec2 (ignored on non-QTI HALs).
+                        AMediaFormat_setInt32(f, c"vendor.qti-ext-dec-linear-color-format.value".as_ptr(), 1);
+                        // the guest's OUTPUT buffers hold up to 4 MiB (media_device DEC_OUTPUT_MAX)
+                        let input = if u64::from(width) * u64::from(height) > 1920 * 1088 { 4 << 20 } else { 2 << 20 };
+                        AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, input);
+                        set_open_step(3);
+                        let rc = AMediaCodec_configure(c, f, std::ptr::null_mut(), std::ptr::null_mut(), 0);
+                        AMediaFormat_delete(f);
+                        if rc != AMEDIA_OK {
+                            return cleanup("AMediaCodec_configure", rc);
+                        }
+                        set_open_step(4);
+                        let rc = AMediaCodec_start(c);
+                        if rc != AMEDIA_OK {
+                            return cleanup("AMediaCodec_start", rc);
+                        }
+                        Ok((c, inbox, callback_ref))
+                    },
+                );
                 set_open_step(0);
-                let ((c, inbox, callback_ref), attempt) = match opened {
+                let ((c, inbox, callback_ref), attempt, index) = match opened {
                     Ok(v) => v,
                     Err(AttemptError::NotFound) => {
                         (self.log)(true, &format!("decoder: no MediaCodec decoder for {what}"));
@@ -737,7 +923,17 @@ mod ffi {
                 } else {
                     "?".into()
                 };
-                let core = Core::new(codec, self.pool, sink);
+                let mut core = Core::new(codec, self.pool, sink);
+                if crate::switches::decoder_dump() {
+                    core.dump = crate::decoder::Dump::open(codec, width, height);
+                    if let Some(d) = core.dump.as_ref() {
+                        (self.log)(
+                            false,
+                            &format!("decoder: {what}: {named}: its first frames saved to {} (decoder-dump=1)", d.path),
+                        );
+                    }
+                }
+                let hook = drain_hook(&self.fallback, &self.log, codec, index, leave, format!("{what}: {named}"));
                 let dec = match AsyncDecoder::spawn(
                     inbox,
                     Some(callback_ref),
@@ -745,6 +941,7 @@ mod ffi {
                     core,
                     self.log.clone(),
                     what.clone(),
+                    Some(hook),
                 ) {
                     Ok(dec) => dec,
                     Err(why) => {
@@ -775,8 +972,9 @@ mod ffi {
 #[cfg(test)]
 mod tests {
     use super::async_driver::{
-        needs_decode_order, open_with_fallback, qti_low_latency_name, AsyncCodec, AsyncDecoder, AsyncEvent, AsyncInbox,
-        AttemptError, OpenAttempt,
+        attempts_with_software, needs_decode_order, open_skipping, open_with_fallback, qti_low_latency_name,
+        AsyncCodec, AsyncDecoder, AsyncEvent, AsyncInbox, AttemptError, DrainHook, DrainVerdict, Fallback, OpenAttempt,
+        Strike,
     };
     use super::DecodeLog;
     use crate::decoder::{
@@ -910,13 +1108,17 @@ mod tests {
             called_on_looper: Arc::clone(&called_on_looper),
         };
         let core = Core::new(MEDIA_PIXFMT_H264, pool, sink);
-        let mut dec = AsyncDecoder::spawn(Arc::clone(&inbox), None, fake, core, log, "H.264 64x32".into()).unwrap();
+        let verdicts = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&verdicts);
+        let hook: DrainHook = Box::new(move |v| seen.lock().unwrap().push(v));
+        let mut dec =
+            AsyncDecoder::spawn(Arc::clone(&inbox), None, fake, core, log, "H.264 64x32".into(), Some(hook)).unwrap();
 
         // Simulate MediaCodec's initial input callbacks + format callback arriving from the looper thread.
         for i in first_inputs {
             inbox.push_input(i);
         }
-        inbox.push_format(Some(layout), "decoder: output 64x32".into());
+        inbox.push_format(Some(layout), "decoder: output 64x32".into(), true);
 
         let cap = CapLayout { width: 64, height: 32, stride: 64 };
         dec.capture(0, 0, cap.bytes());
@@ -961,6 +1163,49 @@ mod tests {
         assert!(!called_on_looper.load(Ordering::SeqCst), "codec methods must never run on the callback looper thread");
         assert_eq!(events.lock().unwrap().len(), 4, "stale pre-flush output callback must be discarded");
         assert!(logs.lock().unwrap().iter().any(|(err, s)| *err && s.contains("synthetic")));
+        // rt-dec2: the drain's verdict, once: 2 frames fed, 2 pictures, after a format with a stride
+        assert_eq!(*verdicts.lock().unwrap(), [DrainVerdict { fed: 2, out: 2, empty: 0, strided: Some(true) }]);
+    }
+
+    /// rt-dec2 (dec1: c2.qti.av1.decoder.low_latency gave no picture for 38 AV1 frames, c2.qti.avc.decoder.low_latency
+    /// none for 60 of 64 H.264 frames): drains ending with frames fed and no picture strike their attempt; with
+    /// decoder-fallback two in a row leave it, and the next open skips it (never the last attempt); a picture starts
+    /// the strikes again; off, the attempt is never left.
+    #[test]
+    fn a_decoder_that_loses_every_picture_is_left_for_the_next() {
+        let lost = DrainVerdict { fed: 3, out: 0, empty: 0, strided: Some(false) };
+        let fine = DrainVerdict { fed: 1, out: 1, empty: 0, strided: Some(true) };
+        let f = Fallback::default();
+        assert_eq!(f.verdict(MEDIA_PIXFMT_AV1, 0, DrainVerdict { fed: 0, ..lost }, true), None);
+        assert_eq!(f.verdict(MEDIA_PIXFMT_AV1, 0, lost, true), Some(Strike::Lost(1)));
+        assert_eq!(f.verdict(MEDIA_PIXFMT_AV1, 0, fine, true), Some(Strike::Fine));
+        assert_eq!(f.verdict(MEDIA_PIXFMT_AV1, 0, lost, true), Some(Strike::Lost(1)));
+        assert!(!f.left(MEDIA_PIXFMT_AV1, 0));
+        assert_eq!(f.verdict(MEDIA_PIXFMT_AV1, 0, lost, true), Some(Strike::Left(2)));
+        assert!(f.left(MEDIA_PIXFMT_AV1, 0) && !f.left(MEDIA_PIXFMT_H264, 0) && !f.left(MEDIA_PIXFMT_AV1, 1));
+        assert_eq!(f.verdict(MEDIA_PIXFMT_AV1, 0, lost, true), Some(Strike::Lost(3))); // left once
+                                                                                       // off: counted, never left
+        for n in 1..=3 {
+            assert_eq!(f.verdict(MEDIA_PIXFMT_H264, 0, lost, false), Some(Strike::Lost(n)));
+        }
+        assert!(!f.left(MEDIA_PIXFMT_H264, 0));
+
+        // the attempts: the software decoders only with decoder-fallback, last
+        let plain = attempts_with_software(MEDIA_PIXFMT_AV1, false);
+        let all = attempts_with_software(MEDIA_PIXFMT_AV1, true);
+        assert_eq!(all.len(), plain.len() + 2);
+        assert_eq!(all[plain.len()].codec_name, Some(c"c2.android.av1-dav1d.decoder"));
+        assert_eq!(
+            attempts_with_software(MEDIA_PIXFMT_H264, true).last().unwrap().codec_name,
+            Some(c"c2.android.avc.decoder")
+        );
+        // a left attempt is skipped: the next opens
+        let (_, chosen, index) =
+            open_skipping(&all, |i| f.left(MEDIA_PIXFMT_AV1, i), |_, a| Ok::<_, AttemptError>(a)).unwrap();
+        assert_eq!((index, chosen), (1, all[1]));
+        // every attempt left: the last is still tried
+        let (_, _, index) = open_skipping(&all, |_| true, |_, a| Ok::<_, AttemptError>(a)).unwrap();
+        assert_eq!(index, all.len() - 1);
     }
 
     #[test]
@@ -1119,7 +1364,7 @@ mod tests {
             }
             if !self.format_emitted {
                 self.format_emitted = true;
-                self.inbox.push_format(Some(self.layout), "output 640x360: taken".into());
+                self.inbox.push_format(Some(self.layout), "output 640x360: taken".into(), true);
             }
             let luma = self.input_buf[..size].iter().fold(0u8, |a, b| a.wrapping_add(*b));
             let mut buf = vec![128u8; (self.layout.stride * (self.layout.slice + self.layout.height / 2)) as usize];
@@ -1180,7 +1425,8 @@ mod tests {
             format_emitted: false,
         };
         let core = Core::new(MEDIA_PIXFMT_H264, pool, sink);
-        let mut dec = AsyncDecoder::spawn(Arc::clone(&inbox), None, fake, core, log, "H.264 640x360".into()).unwrap();
+        let mut dec =
+            AsyncDecoder::spawn(Arc::clone(&inbox), None, fake, core, log, "H.264 640x360".into(), None).unwrap();
         inbox.push_input(0);
 
         // Feed only frame 0 (SPS + PPS + IDR), NO drain!

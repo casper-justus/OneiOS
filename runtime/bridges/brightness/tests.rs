@@ -750,3 +750,246 @@ fn treble_reapplies_brightness_and_unblanks_bl_power() {
     assert_eq!(get(&qcom, "bl_power"), 4);
     b.close();
 }
+
+#[test]
+fn temporary_output_cap_preserves_latest_linear_brightness_on_wake() {
+    let _settings = crate::hw::settings_lock();
+    let tmp = Tmp::new("bright-aod-cap");
+    let panel = tmp.path("panel0-backlight");
+    mkdir(&panel);
+    put(&panel, "max_brightness", "4095\n");
+    put(&panel, "brightness", "101\n");
+    let (sent, received) = std::sync::mpsc::channel::<u32>();
+    let options = Options {
+        backend: Backend::Treble,
+        backlight_dir: Some(tmp.0.clone()),
+        touch_dir: Some(tmp.path("no-touch")),
+        no_als: true,
+        trace: Some(Arc::new(move |event, value| {
+            if event == "panel" {
+                let _ = sent.send(value.parse().unwrap());
+            }
+        })),
+        ..Options::default()
+    };
+    let brightness = Bright::open(&options).unwrap();
+    // Drain Backend::Treble's open-time modeset reapply writes (`nudge`, `start`) before testing cap transitions.
+    while received.try_recv().is_ok() {}
+    let observed = || received.recv_timeout(Duration::from_secs(2)).unwrap();
+    let cap = 4096;
+    let last = FULL / 3;
+    brightness.set(FULL / 2, true, 0);
+    assert_eq!(observed(), map(FULL / 2, true, 1, 4095));
+    brightness.set_output_cap(Some(cap));
+    assert_eq!(observed(), map(cap, false, 1, 4095));
+    brightness.set(last, true, 0);
+    brightness.display(false, Some("test AOD to off"));
+    assert_eq!(observed(), 1);
+    brightness.set_output_cap(None);
+    brightness.display(true, Some("test wake"));
+    assert_eq!(observed(), map(last, true, 1, 4095));
+    brightness.close();
+    assert_eq!(get(&panel, "brightness"), 101);
+}
+
+#[test]
+fn paired_aod_edges_preserve_linear_wake_target_and_output_cap() {
+    let _hw = crate::hw::settings_lock();
+    let tmp = Tmp::new("paired-aod");
+    let panel = tmp.path("panel0-backlight");
+    mkdir(&panel);
+    put(&panel, "max_brightness", "12750\n");
+    put(&panel, "brightness", "9000\n");
+    let (sent, received) = std::sync::mpsc::channel();
+    let b = Bright::open(&Options {
+        backend: Backend::Samsung,
+        device_model: Some("SM-S928B".into()),
+        backlight_dir: Some(tmp.0.clone()),
+        touch_dir: Some(tmp.path("no-touch")),
+        lcd_dir: Some(tmp.path("no-lcd")),
+        no_als: true,
+        trace: Some(Arc::new(move |event, value| {
+            if event == "panel" {
+                sent.send(value.parse::<u32>().unwrap()).unwrap();
+            }
+        })),
+        ..Options::default()
+    })
+    .unwrap();
+    let next = || received.recv_timeout(Duration::from_secs(2)).unwrap();
+    let log = crate::log::Capture::start();
+    for (first, second) in [("IDPW", "brightness.sock"), ("brightness.sock", "IDPW")] {
+        b.set_native(9303, true, 0);
+        assert_eq!(next(), map(9303, true, 1, 12750));
+        b.display_aod(Some(first));
+        b.display_aod(Some(second));
+        assert_eq!(next(), map(AOD_DIM_LEVEL_DEFAULT, false, 1, 12750));
+        b.set_output_cap(Some(6000));
+        b.set_native(1499, true, 0);
+        b.display(true, Some("wake"));
+        assert_eq!(next(), map(6000, false, 1, 12750));
+        b.set_output_cap(None);
+        assert_eq!(next(), map(1499, true, 1, 12750));
+    }
+    assert_eq!(log.texts().iter().filter(|line| line.contains("display aod (")).count(), 2);
+    b.close();
+    assert_eq!(next(), 9000);
+}
+
+#[test]
+fn oled_aod_gating_and_three_state_power_transitions() {
+    let _hw = crate::hw::settings_lock();
+    let tmp = Tmp::new("oled-aod");
+    let (panel, sec, lcd) = (tmp.path("panel"), tmp.path("sec"), tmp.path("lcd"));
+    let tsp = sec.join("tsp");
+    mkdir(&panel);
+    mkdir(&sec);
+    mkdir(&lcd);
+    put(&panel, "max_brightness", "51000\n");
+    put(&panel, "brightness", "9000\n");
+    touch_node(&sec, "tsp", "sec_touchscreen\n", false);
+    put(&tsp, "cmd", "");
+
+    // 1. Non-OLED LCD panel (no OLED model, lcd_type=BOE_IPS_LCD): AOD is disabled and DisplayPower::Aod safely
+    // falls back to Off (backlight floored, touch IC asleep with DT2W).
+    put(&lcd, "lcd_type", "BOE_IPS_LCD_1080P\n");
+    let trace = Trace::default();
+    let lcd_opts = Options {
+        backlight_dir: Some(tmp.0.clone()),
+        touch_dir: Some(sec.clone()),
+        lcd_dir: Some(lcd.clone()),
+        device_model: Some("Generic-LCD-Phone".into()),
+        no_als: true,
+        trace: Some(trace.hook()),
+        ..Options::default()
+    };
+    let b = Bright::open(&lcd_opts).unwrap();
+    assert!(!b.info().oled_panel && !b.info().aod_supported);
+    assert!(trace.is("t:2,0 t:2,1"));
+    b.set(FULL, false, 0);
+    ms(80);
+    assert!(trace.is("p:25500"));
+    b.display_aod(Some("lock-lcd"));
+    ms(80);
+    assert_eq!(display_power(), DisplayPower::Off);
+    assert!(!display_on());
+    assert!(!is_aod());
+    assert!(trace.is("t:1,0 t:1,1 p:1") && get(&tsp, "enabled") == 1 && get(&panel, "brightness") == 1);
+    b.display_power(DisplayPower::On, Some("wake-lcd"));
+    ms(80);
+    assert_eq!(display_power(), DisplayPower::On);
+    assert!(trace.is("p:25500 t:2,0 t:2,1") && get(&tsp, "enabled") == 2);
+    b.close();
+    assert_eq!(get(&panel, "brightness"), 9000);
+    trace.clear();
+
+    // 2. Galaxy S24 Ultra (SM-S928B) and other OLED devices (S25 Ultra, S26 Ultra, Fold5/6/7, Flip, S23):
+    // OLED detected via model or LTPO sysfs (`vrr_lfd`), AOD dims to cap, keeps touch IC awake, preserves pre-AOD
+    // brightness on wake, supports Aod -> Off -> Aod -> On, and restores One UI's brightness on close().
+    for model in ["SM-S928B", "SM-S938B", "SM-S948B", "SM-F946B", "SM-F956B", "SM-F966B", "SM-F741B", "SM-S918B"] {
+        let o = Options {
+            backlight_dir: Some(tmp.0.clone()),
+            touch_dir: Some(tmp.path("no-touch")),
+            lcd_dir: Some(tmp.path("no-lcd")),
+            device_model: Some(model.into()),
+            no_als: true,
+            ..Options::default()
+        };
+        let probe = Bright::open(&o).unwrap();
+        assert!(probe.info().oled_panel && probe.info().aod_supported, "expected OLED AOD enabled for {model}");
+        probe.close();
+    }
+
+    // Sysfs LTPO `vrr_lfd` marker enables OLED AOD even on an uncatalogued OLED phone.
+    let ltpo_lcd = tmp.path("lcd-ltpo");
+    mkdir(&ltpo_lcd);
+    put(&ltpo_lcd, "vrr_lfd", "1\n");
+    let ltpo_opts = Options {
+        backlight_dir: Some(tmp.0.clone()),
+        touch_dir: Some(sec.clone()),
+        lcd_dir: Some(ltpo_lcd),
+        device_model: Some("Unknown-LTPO-Phone".into()),
+        no_als: true,
+        aot_enable: true,
+        trace: Some(trace.hook()),
+        ..Options::default()
+    };
+    let b = Bright::open(&ltpo_opts).unwrap();
+    assert!(b.info().oled_panel && b.info().aod_supported);
+    assert_eq!(fs::read_to_string(tsp.join("cmd")).unwrap(), "aot_enable,1\n");
+    trace.clear();
+
+    let aod_val = map(AOD_DIM_LEVEL_DEFAULT, false, 1, 25500);
+    assert!(aod_val > 1 && aod_val < 500);
+
+    // Active full brightness -> AOD dims to aod_val while keeping touch IC awake.
+    b.set(FULL, false, 0);
+    ms(80);
+    assert!(trace.is("p:25500"));
+    b.display_aod(Some("lock-oled"));
+    ms(80);
+    assert_eq!(display_power(), DisplayPower::Aod);
+    assert!(display_on() && is_aod());
+    assert_eq!(get(&panel, "brightness"), aod_val);
+    assert_eq!(get(&tsp, "enabled"), 2);
+    assert!(trace.is(&format!("p:{aod_val}")));
+
+    // Even lower CoreBrightness AOD nits (e.g. linear level 100 -> 40 < aod_val) passes through without clamping up.
+    let ultra_dim = map(100, true, 1, 25500);
+    assert!(ultra_dim < aod_val);
+    b.set(100, true, 0);
+    ms(80);
+    assert_eq!(get(&panel, "brightness"), ultra_dim);
+    trace.clear();
+
+    // Wake from AOD -> On restores pre-AOD full brightness and wakes touch IC.
+    b.display_power(DisplayPower::On, Some("tap-wake"));
+    ms(80);
+    assert_eq!(display_power(), DisplayPower::On);
+    assert!(!is_aod());
+    assert_eq!(get(&panel, "brightness"), 25500);
+    assert!(trace.is("p:25500 t:2,0 t:2,1"));
+
+    // Power-button wake (`key()`) from AOD wakes touch IC immediately; AOD -> Off floors panel & sleeps touch IC;
+    // Off -> AOD wakes panel to AOD dim AND wakes touch IC.
+    b.display_aod(Some("lock-2"));
+    ms(80);
+    trace.clear();
+    b.key();
+    ms(80);
+    assert!(trace.is("t:2,0 t:2,1"));
+    b.display_power(DisplayPower::Off, Some("pocket"));
+    ms(80);
+    assert_eq!(display_power(), DisplayPower::Off);
+    assert!(trace.is("t:1,0 t:1,1 p:1") && get(&tsp, "enabled") == 1);
+    b.display_aod(Some("lift-to-aod"));
+    ms(80);
+    assert_eq!(display_power(), DisplayPower::Aod);
+    assert!(trace.is(&format!("p:{aod_val} t:2,0 t:2,1")) && get(&tsp, "enabled") == 2);
+
+    // Closing while in AOD still restores One UI's saved brightness (9000) and leaves touch IC awake.
+    b.close();
+    assert_eq!(get(&panel, "brightness"), 9000);
+    assert_eq!(get(&tsp, "enabled"), 2);
+    assert_eq!(display_power(), DisplayPower::On);
+
+    // 3. ONEIOS_AOD env override (0 disables even on S24 Ultra; 1 forces on; unset/auto -> None).
+    std::env::remove_var("ONEIOS_AOD");
+    assert_eq!(Options::from_env().oled_aod, None);
+    std::env::set_var("ONEIOS_AOD", "0");
+    assert_eq!(Options::from_env().oled_aod, Some(false));
+    let forced_off = Bright::open(&Options {
+        backlight_dir: Some(tmp.0.clone()),
+        touch_dir: Some(tmp.path("no-touch")),
+        device_model: Some("SM-S928B".into()),
+        oled_aod: Some(false),
+        no_als: true,
+        ..Options::default()
+    })
+    .unwrap();
+    assert!(!forced_off.info().aod_supported);
+    forced_off.close();
+    std::env::set_var("ONEIOS_AOD", "1");
+    assert_eq!(Options::from_env().oled_aod, Some(true));
+    std::env::remove_var("ONEIOS_AOD");
+}

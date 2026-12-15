@@ -6,7 +6,7 @@ Build `oneios-tool`. Use an explicitly selected S24 Ultra, the same native 1440 
 oneios-tool phone --serial SERIAL benchmark run out/bench-lock lock-wake --boot
 oneios-tool phone --serial SERIAL benchmark run out/bench-idle idle --boot
 oneios-tool phone --serial SERIAL benchmark run out/bench-safari safari X Y
-oneios-tool phone --serial SERIAL benchmark run out/bench-apps apps X1 Y1 X2 Y2
+oneios-tool phone --serial SERIAL benchmark run out/bench-apps apps X1 Y1 X2 Y2 --app-dwell-ms 4000
 oneios-tool phone --serial SERIAL benchmark run out/bench-audio audio PLAY_X PLAY_Y
 oneios-tool phone benchmark report xnuhost.log
 oneios-tool phone benchmark report xnuhost.log scroll 120.0 180.0 apps 190.0 250.0
@@ -14,9 +14,18 @@ oneios-tool phone benchmark report xnuhost.log scroll 120.0 180.0 apps 190.0 250
 
 `--boot` starts a verified staged guest for idle or lock/wake, only at 38°C case or cooler, and requests and verifies One UI restoration on exit. Runs stop above 40°C. Other phases require a running guest and a known portrait initial screen: Safari and apps start on Home, and Safari must have the test page preloaded. Audio starts on the prepared Safari page. Coordinates are screen percentages. Use the actual built command; no shell wrappers.
 
+The `apps` phase waits four seconds after each tap before sending Home, instead of interrupting a slow launch at 1.5 seconds. Use `--app-dwell-ms` (1500–10000) to choose a longer dwell for slower apps or match an existing run. Keep it identical across A/B runs; the selected dwell is saved in `apps-workload.txt`. This workload does not detect when an app is ready or measure tap-to-content latency.
+
 The report uses confirmed KMS flips and reported window durations. It excludes partial windows. Its p99 is the worst included window, not pooled. Static, locked and mixed runs are not sustained-motion FPS. Proving no skipped refreshes requires per-frame active-workload timestamps. Native 120 Hz is not proof of 120 FPS.
 
 Keep raw run artifacts private. Never upload raw device logs without redaction.
+
+### Finding what made an animation slow
+
+For a short diagnostic run, set `frame-gap-probe=1` before boot (or enable it in Switches), reproduce one workload, and save the runtime log. Turn the probe off afterward. It samples host scheduling and should be off for final comparison runs unless both legs use it.
+
+- `frame-slow:` summarizes guest flush intervals over the 8,333 µs reference budget for 120 Hz. It prints the single worst interval each reporting window, split into time before first GPU submission and time from submission to the guest flush. A missing submission or fence is reported as unknown, not zero. A render fence observed inside that interval is a timing hint, not proof that it belongs to those pixels or measures GPU execution alone.
+- Pair the monotonic timestamp with nearby `frame-gap:` host runqueue and `display:` copy, queue, and confirmed KMS flip statistics. An over-budget guest flush can be caused by intentionally slower content; it is not itself a missed panel refresh. Diagnose during a known active scroll or animation, not at idle.
 
 ## S24 Ultra: 1080×2340 guest render at 120 Hz
 

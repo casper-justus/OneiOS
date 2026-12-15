@@ -26,7 +26,7 @@
 //! ...): the frames and their spacing (the touch IC's report rate), how long after the scan the reader got each frame,
 //! and, for a touch on a still screen, how long until the guest showed its next frame ([`frame_shown`], called from
 //! the display).
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use xh_core::logi;
@@ -537,7 +537,9 @@ pub(crate) use xh_core::evdev;
 // ---- the reader ------------------------------------------------------------------------------------------------------
 use crate::pen;
 use crate::virtio_input::{self, InputDev};
-use std::os::fd::AsRawFd;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Arc;
 
 /// What input.rs and input_script.rs get of the pen: the guest's pen device, the host's (its descriptor, or None for
 /// the script's), the turn.
@@ -592,7 +594,7 @@ fn grabbed_line(read_keys: bool) -> String {
 }
 
 struct Reader {
-    running: std::sync::Arc<AtomicBool>,
+    stop: Arc<OwnedFd>,
     thread: std::thread::JoinHandle<()>,
 }
 static READER: Mutex<Option<Reader>> = Mutex::new(None);
@@ -644,15 +646,66 @@ fn read_state(s: &Source<InputDev>) -> Option<State> {
     Some(st)
 }
 
-fn reader_main(mut devices: Devices, running: std::sync::Arc<AtomicBool>) {
+fn stop_event() -> io::Result<OwnedFd> {
+    // SAFETY: creates a new eventfd with an initial counter of zero.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if fd == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the nonnegative descriptor was just created and is ours.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn signal_stop(stop: &OwnedFd) -> io::Result<()> {
+    let one = 1u64.to_ne_bytes();
+    loop {
+        // SAFETY: the eventfd remains open and the write reads the eight bytes of `one`.
+        if unsafe { libc::write(stop.as_raw_fd(), one.as_ptr().cast(), one.len()) } == one.len() as isize {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => return Ok(()), // already signalled
+            _ => return Err(err),
+        }
+    }
+}
+
+enum PollInput {
+    Stop,
+    Continue,
+}
+
+/// The first poll slot is the shutdown eventfd; all later slots keep their original device indices.
+fn poll_input(fds: &mut [libc::pollfd], timeout: i32) -> io::Result<PollInput> {
+    // SAFETY: polls the live slice of pollfds.
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+    if ready < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if fds[0].revents != 0 {
+        return Ok(PollInput::Stop);
+    }
+    for p in &mut fds[1..] {
+        if p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            logi!("input: event descriptor {} disconnected; no longer watched in this session", p.fd);
+            // Ignore permanently failed evdev files even when poll reports POLLIN with the error. Keep the owned
+            // descriptor until Devices drops, so releasing an exclusive grab can never use a recycled fd.
+            p.fd = -1;
+            p.revents = 0;
+        }
+    }
+    Ok(PollInput::Continue)
+}
+
+fn reader_main(mut devices: Devices, stop: Arc<OwnedFd>) {
     // Slightly favor the touchscreen/side-key reader under normal CFS (never realtime: AGENTS.md) so saturated vCPUs
     // and DRM copy threads do not delay evdev reads by 5-10 ms (Batch 12: read max 10,062 us).
     // SAFETY: gettid and setpriority of this thread only.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, -5) };
-    let mut fds: Vec<libc::pollfd> = devices
-        .sources
-        .iter()
-        .map(|s| s.fd.as_ref().map_or(-1, |f| f.as_raw_fd()))
+    let mut fds: Vec<libc::pollfd> = std::iter::once(stop.as_raw_fd())
+        .chain(devices.sources.iter().map(|s| s.fd.as_ref().map_or(-1, |f| f.as_raw_fd())))
         .chain(devices.pen.as_ref().map(|p| p.device.fd.as_ref().map_or(-1, |f| f.as_raw_fd())))
         .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
         .collect();
@@ -660,22 +713,26 @@ fn reader_main(mut devices: Devices, running: std::sync::Arc<AtomicBool>) {
     let mut raw = [evdev::InputEvent::default(); 64];
     let mut batch = [Event::default(); 64];
     let hz = crate::cpu::guest_timebase_hz(crate::hostcalls::info().timebase_hz);
-    while running.load(Ordering::Acquire) {
+    loop {
         // A pen frame held by the coalescing (pen.rs) is sent when its time comes, even if the pen sends nothing more.
-        let mut timeout = 500;
+        let mut timeout = -1;
         if let Some(due) = devices.pen.as_ref().map(|p| p.due()).filter(|&d| d != 0) {
             let left = due - monotonic_ns();
             timeout = if left <= 0 { 0 } else { ((left + 999_999) / 1_000_000) as i32 };
         }
-        // SAFETY: polls our array of pollfds.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        match poll_input(&mut fds, timeout) {
+            Ok(PollInput::Stop) => break,
+            Ok(PollInput::Continue) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                xh_core::loge!("input: poll failed: {err}; reader stopped");
+                break;
+            }
+        }
         if let Some(p) = devices.pen.as_mut() {
             p.tick(monotonic_ns());
         }
-        if ready <= 0 {
-            continue;
-        }
-        for (i, p) in fds.iter().enumerate() {
+        for (i, p) in fds[1..].iter().enumerate() {
             if p.revents & libc::POLLIN == 0 {
                 continue;
             }
@@ -838,13 +895,16 @@ pub fn start(
         logi!("input: no touchscreen or key device under /dev/input");
         return Ok(());
     }
-    let running = std::sync::Arc::new(AtomicBool::new(true));
-    let r = running.clone();
+    let stop = Arc::new(stop_event().map_err(|err| {
+        xh_core::loge!("input: could not create shutdown eventfd: {err}");
+        Failed
+    })?);
+    let reader_stop = Arc::clone(&stop);
     let thread = std::thread::Builder::new()
         .name("xh-input".into())
-        .spawn(move || reader_main(devices, r))
+        .spawn(move || reader_main(devices, reader_stop))
         .map_err(|_| Failed)?;
-    *READER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Reader { running, thread });
+    *READER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Reader { stop, thread });
     Ok(())
 }
 
@@ -855,7 +915,9 @@ pub fn stop() {
         // Before the join: a reader that does not come back (blocked in a guest device's lock, docs/booter.md 2.9c)
         // must not keep the touchscreen from One UI until the stop path's limit. It still holds the descriptor.
         release_exclusive();
-        r.running.store(false, Ordering::Release);
+        if let Err(err) = signal_stop(&r.stop) {
+            xh_core::loge!("input: could not signal shutdown: {err}");
+        }
         let _ = r.thread.join();
     }
 }

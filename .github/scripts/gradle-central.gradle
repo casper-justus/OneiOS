@@ -1,0 +1,36 @@
+// APK CI uses this for both the guest build and the host tests.
+beforeSettings { settings ->
+    // Skip the Kotlin JVM marker POM. Keep the version from the app catalog.
+    settings.pluginManagement.resolutionStrategy.eachPlugin { details ->
+        def plugin = details.requested
+        if (plugin.id.id == 'org.jetbrains.kotlin.jvm' && plugin.version) {
+            details.useModule("org.jetbrains.kotlin:kotlin-gradle-plugin:${plugin.version}")
+        }
+    }
+
+    [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repos ->
+        // A transport failure can end resolution before Gradle tries a later
+        // mirror. Register the mirror before OneOS declares its repositories.
+        repos.maven {
+            name = 'CentralGoogleMirror'
+            url = 'https://maven-central.storage-download.googleapis.com/maven2/'
+            content {
+                // Keep Android plugins and libraries on Google Maven.
+                excludeGroupByRegex('com[.]android([.].*)?')
+                excludeGroupByRegex('androidx[.].*')
+                excludeGroupByRegex('com[.]google[.]android[.].*')
+                excludeGroup('com.google.testing.platform')
+            }
+        }
+
+        // A private package miss must never hit Central (or block on it).
+        repos.all { repo ->
+            if (repo.name in ['CentralGoogleMirror', 'Google', 'MavenRepo']) {
+                repo.content {
+                    excludeGroup('io.github.tribalfs')
+                    excludeGroupByRegex('sesl[.].*')
+                }
+            }
+        }
+    }
+}

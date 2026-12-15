@@ -58,20 +58,20 @@ impl<'a> Yuv<'a> {
     }
 }
 
-/// Into `dst` as NV12 with rows `dst_stride` apart (`cam_yuv_to_nv12`). The padding of a wider stride is not written.
-pub fn yuv_to_nv12(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize) {
-    let (w, h) = (src.width, src.height);
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    for row in 0..h {
+fn copy_y_rows(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize, start_row: usize, row_count: usize) {
+    let w = src.width;
+    for local in 0..row_count {
+        let row = start_row + local;
         let from = &src.y[row * src.y_stride..][..w];
-        dst[row * dst_stride..][..w].copy_from_slice(from);
+        dst[local * dst_stride..][..w].copy_from_slice(from);
     }
-    let out = &mut dst[dst_stride * h..];
-    // Interleaved CbCr already (the usual gralloc layout): whole rows. The last sample of the last row of such a
-    // plane may be one byte short of 2*cw, so that row is copied by samples.
-    let nv12 = src.c_step == 2 && std::ptr::eq(src.cr.as_ptr(), src.cb.as_ptr().wrapping_add(1));
-    for row in 0..ch {
-        let line = &mut out[row * dst_stride..][..cw * 2];
+}
+
+fn copy_uv_rows(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize, start_row: usize, row_count: usize, nv12: bool) {
+    let (cw, ch) = (src.width.div_ceil(2), src.height.div_ceil(2));
+    for local in 0..row_count {
+        let row = start_row + local;
+        let line = &mut dst[local * dst_stride..][..cw * 2];
         let at = row * src.c_stride;
         if nv12 && row + 1 < ch {
             line.copy_from_slice(&src.cb[at..at + cw * 2]);
@@ -83,6 +83,48 @@ pub fn yuv_to_nv12(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize) {
             pair[1] = cr[x * src.c_step];
         }
     }
+}
+
+/// Into `dst` as NV12 with rows `dst_stride` apart (`cam_yuv_to_nv12`). The padding of a wider stride is not written.
+/// Splits full frames (`height >= 64`) across parallel CPU row strips (never single-threaded on the camera hot path).
+pub fn yuv_to_nv12(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize) {
+    let (w, h) = (src.width, src.height);
+    let ch = h.div_ceil(2);
+    if w == 0 || h == 0 {
+        return;
+    }
+    // Interleaved CbCr already (the usual gralloc layout): whole rows. The last sample of the last row of such a
+    // plane may be one byte short of 2*cw, so that row is copied by samples.
+    let nv12 = src.c_step == 2 && std::ptr::eq(src.cr.as_ptr(), src.cb.as_ptr().wrapping_add(1));
+    let (dst_y, dst_uv) = dst.split_at_mut(dst_stride * h);
+    let workers = if h >= 64 && ch >= 32 {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 4).min(ch)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        copy_y_rows(src, dst_y, dst_stride, 0, h);
+        copy_uv_rows(src, dst_uv, dst_stride, 0, ch, nv12);
+        return;
+    }
+    let uv_rows_per = ch.div_ceil(workers);
+    let y_chunk_bytes = uv_rows_per * 2 * dst_stride;
+    let uv_chunk_bytes = uv_rows_per * dst_stride;
+    let dst_uv_used = &mut dst_uv[..ch * dst_stride];
+    std::thread::scope(|scope| {
+        for (idx, (y_strip, uv_strip)) in
+            dst_y.chunks_mut(y_chunk_bytes).zip(dst_uv_used.chunks_mut(uv_chunk_bytes)).enumerate()
+        {
+            let start_uv = idx * uv_rows_per;
+            let uv_count = (ch - start_uv).min(uv_rows_per);
+            let start_y = start_uv * 2;
+            let y_count = (h - start_y).min(uv_rows_per * 2);
+            scope.spawn(move || {
+                copy_y_rows(src, y_strip, dst_stride, start_y, y_count);
+                copy_uv_rows(src, uv_strip, dst_stride, start_uv, uv_count, nv12);
+            });
+        }
+    });
 }
 
 fn clamp8(v: i32) -> u8 {
@@ -365,5 +407,62 @@ mod tests {
         assert_eq!(png_write("/nonexistent-dir/x.png", &rgb, W, H).unwrap_err().raw_os_error(), Some(libc::ENOENT));
         assert_eq!(png_write(path, &rgb, 0, H).unwrap_err().raw_os_error(), Some(libc::EINVAL));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn to_nv12_parallel_strips_match_planar_and_interleaved() {
+        const W: usize = 128;
+        const H: usize = 96;
+        const YS: usize = 144;
+        const CS: usize = 80;
+        let mut y = vec![0xeeu8; YS * H];
+        let mut cb = vec![0xeeu8; CS * (H / 2)];
+        let mut cr = vec![0xeeu8; CS * (H / 2)];
+        for r in 0..H {
+            for x in 0..W {
+                y[r * YS + x] = ((r * 5 + x * 3) & 0xff) as u8;
+            }
+        }
+        for r in 0..H / 2 {
+            for x in 0..W / 2 {
+                cb[r * CS + x] = ((r * 7 + x) & 0xff) as u8;
+                cr[r * CS + x] = (255u8).wrapping_sub(((r + x * 5) & 0xff) as u8);
+            }
+        }
+        let planar = Yuv { y: &y, cb: &cb, cr: &cr, y_stride: YS, c_stride: CS, c_step: 1, width: W, height: H };
+        let mut out = vec![0u8; W * H * 3 / 2];
+        yuv_to_nv12(&planar, &mut out, W);
+        for r in 0..H {
+            for x in 0..W {
+                assert_eq!(out[r * W + x], y[r * YS + x]);
+            }
+        }
+        for r in 0..H / 2 {
+            for x in 0..W / 2 {
+                assert_eq!(out[W * H + r * W + 2 * x], cb[r * CS + x]);
+                assert_eq!(out[W * H + r * W + 2 * x + 1], cr[r * CS + x]);
+            }
+        }
+        // Interleaved NV12 source through parallel strip path.
+        let mut semi = vec![0u8; (W + 16) * (H / 2)];
+        for r in 0..H / 2 {
+            for x in 0..W / 2 {
+                semi[r * (W + 16) + 2 * x] = cb[r * CS + x];
+                semi[r * (W + 16) + 2 * x + 1] = cr[r * CS + x];
+            }
+        }
+        let nv12_src = Yuv {
+            y: &y,
+            cb: &semi[..semi.len() - 1],
+            cr: &semi[1..],
+            y_stride: YS,
+            c_stride: W + 16,
+            c_step: 2,
+            width: W,
+            height: H,
+        };
+        let mut out2 = vec![0u8; W * H * 3 / 2];
+        yuv_to_nv12(&nv12_src, &mut out2, W);
+        assert_eq!(out, out2);
     }
 }

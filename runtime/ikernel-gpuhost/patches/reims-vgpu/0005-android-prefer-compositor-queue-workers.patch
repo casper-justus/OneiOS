@@ -1,0 +1,31 @@
+From: OneiOS maintainers <oneios@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Android: prefer ready compositor queue work under CFS
+
+The native host annotates command queues it owns with private priority values. Bias their
+ready command decoding and submission before wallpaper queues contend for the shared render
+queue. Preserve per-queue order and all Reims and Vulkan dependency tracking.
+
+---
+diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
+--- a/crates/reims-vgpu-graphics/src/device.rs
++++ b/crates/reims-vgpu-graphics/src/device.rs
+@@ -5430,6 +5430,18 @@
+             .name(format!("reims-vgpu.graphics-queue-{:#x}", q.obj_id))
+             .spawn(move || {
+                 crate::threads::started();
++                #[cfg(target_os = "android")]
++                {
++                    let nice = match service.create.priority {
++                        0x4f49_0001 => -8,
++                        0x4f49_0002 => 4,
++                        _ => 0,
++                    };
++                    if nice != 0 {
++                        // SAFETY: who=0 changes the niceness of this Linux thread only.
++                        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
++                    }
++                }
+                 me.queue_service(&service);
+             });
+         if started.is_err() {

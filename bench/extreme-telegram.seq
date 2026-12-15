@@ -1,0 +1,26 @@
+# EXTREME: Telegram (start on the chat list at its true top, All tab): list flicked hard, Saved Messages (y 50, your
+# own chat; never a bot or channel: a tap that lands inside one when the back swipe misses could press its buttons)
+# opened, flicked and left with the edge swipe back to back, tabs hopped (never Settings); nothing typed or sent.
+repeat 10
+swipe 50 85 50 25 70 5; wait 30     # the list flicked down
+end
+repeat 10
+swipe 50 25 50 85 70 5; wait 30     # and back to the top
+end
+wait 300
+repeat 5
+tap 50 50; wait 200                 # Saved Messages (your own chat: a stray tap there can send nothing)
+swipe 50 30 50 82 70 5; wait 30
+swipe 50 30 50 82 70 5; wait 30
+swipe 50 82 50 30 70 5; wait 30
+swipe 0.5 50 80 50 90 5; wait 120   # back
+tap 50 50; wait 200                 # Saved Messages
+swipe 50 30 50 82 70 5; wait 30
+swipe 50 82 50 30 70 5; wait 30
+swipe 0.5 50 80 50 90 5; wait 120   # back
+end
+repeat 3
+tap 16.7 95.5; wait 120             # Contacts
+tap 39 95.5; wait 120               # Calls
+tap 60.6 95.5; wait 120             # Chats
+end

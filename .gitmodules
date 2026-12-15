@@ -2,3 +2,8 @@
 	path = app
 	url = https://github.com/akshaynexus/OneOS
 	branch = oneios
+
+[submodule "external/ikernel-oneios"]
+	path = external/ikernel-oneios
+	url = https://github.com/akshaynexus/ikernel-oneios.git
+	update = none

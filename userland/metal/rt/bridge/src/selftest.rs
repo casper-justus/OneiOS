@@ -257,7 +257,7 @@ pub fn run_all(run_: &mut NmbSelftest, mark: Mark, d: &NmbDevice, qc: &[u8]) -> 
     }
     if !qc.is_empty() {
         run.step(0x6506);
-        match crate::census::census(&d.device, &d.indices, qc) {
+        match crate::census::census(&d.device, &d.indices, qc, None) {
             Ok(c) => {
                 run.out.qc_functions = c.functions;
                 run.out.qc_kernels_ok = c.kernels_ok;

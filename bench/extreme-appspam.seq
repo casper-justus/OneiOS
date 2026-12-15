@@ -1,0 +1,28 @@
+# EXTREME: apps opened and closed as fast as possible: one app 6 times in about 2 s, then six different apps in a
+# row with no pause, then open-and-switch between recent apps along the bottom edge
+repeat 6
+tap 84.7 70.9; wait 130             # Settings
+swipe 50 99.5 50 60 90 5; wait 110
+end
+repeat 3
+tap 38.3 47.8; wait 120             # Notes
+swipe 50 99.5 50 60 90 5; wait 60
+tap 61.7 47.8; wait 120             # Clock
+swipe 50 99.5 50 60 90 5; wait 60
+tap 84.7 70.9; wait 120             # Settings
+swipe 50 99.5 50 60 90 5; wait 60
+tap 61.7 36.3; wait 120             # Photos
+swipe 50 99.5 50 60 90 5; wait 60
+tap 84.7 47.8; wait 120             # Maps
+swipe 50 99.5 50 60 90 5; wait 60
+tap 61.7 59.4; wait 120             # App Store
+swipe 50 99.5 50 60 90 5; wait 60
+end
+tap 84.7 70.9; wait 300             # Settings, then flick between the recent apps along the bottom edge
+repeat 8
+swipe 20 99.3 85 99.3 120 6; wait 60
+end
+repeat 8
+swipe 85 99.3 20 99.3 120 6; wait 60
+end
+swipe 50 99.5 50 60 90 5            # home

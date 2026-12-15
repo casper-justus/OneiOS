@@ -1,0 +1,183 @@
+# The census of the surfaces under the two-plane YCbCr images, and their frees (OneiOS zm51).
+# zm51 booted rt 0049 with ycbcr_share on and the images did not shrink: cameracaptured's
+# converted images and their textures rose together (GM cv 24/353M t 24, then cv 87/1058M t 87),
+# and nothing said whether the images were one to a surface (textures over new surfaces) or
+# several to a surface (a share key that missed), nor whether images were ever freed. Now:
+# - SharedImages keeps every image of a texture over a named surface (YcbcrSpec::surface not 0),
+#   shared or not (weak references, pruned at each keep and look-up), and
+#   Device::ycbcr_surfaces answers (the distinct surfaces under the live images, those images).
+# - Metrics::converted_images_freed (Metric::ConvertedImagesFreed): each converted image of a
+#   two-plane texture freed (its ConvertedCount dropped, the last texture over it gone), a count
+#   that only rises, so a gauge test's teardown still reads every gauge zero.
+# - YcbcrSpec::surface's doc: the consumer chooses the identity; OneiOS names the IOSurface by its
+#   ID (IOSurfaceGetID) where the frontend gives it, else by its mapped address.
+# Test: tests/swizzle_usage.rs makes a texture over a named surface: (1 surface, 1 image) while
+# it lives, (0, 0) and one more freed after it goes.
+# (OneiOS userland/metal/rt/README.md, its 0050 row; docs/gpu.md, "The surfaces under the converted images".)
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 0785931..8c48fc5 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -363,10 +363,12 @@ pub(crate) enum Metric {
+     RenderPassSplits,
+     /// [`Metrics::render_pass_barrier_splits`] (rt patch 0008).
+     RenderPassBarrierSplits,
++    /// [`Metrics::converted_images_freed`] (rt patch 0050).
++    ConvertedImagesFreed,
+ }
+ 
+ /// The number of [`Metric`]s.
+-const METRICS: usize = Metric::RenderPassBarrierSplits as usize + 1;
++const METRICS: usize = Metric::ConvertedImagesFreed as usize + 1;
+ 
+ /// Every [`Metric`], in its order: each at its own index.
+ const METRIC_ORDER: [Metric; METRICS] = [
+@@ -446,6 +448,7 @@ const METRIC_ORDER: [Metric; METRICS] = [
+     Metric::RenderingInterrupts,
+     Metric::RenderPassSplits,
+     Metric::RenderPassBarrierSplits,
++    Metric::ConvertedImagesFreed,
+ ];
+ 
+ // Each metric of the order is at its own index.
+@@ -933,6 +936,7 @@ struct Atomics {
+     rendering_interrupts: AtomicU64,
+     render_pass_splits: AtomicU64,
+     render_pass_barrier_splits: AtomicU64,
++    converted_images_freed: AtomicU64,
+     /// Each [`Part`]'s calls, at its index: their count, bytes, total and longest nanoseconds,
+     /// and those over each of [`OVER_NANOS`].
+     parts: [[AtomicU64; 7]; PARTS],
+@@ -1148,6 +1152,7 @@ impl Counters {
+             Metric::RenderingInterrupts => &a.rendering_interrupts,
+             Metric::RenderPassSplits => &a.render_pass_splits,
+             Metric::RenderPassBarrierSplits => &a.render_pass_barrier_splits,
++            Metric::ConvertedImagesFreed => &a.converted_images_freed,
+         }
+     }
+ 
+@@ -2237,6 +2242,7 @@ impl Counters {
+             rendering_interrupts: a.rendering_interrupts.load(Relaxed),
+             render_pass_splits: a.render_pass_splits.load(Relaxed),
+             render_pass_barrier_splits: a.render_pass_barrier_splits.load(Relaxed),
++            converted_images_freed: a.converted_images_freed.load(Relaxed),
+             takes: part(Part::Take),
+             take_lock_waits: part(Part::TakeLock),
+             take_makes: part(Part::TakeMake),
+@@ -3434,6 +3440,10 @@ pub struct Metrics {
+     /// OneiOS (rt patch 0008): those of [`render_pass_splits`](Self::render_pass_splits) at the
+     /// program's memory barrier or a draw's order (`RenderCommandEncoder::ordered`).
+     pub render_pass_barrier_splits: u64,
++    /// OneiOS (rt patch 0050): the two-plane YCbCr textures' converted images freed (their last
++    /// texture gone): against [`Gauges::converted_images`], whether the images come and go with
++    /// their textures or stay.
++    pub converted_images_freed: u64,
+     /// Takes from the pool on the consumer's threads, each whole: a block of
+     /// [`Device::take_block`](crate::Device::take_block) and a texture block, carved from a free
+     /// range or from an allocation the take made ([`take_makes`](Self::take_makes)); their bytes
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 21210fa..96f3292 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1186,6 +1186,15 @@ impl Device {
+         self.shared.core.counters.clone()
+     }
+ 
++    /// No Metal counterpart (OneiOS, rt patch 0050): the surfaces under the live converted images
++    /// of two-plane YCbCr textures (`YcbcrSpec::surface`, each once), and those images: one
++    /// image to a surface, the most the textures can share; an image of its own for each
++    /// texture over a surface where they do not share. Images of textures with no surface named
++    /// are not among them.
++    pub fn ycbcr_surfaces(&self) -> (u64, u64) {
++        self.shared.core.ycbcr.shared.census()
++    }
++
+     /// What lost the device: the Vulkan call and result of its first loss, a call of the
+     /// runtime's or one the consumer reported ([`Device::report_loss`]), None while it is not
+     /// lost. Metal's counterpart is the code and description of `MTLCommandBuffer.error`
+diff --git a/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs b/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs
+index 373aaba..1338b94 100644
+--- a/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs
++++ b/crates/metal2vulkan-runtime/src/tests/swizzle_usage.rs
+@@ -136,6 +136,19 @@ mod on_device {
+             };
+             (buffer.new_ycbcr_texture(&ycbcr, Some(6), spec))
+                 .unwrap_or_else(|error| panic!("{name}: a swizzled YCbCr texture: {error}"));
++            // A surface named (rt patch 0050): its image is in the census of the surfaces under
++            // the images while it lives, and counted freed once its texture goes.
++            assert_eq!(device.ycbcr_surfaces(), (0, 0), "{name}: no surface named yet");
++            let freed = device.counters().metrics().converted_images_freed;
++            let named = YcbcrSpec { surface: 7, ..spec };
++            let texture = (buffer.new_ycbcr_texture(&ycbcr, Some(7), named))
++                .unwrap_or_else(|error| panic!("{name}: a YCbCr texture over a surface: {error}"));
++            assert_eq!(device.ycbcr_surfaces(), (1, 1), "{name}: one surface, one image");
++            drop(texture);
++            crate::tests::command::on_device::within("the image's free", || {
++                device.counters().metrics().converted_images_freed == freed + 1
++            });
++            assert_eq!(device.ycbcr_surfaces(), (0, 0), "{name}: the image freed");
+             println!("{name}: swizzled unknown-usage, XR and YCbCr textures made");
+         });
+     }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index ba5fcdd..a52ae34 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -648,6 +648,7 @@ impl ConvertedCount {
+ impl Drop for ConvertedCount {
+     fn drop(&mut self) {
+         self.core.counters.fall(Gauge::ConvertedImages);
++        self.core.counters.count(Metric::ConvertedImagesFreed);
+         self.core
+             .counters
+             .fall_by(Gauge::ConvertedImageBytes, self.bytes);
+@@ -6613,7 +6614,9 @@ impl Buffer {
+                 let image = self.new_ycbcr_image(&backing_d, &shape, &plan)?;
+                 // The textures gauge counts images: the reaper's free of one lowers it.
+                 core.counters.rise(Gauge::Textures);
+-                if share {
++                // Kept for the census of the surfaces under the images
++                // (`Device::ycbcr_surfaces`) whether or not textures share them.
++                if spec.surface != 0 {
+                     core.ycbcr.shared.keep(spec, backing_d, &image);
+                 }
+                 image
+diff --git a/crates/metal2vulkan-runtime/src/ycbcr.rs b/crates/metal2vulkan-runtime/src/ycbcr.rs
+index a7b3b87..be8dda1 100644
+--- a/crates/metal2vulkan-runtime/src/ycbcr.rs
++++ b/crates/metal2vulkan-runtime/src/ycbcr.rs
+@@ -52,9 +52,10 @@ pub struct YcbcrSpec {
+     pub chroma_bytes_per_row: u64,
+     /// IOSurface OSType fourcc (big-endian ASCII, e.g. `0x34323076` for `'420v'`).
+     pub fourcc: u32,
+-    /// The surface's identity in this process, the address its bytes are mapped at, or 0 where the
+-    /// consumer has none: textures over one surface (not 0) with the same planes, format and usage
+-    /// share one image ([`SharedImages`]).
++    /// The surface's identity in this process, or 0 where the consumer has none: textures over
++    /// one surface (not 0) with the same planes, format and usage share one image
++    /// ([`SharedImages`]). The consumer's to choose: OneiOS names the IOSurface by its ID
++    /// (`IOSurfaceGetID`, rt patch 0050), else by the address its bytes are mapped at.
+     pub surface: u64,
+ }
+ 
+@@ -294,7 +295,19 @@ impl SharedImages {
+ 
+     /// Keeps `image` for the next texture over `spec`'s surface with `descriptor`.
+     pub(crate) fn keep(&self, spec: YcbcrSpec, descriptor: TextureDescriptor, image: &Arc<Image>) {
+-        lock(&self.images).push((spec, descriptor, Arc::downgrade(image)));
++        let mut images = lock(&self.images);
++        images.retain(|(_, _, image)| image.strong_count() > 0);
++        images.push((spec, descriptor, Arc::downgrade(image)));
++    }
++
++    /// The surfaces (`YcbcrSpec::surface`) under the live images, each once, and those images.
++    pub(crate) fn census(&self) -> (u64, u64) {
++        let mut images = lock(&self.images);
++        images.retain(|(_, _, image)| image.strong_count() > 0);
++        let mut surfaces: Vec<u64> = images.iter().map(|(spec, _, _)| spec.surface).collect();
++        surfaces.sort_unstable();
++        surfaces.dedup();
++        (surfaces.len() as u64, images.len() as u64)
+     }
+ }
+ 

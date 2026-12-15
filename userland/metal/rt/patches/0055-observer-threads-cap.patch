@@ -1,0 +1,187 @@
+# An observing kernel's state answers at most a cap of threads a threadgroup (OneiOS zm70).
+# Metal's maxTotalThreadsPerThreadgroup of a compute state was the translator's answer: the
+# device's maxComputeWorkGroupInvocations under Metal's 1024. Turnip reports 1024, and its
+# compiler, ir3, runs a workgroup barrier only where all the waves of a workgroup are live at
+# once, which the shader's branch stack bounds: on the Adreno 830 a workgroup of N threads needs
+# 2 * ceil(N / 128) waves and a shader of branch stack 34-64 runs 15-8, so 512 threads always
+# compile and 513-1024 not for a kernel of deep branches. A kernel that observes its threadgroups
+# runs at the size its dispatch gives, so a client that sized its threadgroups by the state's
+# answer (1024) sent ir3 a shader it cannot run, and ir3 ended the process: zm70, cameracaptured
+# about 1 s into the photo fusion's compute kernels, every photograph (the Mesa patch
+# ir3-cs-barrier-waves-refuse.patch now fails that pipeline instead).
+#
+# DeviceOptions::observer_threads_cap (0, the default: no cap) bounds what the state of an
+# observing kernel (Form::Sized) answers where its descriptor requires no size, and the size of
+# the pipeline such a state makes ahead of its dispatches for a declared bound. A dispatch of a
+# larger threadgroup, within the translator's answer, is taken as before: the cap changes what a
+# client that asks is told. A kernel that does not observe its threadgroups runs in the runtime's
+# own workgroups and answers as before.
+#
+# Test (a device): every_device_answers_an_observing_kernel_s_threads_under_the_cap.
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 79e230d..a97c032 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -421,6 +421,8 @@ pub(crate) struct Core {
+     pub(crate) surface_copies_kept: bool,
+     /// [`DeviceOptions::fence_waiter`] (rt patch 0054).
+     pub(crate) fence_waiter: bool,
++    /// [`DeviceOptions::observer_threads_cap`] (rt patch 0055).
++    pub(crate) observer_threads_cap: u32,
+     /// The compiled kernels by content, which every compute pipeline state of a content shares.
+     pub(crate) kernels: KernelMap,
+     /// The runtime's own kernels made so far (`crate::own`).
+@@ -572,6 +574,18 @@ pub struct DeviceOptions {
+     /// completion thread waits on the progress, event and wake semaphores together, as before
+     /// the patch ([`Metrics::completion_waits_many`](crate::Metrics::completion_waits_many)).
+     pub fence_waiter: bool,
++    /// OneiOS (rt patch 0055): the most threads an observing kernel's state answers as its
++    /// `maxTotalThreadsPerThreadgroup` (`ComputePipelineState::max_total_threads_per_threadgroup`)
++    /// where neither its descriptor nor its function sets a size, and the threads of the pipeline
++    /// such a state makes ahead of its dispatches. 0, the default: the translator's answer, the
++    /// device's `maxComputeWorkGroupInvocations` under Metal's 1024. For a driver whose compiler
++    /// cannot run every shader at the limit it reports: Turnip's ir3 runs a workgroup barrier only
++    /// where all the waves of a workgroup are live at once, which the shader's branch stack
++    /// bounds (512 threads on an Adreno 830 for the deepest, 1024 reported), and ended the
++    /// process for a kernel past it (zm70: cameracaptured in the photo fusion). A dispatch of a
++    /// larger threadgroup is still taken up to the translator's answer, as before: the cap
++    /// changes what a client that asks is told, not what one that does not ask may do.
++    pub observer_threads_cap: u32,
+     /// OneiOS (rt patch 0051): a texture placed in a Shared heap is refused (`Gap::HeapTexture`),
+     /// as before the patch. False, the default: it lies in the heap's Shared block where the
+     /// image takes that memory type (`Device::new_heap_texture`). The off switch of the patch.
+@@ -1063,6 +1077,7 @@ impl Device {
+             shared_heap_textures_refused: options.shared_heap_textures_refused,
+             surface_copies_kept: options.surface_copies_kept,
+             fence_waiter: options.fence_waiter,
++            observer_threads_cap: options.observer_threads_cap,
+             kernels: KernelMap::new(),
+             own: crate::own::OwnKernels::default(),
+             ycbcr: crate::ycbcr::YcbcrPipeline::default(),
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index bdad6c5..c26e51c 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -223,6 +223,10 @@ struct Answers {
+     imageblock: Option<bool>,
+     /// `requiredThreadsPerThreadgroup`: the descriptor's, zeros where it set none.
+     required_threads_per_threadgroup: [u32; 3],
++    /// OneiOS (rt patch 0055): the most threads the state answers and makes its main pipeline
++    /// at (`DeviceOptions::observer_threads_cap`), for an observing kernel whose descriptor
++    /// requires no size; 0 for no cap.
++    threads_cap: u32,
+ }
+ 
+ impl Answers {
+@@ -233,6 +237,7 @@ impl Answers {
+             thread_execution_width: pipeline.metal_info.thread_execution_width,
+             imageblock,
+             required_threads_per_threadgroup: [0; 3],
++            threads_cap: 0,
+         }
+     }
+ }
+@@ -1359,8 +1364,10 @@ impl Compiled {
+             (None, false) => Form::Tiled,
+             (None, true) => Form::Square,
+         };
++        let capped = matches!(form, Form::Sized { .. }) && required.is_none();
+         let answers = Answers {
+             required_threads_per_threadgroup: required.unwrap_or([0; 3]),
++            threads_cap: if capped { core.observer_threads_cap } else { 0 },
+             ..answers
+         };
+         let mut compiled = Compiled::new(core, whole, form, emulated, (notes, answers));
+@@ -1417,6 +1424,17 @@ impl Compiled {
+             .filter(|key| key.module == Module::Partial)
+     }
+ 
++    /// `maxTotalThreadsPerThreadgroup` as the state answers it: the whole module's, under the
++    /// device's cap for an observing kernel (`DeviceOptions::observer_threads_cap`, rt patch
++    /// 0055).
++    fn answered_threads(&self) -> u32 {
++        let max = self.whole.interface.max_total_threads;
++        match self.answers.threads_cap {
++            0 => max,
++            cap => max.min(cap),
++        }
++    }
++
+     /// The size an observing kernel's state gives its dispatches: the descriptor's
+     /// `requiredThreadsPerThreadgroup`, or `[N, 1, 1]` where the state declares a bound of
+     /// threads ([`Compiled::main_key`]); none for another form.
+@@ -1427,7 +1445,7 @@ impl Compiled {
+         let interface = &self.whole.interface;
+         let declared = descriptor.max_total_threads_per_threadgroup.is_some()
+             || interface.metal_max_total_threads < METAL_MAX_THREADS;
+-        let bound = declared.then_some([interface.max_total_threads, 1, 1]);
++        let bound = declared.then_some([self.answered_threads(), 1, 1]);
+         descriptor.required_threads_per_threadgroup.or(bound)
+     }
+ 
+@@ -2335,8 +2353,11 @@ impl ComputePipelineState {
+     /// limit or less where the device holds fewer threads in a workgroup; for a descriptor with
+     /// `requiredThreadsPerThreadgroup`, that size's threads, as Metal answers. A dispatch of
+     /// another size within it runs at the size it gives, where Metal's validation stops it.
++    ///
++    /// OneiOS (rt patch 0055): under `DeviceOptions::observer_threads_cap` for an observing
++    /// kernel whose descriptor requires no size.
+     pub fn max_total_threads_per_threadgroup(&self) -> u32 {
+-        self.inner.compiled.whole.interface.max_total_threads
++        self.inner.compiled.answered_threads()
+     }
+ 
+     /// `staticThreadgroupMemoryLength`: the bytes of the kernel's statically sized threadgroup
+diff --git a/crates/metal2vulkan-runtime/src/tests/translate.rs b/crates/metal2vulkan-runtime/src/tests/translate.rs
+index 3d8b8b2..ebd71ea 100644
+--- a/crates/metal2vulkan-runtime/src/tests/translate.rs
++++ b/crates/metal2vulkan-runtime/src/tests/translate.rs
+@@ -4423,6 +4423,48 @@ define void @nil_read_kernel(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %t
+         });
+     }
+ 
++    /// rt 0055 (`DeviceOptions::observer_threads_cap`): an observing kernel's state answers at
++    /// most the cap as its `maxTotalThreadsPerThreadgroup`, with or without a bound the function
++    /// declares, and a dispatch of a larger threadgroup, within the translator's answer, is still
++    /// taken and runs each of its threads once: the cap bounds what a client that asks is told.
++    #[test]
++    fn every_device_answers_an_observing_kernel_s_threads_under_the_cap() {
++        let (Some(bounded), Some(plain)) = (
++            descriptor_of("compute_thread_limit", "compute_thread_limit_64"),
++            descriptor_of("compute_thread_limit", "compute_thread_limit_plain"),
++        ) else {
++            return;
++        };
++        let options = || crate::DeviceOptions {
++            observer_threads_cap: 16,
++            ..crate::DeviceOptions::default()
++        };
++        crate::tests::command::on_device::each_device_with("compute_threads_cap", options, |name, _, device| {
++            let unbounded = state(name, &device, &plain);
++            assert_eq!(unbounded.max_total_threads_per_threadgroup(), 16, "{name}");
++            let state = state(name, &device, &bounded);
++            assert_eq!(state.max_total_threads_per_threadgroup(), 16, "{name}");
++            let queue = device.new_command_queue(4).expect("a queue");
++            for state in [&unbounded, &state] {
++                let mut buffers = Buffers::new(&device, 4096);
++                let out = buffers.buffer(16);
++                write(&out, 0, &le_bytes(&[0; 4]));
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                let mut encoder = command_buffer
++                    .compute_command_encoder(DispatchType::Serial)
++                    .expect("an encoder");
++                encoder.set_compute_pipeline_state(state).expect("a state");
++                encoder.set_buffer(Some(&out), 0, 0).expect("a buffer");
++                (encoder.dispatch_threads([128, 1, 1], [64, 1, 1]))
++                    .unwrap_or_else(|error| panic!("{name}: 64 threads past the cap: {error}"));
++                encoder.end_encoding();
++                command_buffer.commit().expect("a commit");
++                finished(name, &command_buffer);
++            }
++            println!("{name}: an observing kernel answers 16 threads under the cap and runs 64");
++        });
++    }
++
+     /// `compute_thread_limit_64` declares `[[max_total_threads_per_threadgroup(64)]]` and observes
+     /// its threadgroups, with no required size: its state makes the pipelines a whole and a
+     /// ragged grid run at 64 x 1 x 1, the plain module's and the partial-threadgroups variant's,

@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 11 Dec 2026 02:08:38 +0000
+Subject: [PATCH] With rasterization order, only the first in-place read pays a barrier
+
+Adapted from tiann/iDroid 4bab87218827e9e350e56895a2470362c061c0e1
+gpu/patches/metal2vulkan/0014-With-rasterization-order-only-the-first-in-place-rea.patch
+---
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 3798b407e2689bd433535581de82b8b98f6449dc..158208aeb53e2d5311a1d4329480611164b79fad 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1069,6 +1069,8 @@ pub struct RenderCommandEncoder {
+     /// feedback loop at its fragments' own pixels, records one by-region barrier inside the
+     /// rendering first ([`pixel_ordered`](Self::pixel_ordered)).
+     pixel_owed: bool,
++    /// The load needs an explicit barrier before the first input read of each rendering.
++    in_place_first_pending: bool,
+     /// The pass's set 3, the input attachments, written at its first draw that reads in place.
+     inputs: Option<vk::DescriptorSet>,
+     /// Set 3 is bound in the pass's command buffer, and no bind since may have left it unbound.
+@@ -1180,6 +1182,7 @@ impl CommandBuffer {
+                     shadow_slots: Vec::new(),
+                     in_place: InPlace::default(),
+                     pixel_owed: false,
++                    in_place_first_pending: true,
+                     inputs: None,
+                     inputs_bound: false,
+                     facts: Facts::default(),
+@@ -3102,7 +3105,13 @@ impl RenderCommandEncoder {
+     ///
+     /// Err: as [`pixel_ordered`](Self::pixel_ordered).
+     fn in_place_ordered(&mut self) -> Result<(), Error> {
+-        self.pixel_ordered(vk::AccessFlags2::INPUT_ATTACHMENT_READ)?;
++        // Rasterization order covers subsequent input reads. Retain the first barrier
++        // after the load, including when rendering restarts after an interruption.
++        if self.in_place_first_pending || !self.core.raster_order {
++            self.pixel_owed |= self.in_place_first_pending;
++            self.pixel_ordered(vk::AccessFlags2::INPUT_ATTACHMENT_READ)?;
++            self.in_place_first_pending = false;
++        }
+         self.building().count(Metric::AttachmentInPlaceReads);
+         Ok(())
+     }
+@@ -4605,12 +4614,19 @@ impl RenderCommandEncoder {
+                 self.overs_after(commands);
+             }
+         }
++        // The first input-attachment barrier belongs to the subpass, after the load.
++        self.rendering();
++        if self.in_place.reads() {
++            if self.core.tile_image_color_read {
++                // A coherent tile-image read is already ordered after earlier colour writes.
++                self.building().count(Metric::AttachmentInPlaceReads);
++            } else {
++                self.in_place_ordered();
++            }
++        }
+         if inputs {
+             self.inputs_written()?;
+         }
+-        // The rendering begins at the encoder's first draw, after what that draw records outside
+-        // it first.
+-        self.rendering();
+         // The draw writes the pass's attachments, where it rasterizes: an execution's commands
+         // may each set a pipeline of their own.
+         if !discards || commands {
+@@ -6095,6 +6111,7 @@ impl RenderCommandEncoder {
+         // barriers of its own.
+         unsafe { self.pass.begin(&core.device, self.command, true) };
+         self.wrote = false;
++        self.in_place_first_pending = true;
+         recorded
+     }
+
+--
+OneiOS

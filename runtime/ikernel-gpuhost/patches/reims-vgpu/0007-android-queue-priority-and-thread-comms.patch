@@ -1,0 +1,412 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS maintainers <oneios@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:31:36 +0530
+Subject: [PATCH] Android: wire queue priorities, 1-part poster pacing, and
+ distinct thread comms
+
+Wire OneiOS's Android native host queue priority tags through reims-vgpu
+and eliminate the Linux 15-byte comm collision between hot compositor
+threads and the background shader compile pool:
+
+- Route RGFX_QUEUE_UNSHARED and compositor (0x4f49_0001) queues through
+  new_command_queue_unshared -> rt::QueuePriority::High, and poster /
+  background queues (0x4f49_0002 / 0x4f49_0003) through
+  new_command_queue_background -> rt::QueuePriority::Background.
+- Allow QueueRate::poster() to pace at min_out = 1 part ahead so
+  multi-encoder wallpaper walks yield between parts once > 8 ms ahead.
+- Set <= 15-byte Android PR_SET_NAME comms (rgfx-ctrl, rgfx-vbl,
+  rgfx-ring0, rgfx-q-ui, rgfx-lane-ui, rgfx-q-bg, rgfx-lane-bg,
+  rgfx-q-app, rgfx-lane-app) and CFS nice values without altering Rust
+  thread names or the reims-vgpu.grap shader compile pool.
+---
+ crates/reims-vgpu-graphics/src/device.rs      | 24 ++++----
+ crates/reims-vgpu-graphics/src/threads.rs     | 33 +++++++++++
+ .../src/core/platform/device.rs               |  6 ++
+ .../src/rt_platform/device.rs                 | 38 +++++++++++--
+ crates/reims-vgpu/src/graphics/decode/lane.rs | 37 ++++++++++++-
+ crates/reims-vgpu/src/graphics/decode/mod.rs  | 14 ++++-
+ .../reims-vgpu/src/graphics/decode/split.rs   | 55 +++++++++++++++++--
+ 7 files changed, 184 insertions(+), 23 deletions(-)
+
+diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
+index 6ca08c3..1ed77da 100644
+--- a/crates/reims-vgpu-graphics/src/device.rs
++++ b/crates/reims-vgpu-graphics/src/device.rs
+@@ -2236,6 +2236,8 @@ impl Device {
+             .name("reims-vgpu.graphics-control".to_owned())
+             .spawn(move || {
+                 crate::threads::started();
++                #[cfg(target_os = "android")]
++                crate::threads::android_name_thread(c"rgfx-ctrl", -8);
+                 control.control_thread();
+             })
+             .ok()?;
+@@ -2247,6 +2249,8 @@ impl Device {
+             };
+             let started = std::thread::Builder::new().name(name).spawn(move || {
+                 crate::threads::started();
++                #[cfg(target_os = "android")]
++                crate::threads::android_name_thread(c"rgfx-vbl", -8);
+                 refresh.refresh_thread(display);
+             });
+             if started.is_err() {
+@@ -3470,7 +3474,11 @@ impl Shared {
+             let service = Arc::clone(&queue);
+             std::thread::Builder::new()
+                 .name(format!("reims-vgpu.graphics-queue-{:#x}", q.obj_id))
+-                .spawn(move || me.queue_service_restored(&service))
++                .spawn(move || {
++                    #[cfg(target_os = "android")]
++                    crate::threads::android_queue_thread(service.create.priority, false);
++                    me.queue_service_restored(&service)
++                })
+                 .map_err(|_| "failed to spawn restored queue thread")?;
+             self.route(&queue);
+             self.host.queue_made(&self.queue_poster(&queue));
+@@ -4616,6 +4624,8 @@ impl Shared {
+             .name(lanes::thread_name(index))
+             .spawn(move || {
+                 crate::threads::started();
++                #[cfg(target_os = "android")]
++                crate::threads::android_name_thread(c"rgfx-ring0", -6);
+                 serve_ring0(&lanes, &shared, index, key);
+             });
+         if let Err(e) = started {
+@@ -5431,17 +5441,7 @@ impl Shared {
+             .spawn(move || {
+                 crate::threads::started();
+                 #[cfg(target_os = "android")]
+-                {
+-                    let nice = match service.create.priority {
+-                        0x4f49_0001 => -8,
+-                        0x4f49_0002 => 4,
+-                        _ => 0,
+-                    };
+-                    if nice != 0 {
+-                        // SAFETY: who=0 changes the niceness of this Linux thread only.
+-                        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
+-                    }
+-                }
++                crate::threads::android_queue_thread(service.create.priority, false);
+                 me.queue_service(&service);
+             });
+         if started.is_err() {
+diff --git a/crates/reims-vgpu-graphics/src/threads.rs b/crates/reims-vgpu-graphics/src/threads.rs
+index 83e13cd..0e9f712 100644
+--- a/crates/reims-vgpu-graphics/src/threads.rs
++++ b/crates/reims-vgpu-graphics/src/threads.rs
+@@ -20,3 +20,36 @@ pub(crate) fn started() {
+         f();
+     }
+ }
++
++/// Android native host only: names the calling queue service (`lane == false`) or lane thread by the
++/// native host's queue priority tag (`0x4f49_0001` compositor, `0x4f49_0002` wallpaper poster,
++/// `0x4f49_0003` background) and sets its CFS niceness. Linux cuts a thread's comm to 15 bytes, so
++/// every `reims-vgpu.graphics-queue-*` / `-lane-*` thread read as `reims-vgpu.grap`, the shader
++/// compile pool's comm, and the host's placement could not tell the compositor's queue apart.
++#[cfg(target_os = "android")]
++pub fn android_queue_thread(priority: u32, lane: bool) {
++    let (comm, nice) = match (priority, lane) {
++        (0x4f49_0001, false) => (c"rgfx-q-ui", -8),
++        (0x4f49_0001, true) => (c"rgfx-lane-ui", -8),
++        (0x4f49_0002, false) => (c"rgfx-q-bg", 4),
++        (0x4f49_0002, true) => (c"rgfx-lane-bg", 4),
++        (0x4f49_0003, false) => (c"rgfx-q-bg", 2),
++        (0x4f49_0003, true) => (c"rgfx-lane-bg", 2),
++        (_, false) => (c"rgfx-q-app", 0),
++        (_, true) => (c"rgfx-lane-app", 0),
++    };
++    android_name_thread(comm, nice);
++}
++
++/// Android native host only: sets the calling thread's 15-byte comm and, where `nice` is not 0, its
++/// CFS niceness (never a realtime policy).
++#[cfg(target_os = "android")]
++pub fn android_name_thread(comm: &std::ffi::CStr, nice: i32) {
++    // SAFETY: a NUL-terminated name, cut by the kernel to 15 bytes; who=0 is this thread only.
++    unsafe {
++        libc::prctl(libc::PR_SET_NAME, comm.as_ptr(), 0, 0, 0);
++        if nice != 0 {
++            libc::setpriority(libc::PRIO_PROCESS, 0, nice);
++        }
++    }
++}
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/device.rs b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
+index 7f9d6d0..c9cdffa 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
+@@ -316,6 +316,12 @@ pub trait GpuDevice<P: Platform>: Handle {
+     /// queue between command queues answers `new_command_queue`'s queue. Never nil-checked; a raise
+     /// inside it dies at the call, as one inside `newCommandQueue` does.
+     fn new_command_queue_unshared(&self) -> Option<P::CommandQueue>;
++    /// No Metal counterpart: a background-priority queue for off-screen/wallpaper work so long
++    /// background passes cannot stack ahead of compositor or interactive frames on a shared GPU
++    /// queue. Defaults to [`new_command_queue`](GpuDevice::new_command_queue).
++    fn new_command_queue_background(&self) -> Option<P::CommandQueue> {
++        self.new_command_queue()
++    }
+     /// No Metal counterpart: how many times the platform recovered the device's GPU so far, its
+     /// lost device made again behind the same device object (the Vulkan platform's runtime makes
+     /// a new `VkDevice`, `device-recovered`). The textures, pipelines and pooled buffers made
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index e8527d4..2b31bac 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -2372,12 +2372,42 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+         recorded_answer
+     }
+ 
+-    /// [`new_command_queue`](GpuDevice::new_command_queue)'s: rt submits every command queue's
+-    /// work to its one GPU queue.
++    /// High-priority queue on rt's shared `VkQueue` for compositor, display sink, and surface
++    /// transfer work so interactive frames bypass queued background work.
+     fn new_command_queue_unshared(&self) -> Option<RtObj<RtQueue>> {
+         let recorded_call = crate::recorder::rec_call!("m2v.newCommandQueueUnshared", self);
+-        let recorded_answer =
+-            crate::recorder::run(|| -> Option<RtObj<RtQueue>> { self.new_command_queue() });
++        let recorded_answer = crate::recorder::run(|| -> Option<RtObj<RtQueue>> {
++            match self.rt.new_command_queue_with_priority(
++                METAL_MAX_COMMAND_BUFFER_COUNT,
++                rt::QueuePriority::High,
++            ) {
++                Ok(queue) => Some(RtObj::new(RtQueue::new(queue, self.clone_ref()))),
++                Err(error) => {
++                    rt_refused_create("newCommandQueue", &error);
++                    None
++                }
++            }
++        });
++        crate::recorder::rec_done!(recorded_call, recorded_answer);
++        recorded_answer
++    }
++
++    /// Background-priority queue on rt's shared `VkQueue` (capped to one in-flight submission so
++    /// wallpaper/thumbnail passes do not stack ahead of compositor frames).
++    fn new_command_queue_background(&self) -> Option<RtObj<RtQueue>> {
++        let recorded_call = crate::recorder::rec_call!("m2v.newCommandQueueBackground", self);
++        let recorded_answer = crate::recorder::run(|| -> Option<RtObj<RtQueue>> {
++            match self.rt.new_command_queue_with_priority(
++                METAL_MAX_COMMAND_BUFFER_COUNT,
++                rt::QueuePriority::Background,
++            ) {
++                Ok(queue) => Some(RtObj::new(RtQueue::new(queue, self.clone_ref()))),
++                Err(error) => {
++                    rt_refused_create("newCommandQueue", &error);
++                    None
++                }
++            }
++        });
+         crate::recorder::rec_done!(recorded_call, recorded_answer);
+         recorded_answer
+     }
+diff --git a/crates/reims-vgpu/src/graphics/decode/lane.rs b/crates/reims-vgpu/src/graphics/decode/lane.rs
+index 02d8301..04a06bd 100644
+--- a/crates/reims-vgpu/src/graphics/decode/lane.rs
++++ b/crates/reims-vgpu/src/graphics/decode/lane.rs
+@@ -256,6 +256,10 @@ struct Idler {
+ pub(crate) struct Lane {
+     /// The queue's id, for its threads' names.
+     queue: u64,
++    /// Native Android host queue priority tag (`0x4f49_0001` compositor, `0x4f49_0002` poster,
++    /// `0x4f49_0003` background), used only to set distinct Linux thread `comm` + CFS niceness.
++    #[allow(dead_code)]
++    android_priority: u32,
+     /// The device's budget of extra threads.
+     budget: Arc<Budget>,
+     /// How long a thread of the lane's stays with no job before it goes:
+@@ -275,11 +279,28 @@ impl std::fmt::Debug for Lane {
+ 
+ impl Lane {
+     /// The lane of queue `queue`, with no thread yet, its extra threads from `budget`.
++    #[allow(dead_code)]
+     pub(crate) fn new(queue: u64, budget: Arc<Budget>) -> Arc<Lane> {
+-        Lane::with_idle(queue, budget, reims_vgpu_graphics::keep::KEEP)
++        Lane::with_android_priority(queue, budget, 0)
++    }
++
++    /// The lane of queue `queue`, carrying the native host queue priority tag for Android CFS
++    /// placement and `<= 15`-byte Linux thread `comm` naming.
++    pub(crate) fn with_android_priority(
++        queue: u64,
++        budget: Arc<Budget>,
++        android_priority: u32,
++    ) -> Arc<Lane> {
++        Lane::with_keep_and_priority(
++            queue,
++            android_priority,
++            budget,
++            reims_vgpu_graphics::keep::Keep::new(reims_vgpu_graphics::keep::KEEP),
++        )
+     }
+ 
+     /// The lane of queue `queue`, whose threads go after `idle_for` with no job.
++    #[allow(dead_code)]
+     fn with_idle(queue: u64, budget: Arc<Budget>, idle_for: Duration) -> Arc<Lane> {
+         Lane::with_keep(
+             queue,
+@@ -289,13 +310,24 @@ impl Lane {
+     }
+ 
+     /// The lane of queue `queue`, whose threads go once they have waited `keep` with no job.
++    #[allow(dead_code)]
+     fn with_keep(
+         queue: u64,
+         budget: Arc<Budget>,
+         keep: reims_vgpu_graphics::keep::Keep,
++    ) -> Arc<Lane> {
++        Lane::with_keep_and_priority(queue, 0, budget, keep)
++    }
++
++    fn with_keep_and_priority(
++        queue: u64,
++        android_priority: u32,
++        budget: Arc<Budget>,
++        keep: reims_vgpu_graphics::keep::Keep,
+     ) -> Arc<Lane> {
+         Arc::new(Lane {
+             queue,
++            android_priority,
+             budget,
+             idle_for: keep,
+             spin: reims_vgpu_graphics::keep::Keep::new(EXPECT_SPIN),
+@@ -308,6 +340,7 @@ impl Lane {
+     fn with_spin(queue: u64, budget: Arc<Budget>, spin: Duration) -> Arc<Lane> {
+         Arc::new(Lane {
+             queue,
++            android_priority: 0,
+             budget,
+             idle_for: reims_vgpu_graphics::keep::Keep::new(reims_vgpu_graphics::keep::KEEP),
+             spin: reims_vgpu_graphics::keep::Keep::new(spin),
+@@ -450,6 +483,8 @@ impl Lane {
+                 .name(format!("reims-vgpu.graphics-lane-{:#x}", self.queue))
+                 .spawn(move || {
+                     reims_vgpu_vulkan::pacing::name_this_thread();
++                    #[cfg(target_os = "android")]
++                    reims_vgpu_graphics::threads::android_queue_thread(lane.android_priority, true);
+                     lane.serve()
+                 });
+             state = self.state.lock();
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 82d9f3e..947cb56 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -5252,8 +5252,14 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 let unshared =
+                     read_at::<RgfxQueueCreateFlags>(message, RGFX_QUEUE_CREATE_FLAGS_OFFSET)
+                         .is_some_and(|tail| tail.flags & RGFX_QUEUE_UNSHARED != 0);
+-                let made = if unshared {
++                let high_priority =
++                    unshared || (cfg!(target_os = "android") && m.priority == 0x4f49_0001);
++                let background_priority = cfg!(target_os = "android")
++                    && matches!(m.priority, 0x4f49_0002 | 0x4f49_0003);
++                let made = if high_priority {
+                     device.new_command_queue_unshared()
++                } else if background_priority {
++                    device.new_command_queue_background()
+                 } else {
+                     device.new_command_queue()
+                 };
+@@ -5287,7 +5293,11 @@ impl<P: Platform> GraphicsDecoder<P> {
+                         if let Some(spare) = spare {
+                             drop_refused(m.obj_id, spare);
+                         }
+-                        let lane = Lane::new(m.obj_id, Arc::clone(&self.shared.lanes));
++                        let lane = Lane::with_android_priority(
++                            m.obj_id,
++                            Arc::clone(&self.shared.lanes),
++                            m.priority,
++                        );
+                         let mut counts = QueueCounts::on(lane, order);
+                         if cfg!(target_os = "android") && m.priority == 0x4f49_0002 {
+                             counts.rate = Arc::new(split::QueueRate::poster());
+diff --git a/crates/reims-vgpu/src/graphics/decode/split.rs b/crates/reims-vgpu/src/graphics/decode/split.rs
+index a01fd02..97b92c7 100644
+--- a/crates/reims-vgpu/src/graphics/decode/split.rs
++++ b/crates/reims-vgpu/src/graphics/decode/split.rs
+@@ -385,11 +385,18 @@ impl Estimate {
+     /// part out never holds a walk: the GPU runs it while the walk walks the next.
+     #[cfg(test)]
+     pub(crate) fn waits(self, out: usize, walked: Duration, oldest: Duration) -> bool {
+-        self.waits_with_budget(out, walked, oldest, PACE_AHEAD)
++        self.waits_with_budget(out, walked, oldest, PACE_AHEAD, 2)
+     }
+ 
+-    fn waits_with_budget(self, out: usize, walked: Duration, oldest: Duration, budget: Duration) -> bool {
+-        if out < 2 {
++    fn waits_with_budget(
++        self,
++        out: usize,
++        walked: Duration,
++        oldest: Duration,
++        budget: Duration,
++        min_out: usize,
++    ) -> bool {
++        if out < min_out {
+             return false;
+         }
+         match self {
+@@ -457,6 +464,10 @@ impl QueueRate {
+         if self.poster { PACE_AHEAD / 2 } else { PACE_AHEAD }
+     }
+ 
++    fn pace_min_out(&self) -> usize {
++        if self.poster { 1 } else { 2 }
++    }
++
+     /// The last rate measured, where one was.
+     pub(crate) fn get(&self) -> Option<f64> {
+         let bits = self.rate.load(Ordering::Relaxed);
+@@ -798,7 +809,11 @@ impl Parts {
+             let oldest = (ahead.out_at.front())
+                 .map_or(Duration::ZERO, |&at| now().saturating_duration_since(at));
+             if !ahead.estimate(&self.rate).waits_with_budget(
+-                ahead.out, ahead.out_walk, oldest, self.rate.pace_ahead_budget(),
++                ahead.out,
++                ahead.out_walk,
++                oldest,
++                self.rate.pace_ahead_budget(),
++                self.rate.pace_min_out(),
+             ) {
+                 return true;
+             }
+@@ -1286,4 +1301,36 @@ mod tests {
+         });
+         assert!(!parts.wait_ahead(|| AT, |_| false), "a part failed");
+     }
++
++    /// A poster queue paces at a single part out once that part is over its tighter budget, so
++    /// long wallpaper renders yield the shared GPU queue between parts.
++    #[test]
++    fn poster_rate_paces_at_one_part_out() {
++        let ms = Duration::from_millis;
++        let rate = Arc::new(QueueRate::poster());
++        rate.set(10.0);
++        let parts = Arc::new(Parts::on(rate));
++        let first = parts.part_handler((), Some((ms(1), AT)));
++        // 1 part out, 10 ms estimated (> 8 ms poster budget): waits until that part finishes.
++        let (went, looks) = (AtomicBool::new(false), AtomicU64::new(0));
++        let over = |_: u64| {
++            looks.fetch_add(1, Ordering::SeqCst);
++            false
++        };
++        std::thread::scope(|scope| {
++            scope.spawn(|| {
++                assert!(parts.wait_ahead(|| AT, over));
++                went.store(true, Ordering::Release);
++            });
++            let waits = crate::graphics::tests::eventually(|| looks.load(Ordering::SeqCst) > 0);
++            assert!(waits, "poster never waited with 1 part 10 ms ahead");
++            assert!(!went.load(Ordering::Acquire), "poster went on 10 ms ahead");
++            first(CompletedInfo {
++                status: CommandBufferStatus::COMPLETED,
++                error: None,
++                gpu_times_ns: Some((0, 10_000_000)),
++            });
++        });
++        assert!(went.load(Ordering::Acquire));
++    }
+ }
+-- 
+2.56.1
+

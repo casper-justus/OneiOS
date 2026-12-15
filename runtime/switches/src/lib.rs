@@ -991,6 +991,27 @@ const fn atoi(name: &'static str) -> Key {
 pub const KEYS: &[Key] = &[
     atoi("session-abi"),
     key("mode", Kind::Text { max_len: 16 }),
+    key("engine", Kind::Choice(&["xnu", "ikernel"])),
+    path("ikernel-bin"),
+    path("ikernel-root"),
+    path("ikernel-scratch"),
+    path("ikernel-program"),
+    path("ikernel-gpu-host"),
+    path("ikernel-gpu-driver"),
+    int("ikernel-panel-port", 1024, 65534),
+    int("ikernel-ppi", 120, 1000),
+    flag("ikernel-realtime"),
+    flag("ikernel-vsync"),
+    flag("ikernel-swap-release"),
+    key("ikernel-refresh-source", Kind::Choice(&["kms", "legacy"])),
+    flag("ikernel-gpu-deadline-submit"),
+    flag("ikernel-scanout-ubwc"),
+    flag("ikernel-hdr"),
+    flag("ikernel-jailbreak"),
+    flag("ikernel-tweaks"),
+    flag("ikernel-carplay"),
+    key("ikernel-carplay-display-uuid", Kind::Text { max_len: 37 }),
+    key("ikernel-log", Kind::Text { max_len: 129 }),
     path("runtime"),
     path("image"),
     path("data"),
@@ -1081,6 +1102,7 @@ pub const KEYS: &[Key] = &[
     flag("wifi-cell-if-no-wifi"),
     flag("cell-iradio"),
     flag("native-cellular"),
+    flag("s26-cellular"),
     flag("map-defer"),
     int("task-trim-idle", 1, 86400),
     flag("thermal-cap"),
@@ -1090,11 +1112,13 @@ pub const KEYS: &[Key] = &[
     flag("s26-gpu-refresh-budget"),
     flag("s26-gpu-blob-prep"),
     flag("s24-motion-coalesce"),
+    flag("motion-coalesce"),
     flag("gpu-frame-offload"),
     flag("task-trim-pacing"),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
     key("host-device", Kind::Text { max_len: 32 }),
+    key("ipsw-profile", Kind::Text { max_len: 32 }),
     key("host-props", Kind::Text { max_len: 256 }),
     key("host-root", Kind::Text { max_len: 256 }),
     atoi("log-level"),
@@ -1186,6 +1210,16 @@ impl Rule {
             Kind::Text { max_len } => rule.max_len = max_len,
         }
         rule
+    }
+
+    /// Actionable feedback for a known setting. Do not echo the supplied value.
+    pub fn value_error(&self, key: &str, missing: bool) -> String {
+        let problem = if missing { "needs a value" } else { "has an invalid value" };
+        if self.kind == RuleKind::Bool {
+            format!("{key} {problem}. Use {key}=1 (on) or {key}=0 (off).")
+        } else {
+            format!("{key} {problem}. Set {key} to {}.", self.describe())
+        }
     }
 
     /// The values it takes, in words (for a refusal).

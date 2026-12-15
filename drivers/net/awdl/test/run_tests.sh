@@ -16,7 +16,7 @@ fi
 
 "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Wno-missing-field-initializers -DDEVELOPMENT=1 -DONEIOS_AWDL_IOS27=1 \
     $SAN_FLAGS \
-    -I"$AWDL_DIR" \
+    -I"$AWDL_DIR" -I"$AWDL_DIR/../../bluetooth" \
     "$AWDL_DIR/awdl_core.c" \
     "$AWDL_DIR/awdl_wire.c" \
     "$AWDL_DIR/awdl_data.c" \
@@ -28,6 +28,7 @@ fi
     "$DIR/test_awdl.c" \
     "$DIR/test_owl.c" \
     "$DIR/test_sched.c" \
+    "$DIR/test_native.c" \
     "$DIR/test_services.c" \
     "$DIR/test_election.c" \
     "$DIR/test_radio.c" \

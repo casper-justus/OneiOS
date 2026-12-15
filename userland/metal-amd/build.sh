@@ -22,7 +22,7 @@
 # headers and its amdgpu library from the libdrm release Mesa's own wrap pins (subprojects/libdrm.wrap: 2.4.133, its
 # sha256 checked; fetched once into $METAL_AMD_OUT/dl), and patch 0001's src/oneios/oneios_drm.c answers the DRM calls.
 # meson cross build, release, -Dgallium-drivers=radeonsi -Damdgpu-virtio=true -Dllvm=disabled -Damd-use-llvm=false
-# -Doneios-radeonsi-screen=true, no GL, EGL or Vulkan; the compilers are scripts/ios/ios-clang (links through ios-ld
+# -Doneios-radeonsi-screen=true, a persistent shader cache, no GL, EGL or Vulkan; the compilers are scripts/ios/ios-clang (links through ios-ld
 # against the 20F66 stubs). The build directory is set up again when the cross file's inputs change.
 # The Metal layer's hook: after `mesa`, when userland/metal-amd/air/build.sh exists it is run as
 #   userland/metal-amd/air/build.sh MESA_SOURCE_DIR MESA_BUILD_DIR
@@ -127,8 +127,11 @@ EOF
 mesa() {
   libdrm
   source_tree
-  local cross=$OUT/ios.cross now
+  local cross=$OUT/ios.cross now cache_id
   now=$(cross_file)
+  # The guest dylib has no ELF build-ID, and staged mtimes can change every boot. Key
+  # compiled shaders by the pinned compiler source, patches, and target/toolchain instead.
+  cache_id=$(printf '%s\n%s\n%s\n' "$MESA_PIN" "$(patch_sum)" "$now" | sha256sum | cut -c1-40)
   if [ -f "$BUILD/build.ninja" ] && [ "$(cat "$cross" 2>/dev/null)" != "$now" ]; then
     say "the cross file's inputs changed: $BUILD set up again"
     rm -rf "${BUILD:?}"
@@ -143,9 +146,13 @@ mesa() {
       -Dvulkan-drivers= -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled \
       -Dgles2=disabled -Dxmlconfig=disabled -Dtools= -Dbuild-tests=false -Dvideo-codecs= -Dvalgrind=disabled \
       -Dlibunwind=disabled -Dlmsensors=disabled -Dzstd=disabled -Dexpat=disabled -Dgallium-va=disabled \
-      -Dgallium-rusticl=false -Dshader-cache=disabled -Dvulkan-layers= -Dperfetto=false \
+      -Dgallium-rusticl=false -Dshader-cache=enabled -Dradeonsi-build-id="$cache_id" -Dvulkan-layers= -Dperfetto=false \
       > "$OUT/meson-setup-ios.log" 2>&1 || { tail -30 "$OUT/meson-setup-ios.log" >&2; exit 1; }
+  elif [ "$(cat "$OUT/radeonsi-cache-id" 2>/dev/null)" != "$cache_id" ]; then
+    # An existing work directory may have been configured with the cache disabled.
+    meson configure "$BUILD" -Dshader-cache=enabled -Dradeonsi-build-id="$cache_id"
   fi
+  printf '%s\n' "$cache_id" > "$OUT/radeonsi-cache-id"
   ninja -C "$BUILD" -j "$JOBS" src/gallium/targets/oneios-radeonsi/liboneios_radeonsi.dylib
   mkdir -p "$DEST"
   install -m 755 "$BUILD/src/gallium/targets/oneios-radeonsi/liboneios_radeonsi.dylib" "$DEST/"

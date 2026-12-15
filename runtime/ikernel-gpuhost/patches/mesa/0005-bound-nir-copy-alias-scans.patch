@@ -1,0 +1,45 @@
+From: OneiOS <oneios@localhost>
+Subject: [PATCH] nir: bound linear copy propagation scans for large shader arrays
+
+Boot 24 captured three A750 pipeline workers spending consecutive samples
+in nir_compare_deref_paths from the copy-propagation load and store scans.
+Bound each bucket independently. Forgetting a candidate is conservative
+and leaves local reuse enabled even after the bucket fills.
+
+--- a/src/compiler/nir/nir_opt_copy_prop_vars.c
++++ b/src/compiler/nir/nir_opt_copy_prop_vars.c
+@@ -415,6 +415,15 @@
+    struct util_dynarray *copies_array =
+       copies_array_for_deref(state, copies, deref);
+-
++
++   /* Large unrolled Metal arrays can create thousands of independent paths
++    * in a single bucket. Both lookup and alias invalidation scan the bucket.
++    * Forget old facts only at insertion, after invalidating aliases, when
++    * there is no retained match. This never drops an instruction or skips
++    * checking a potentially aliasing store against a retained fact.
++    */
++   if (util_dynarray_num_elements(copies_array, struct copy_entry) >= 128)
++      util_dynarray_clear(copies_array);
++
+    struct copy_entry new_entry = {
+       .dst = *deref,
+    };
+--- a/src/compiler/nir/nir_opt_dead_write_vars.c
++++ b/src/compiler/nir/nir_opt_dead_write_vars.c
+@@ -106,6 +106,13 @@
+       .release_scope = SCOPE_NONE,
+    };
+-
++
++   /* A long run of distinct stores makes both the next store and each
++    * subsequent read rescan every prior destination. Forget candidates
++    * after processing the current store. Untracked stores stay in NIR.
++    */
++   if (util_dynarray_num_elements(unused_writes, struct write_entry) >= 128)
++      util_dynarray_clear(unused_writes);
++
+    util_dynarray_append(unused_writes, new_entry);
+-
++
+    return progress;

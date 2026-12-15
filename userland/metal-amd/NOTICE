@@ -71,6 +71,10 @@ the verbatim copy).
 Changes
 -------
 
+The Radeon stage reuse and persistent shader cache adapt obviouslyvoid/obviouslydarwin
+commit f182d8bb9fb4026449cd43e4843bb80ba2e73d8d (MIT; the fork retains the HakiOS
+copyright and license notice above). No shader bytes or timing-only instrumentation were copied.
+
 Each change is also marked "OneiOS" (or "Mesa 26") in the file it is in.
 
 air/ (the AIR frontend and air_metal):

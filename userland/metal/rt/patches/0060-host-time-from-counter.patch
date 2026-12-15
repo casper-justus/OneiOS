@@ -1,0 +1,554 @@
+# The host clock read from the CPU's counter (OneiOS, docs/gpu.md 5.9).
+# `host_time()` is `clock_gettime(CLOCK_MONOTONIC)` on iOS, and the runtime reads it around its
+# Vulkan calls for its own time rows: about ten times at each texture made (the image, its view,
+# the pool's take, the shadow arrays), twice at each pool take and give-back, at commits and
+# completions. In an iOS process of OneiOS that call is not a read of a page: with the 24 MHz
+# virtual timebase (a phone whose counter runs at 19.2 MHz) every `mach_absolute_time` is trap
+# -3 through the SIGSYS stub, and `clock_gettime(CLOCK_MONOTONIC)` reaches it through
+# `_mach_boottime_usec` and `gettimeofday`. zm121, the Camera's preview, a profile of the render
+# server's task process (7433 samples in 8 s): 11.8 % of the samples were under the runtime's
+# `clock_gettime` calls (`texture::image_view` 4.1 %, `texture::make` 3.2 %, the pool's take
+# 1.65 %, the shadow arrays 1.8 %), and the textures Core Animation makes for its surfaces each
+# frame were 15.6 % (a heap texture 8.5 %, its memoryless textures 7.1 %), about 11 points of
+# that the clock.
+#
+# With `DeviceOptions::host_time_from_counter` (false, the default: each read a call of the
+# system's clock, as before), on an AArch64 CPU, `host_time()` is the CPU's virtual counter
+# (`CNTVCT_EL0` in nanoseconds of `CNTFRQ_EL0`, both read in user mode, as the system's own
+# clock reads them) plus an offset: `times::Anchor` reads the system's clock between two
+# readings of the counter, places the counter at the middle of the span, and does so again once
+# a second (`ANCHOR_PERIOD`), so the values stay the clock's own (the host time domain the GPU's
+# clock is calibrated against does not change) to within the corrections the system makes to
+# its clock in a second. A reading that took longer than 100 us (`ANCHOR_SPAN`: the thread was
+# interrupted in it) is not placed by; the old offset serves and the next is tried 50 ms later.
+# The first placing takes the shortest of up to three readings. No value is below one handed
+# out before, on any thread (a fetch-max of the last). Where the counter's frequency reads 0 or
+# the clock cannot be read the first time, the call reads the clock as before. The option is
+# the process's, set by the first device made with it.
+#
+# `host_time_reads()` gives the calls of `host_time()` and the readings of the system's clock
+# they made, for the bridge's GP row.
+#
+# Test: `tests/host_clock.rs` (the scaling, one reading a period, the clock's corrections
+# followed and no value going back, an interrupted reading left out, the first placing, a
+# counter or a clock that cannot be read, the counts; and, on an AArch64 host, the real
+# counter against the real clock: 200000 values in order, within a millisecond of the clock).
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 496f3fd..9d97ca9 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -642,6 +642,12 @@ pub struct DeviceOptions {
+     /// before the patch (OneiOS zm118, the Camera's preview: the render server made 600
+     /// `psynch_cvbroad`, 1700 `psynch_cvwait` and 540 `psynch_mutexwait` traps a second).
+     pub pool_wakes_where_due: bool,
++    /// OneiOS (rt patch 0060): [`host_time`](crate::host_time) reads the CPU's counter, placed
++    /// on the host clock by one reading of the clock a second, in every device of the process
++    /// from this one's making on (`times::Anchor`); on an AArch64 CPU only. False, the default:
++    /// each read is a call of the system's clock, as before the patch (OneiOS zm121: 11.8 % of
++    /// the render server's CPU samples under the Camera's preview, each read a trap there).
++    pub host_time_from_counter: bool,
+     /// For the device tests: what the block-maker thread does with the internals asked of it,
+     /// from its first work on.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1031,6 +1037,9 @@ impl Device {
+             })
+             .fold(0, |bits, (index, _)| bits | 1 << index);
+ 
++        if options.host_time_from_counter {
++            crate::times::read_from_counter();
++        }
+         let work = Work::new(counters.clone());
+         let alignment = memory::buffer_alignment(&device);
+         let pool = Pool::new(
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 21ad065..0a28a62 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -172,8 +172,8 @@ pub use surface::{
+ pub use texture::{
+     BytesPlace, HeapRange, Region, SizeAndAlign, StorageMode, Texture, TextureDescriptor,
+ };
++pub use times::{host_time, host_time_reads, HOST_DOMAIN};
+ pub use xr::{half_bits, half_value, XrEncoding, XrForm, XrPlanes};
+ pub use ycbcr::{
+     held_format as ycbcr_held_format, held_format_with as ycbcr_held_format_with, YcbcrSpec,
+ };
+-pub use times::{host_time, HOST_DOMAIN};
+diff --git a/crates/metal2vulkan-runtime/src/tests/host_clock.rs b/crates/metal2vulkan-runtime/src/tests/host_clock.rs
+new file mode 100644
+index 0000000..8f74159
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/host_clock.rs
+@@ -0,0 +1,229 @@
++//! OneiOS (rt patch 0060): the host clock read from a counter ([`Anchor`]).
++
++use crate::times::{nanos_of, Anchor, ANCHOR_PERIOD, ANCHOR_RETRY, ANCHOR_SPAN};
++use std::cell::Cell;
++
++/// A counter and a clock the test moves: the clock is the counter plus `ahead`, each reading of
++/// the clock takes `read` nanoseconds of the counter, and the readings of the clock are counted.
++struct Host {
++    counter: Cell<u64>,
++    ahead: Cell<u64>,
++    read: Cell<u64>,
++    reads: Cell<u64>,
++    fails: Cell<bool>,
++}
++
++impl Host {
++    fn new(counter: u64, ahead: u64) -> Self {
++        Self {
++            counter: Cell::new(counter),
++            ahead: Cell::new(ahead),
++            read: Cell::new(2_000),
++            reads: Cell::new(0),
++            fails: Cell::new(false),
++        }
++    }
++
++    fn pass(&self, nanos: u64) {
++        self.counter.set(self.counter.get() + nanos);
++    }
++
++    fn clock(&self) -> u64 {
++        self.counter.get() + self.ahead.get()
++    }
++
++    fn now(&self, anchor: &Anchor) -> Option<u64> {
++        anchor.now(
++            || self.counter.get(),
++            || {
++                self.reads.set(self.reads.get() + 1);
++                // The clock is read in the middle of the call.
++                self.pass(self.read.get() / 2);
++                let read = self.clock();
++                self.pass(self.read.get() / 2);
++                (!self.fails.get()).then_some(read)
++            },
++        )
++    }
++}
++
++#[test]
++fn a_counter_s_ticks_in_nanoseconds() {
++    assert_eq!(nanos_of(0, 19_200_000), 0);
++    assert_eq!(nanos_of(19_200_000, 19_200_000), 1_000_000_000);
++    assert_eq!(nanos_of(24, 24_000_000), 1_000);
++    // 52.083 ns a tick at 19.2 MHz, rounded down
++    assert_eq!(nanos_of(1, 19_200_000), 52);
++    // a counter that ran for 100 days at 24 MHz: no overflow in the rest's product
++    let ticks = 24_000_000_u64 * 86_400 * 100 + 23_999_999;
++    assert_eq!(
++        nanos_of(ticks, 24_000_000),
++        86_400 * 100 * 1_000_000_000 + 999_999_958
++    );
++    // the highest frequency the rest's product fits for
++    assert_eq!(nanos_of((1 << 34) - 1, 1 << 34), 999_999_999);
++    assert_eq!(nanos_of(5, 0), 0);
++}
++
++#[test]
++fn the_clock_is_read_once_a_period_and_the_counter_serves_between() {
++    let host = Host::new(5_000_000, 700_000_000_000);
++    let anchor = Anchor::new();
++    let first = host.now(&anchor).expect("a first reading");
++    assert_eq!(host.reads.get(), 1);
++    assert_eq!(
++        first,
++        host.clock(),
++        "the counter placed at the reading's middle"
++    );
++    for _ in 0..1000 {
++        host.pass(900_000);
++        assert_eq!(host.now(&anchor), Some(host.clock()));
++    }
++    assert_eq!(
++        host.reads.get(),
++        1,
++        "900 ms on: the first reading still serves"
++    );
++    host.pass(ANCHOR_PERIOD);
++    assert_eq!(host.now(&anchor), Some(host.clock()));
++    assert_eq!(host.reads.get(), 2, "a period on: the clock is read again");
++}
++
++#[test]
++fn a_reading_follows_the_clock_s_corrections_and_no_value_goes_back() {
++    let host = Host::new(1_000, 40_000_000_000);
++    let anchor = Anchor::new();
++    let first = host.now(&anchor).expect("a first reading");
++    // the system set its clock 300 us back within the period
++    host.ahead.set(host.ahead.get() - 300_000);
++    host.pass(ANCHOR_PERIOD);
++    let second = host.now(&anchor).expect("a second reading");
++    assert_eq!(host.reads.get(), 2);
++    assert_eq!(second, host.clock(), "the new offset is the clock's");
++    assert!(second > first);
++    // and 300 us forward: the value handed out follows at once
++    host.ahead.set(host.ahead.get() + 300_000);
++    host.pass(ANCHOR_PERIOD);
++    assert_eq!(host.now(&anchor), Some(host.clock()));
++    assert_eq!(host.reads.get(), 3);
++    // set back by more than passes between two values: the last value serves, none below it
++    host.pass(ANCHOR_PERIOD - 10_000);
++    let before = host.now(&anchor).expect("a value");
++    assert_eq!(host.reads.get(), 3);
++    host.ahead.set(host.ahead.get() - 5_000_000);
++    host.pass(10_000);
++    assert_eq!(host.now(&anchor), Some(before));
++    assert_eq!(host.reads.get(), 4);
++    host.pass(1_000_000);
++    assert_eq!(
++        host.now(&anchor),
++        Some(before),
++        "the clock is still behind it"
++    );
++    // and the clock's own values again once it passed the last one
++    host.pass(5_000_000);
++    assert_eq!(host.now(&anchor), Some(host.clock()));
++}
++
++#[test]
++fn a_reading_the_thread_was_interrupted_in_is_not_placed_by() {
++    let host = Host::new(9_000, 3_000_000_000);
++    let anchor = Anchor::new();
++    assert_eq!(host.now(&anchor), Some(host.clock()));
++    // the clock moved 80 us, and the next reading takes 3 ms: the old offset serves
++    host.ahead.set(host.ahead.get() + 80_000);
++    host.read.set(3_000_000);
++    host.pass(ANCHOR_PERIOD);
++    let stale = host.now(&anchor).expect("a value");
++    assert_eq!(host.reads.get(), 2);
++    assert_eq!(stale, host.clock() - 80_000, "the first reading's offset");
++    // no reading again before the retry is due
++    host.pass(ANCHOR_RETRY - 1_000_000);
++    assert_eq!(host.now(&anchor), Some(host.clock() - 80_000));
++    assert_eq!(host.reads.get(), 2);
++    // then one that takes its usual time places the counter anew
++    host.read.set(ANCHOR_SPAN);
++    host.pass(2_000_000);
++    assert_eq!(host.now(&anchor), Some(host.clock()));
++    assert_eq!(host.reads.get(), 3);
++}
++
++#[test]
++fn the_first_placing_takes_the_shortest_of_three_readings() {
++    let host = Host::new(77_000, 1_000_000_000_000);
++    host.read.set(4_000_000);
++    let anchor = Anchor::new();
++    // every reading takes 4 ms: three are tried and one is taken, off by nothing here as the
++    // clock is read at the reading's middle
++    assert_eq!(host.now(&anchor), Some(host.clock()));
++    assert_eq!(host.reads.get(), 3);
++    host.pass(1_000);
++    assert_eq!(host.now(&anchor), Some(host.clock()));
++    assert_eq!(host.reads.get(), 3);
++}
++
++#[test]
++fn no_counter_or_no_clock_leaves_the_caller_to_read_the_clock() {
++    let anchor = Anchor::new();
++    let stopped = Host::new(0, 1_000);
++    assert_eq!(stopped.now(&anchor), None, "a counter that reads 0");
++    assert_eq!(stopped.reads.get(), 0);
++    let host = Host::new(4_000, 1_000);
++    host.fails.set(true);
++    assert_eq!(host.now(&anchor), None, "a clock that cannot be read");
++    assert_eq!(host.now(&anchor), None, "nor the next time");
++    // once the clock reads, the counter serves
++    host.fails.set(false);
++    assert_eq!(host.now(&anchor), Some(host.clock()));
++    // a later reading that fails keeps the offset
++    host.fails.set(true);
++    host.pass(ANCHOR_PERIOD);
++    assert_eq!(host.now(&anchor), Some(host.clock()));
++}
++
++/// On an AArch64 host: the real counter against the real clock.
++#[cfg(all(unix, target_arch = "aarch64"))]
++#[test]
++fn the_cpu_s_counter_reads_the_host_clock() {
++    crate::times::read_from_counter();
++    let mut last = 0;
++    for _ in 0..200_000 {
++        let now = crate::host_time();
++        assert!(now >= last, "{now} after {last}");
++        last = now;
++    }
++    // beside the clock itself: within a millisecond (a reading's span, and a preemption's)
++    let mut clock = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    #[cfg(target_os = "macos")]
++    let id = libc::CLOCK_MONOTONIC_RAW;
++    #[cfg(not(target_os = "macos"))]
++    let id = libc::CLOCK_MONOTONIC;
++    let mut nearest = u64::MAX;
++    for _ in 0..50 {
++        // SAFETY: `clock` is a valid timespec for the call to fill.
++        assert_eq!(unsafe { libc::clock_gettime(id, &mut clock) }, 0);
++        let read = clock.tv_sec as u64 * 1_000_000_000 + clock.tv_nsec as u64;
++        nearest = nearest.min(crate::host_time().abs_diff(read));
++    }
++    assert!(nearest < 1_000_000, "{nearest} ns from the clock");
++}
++
++/// Each call of the clock is counted, and each reading of the system's clock it made: on a CPU
++/// that is not an AArch64 one, or with no device that asked for the counter, one a call.
++#[test]
++fn the_clock_s_calls_and_its_readings_are_counted() {
++    let (calls, reads) = crate::host_time_reads();
++    for _ in 0..100 {
++        assert_ne!(crate::host_time(), 0);
++    }
++    let (calls_after, reads_after) = crate::host_time_reads();
++    assert!(calls_after - calls >= 100);
++    // other tests read the clock too, and one of them may have turned the counter on
++    assert!(reads_after >= reads);
++    #[cfg(not(target_arch = "aarch64"))]
++    assert!(reads_after - reads >= 100);
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index d035a37..0bfbdcf 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -55,6 +55,7 @@ mod hazard;
+ mod heap;
+ mod heap_alias;
+ mod held_loop_reads;
++mod host_clock;
+ mod image_reads;
+ mod imageblock;
+ mod import;
+diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
+index be6c8c4..49e3497 100644
+--- a/crates/metal2vulkan-runtime/src/times.rs
++++ b/crates/metal2vulkan-runtime/src/times.rs
+@@ -20,6 +20,7 @@ use crate::counters::{Counters, Gauge, Metric};
+ use crate::device::{lock, Core};
+ use crate::readback;
+ use ash::vk;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Mutex, PoisonError};
+ 
+ /// No Metal counterpart: the host clock every time of a command buffer counts, its GPU times
+@@ -28,9 +29,22 @@ use std::sync::{Mutex, PoisonError};
+ /// Windows, each the host time domain the device calibrates its GPU clock against
+ /// ([`HOST_DOMAIN`]). On macOS it counts while the system sleeps, where Metal's times
+ /// (`mach_absolute_time`) do not. 0 where the clock cannot be read.
++///
++/// OneiOS (rt patch 0060): where a device of the process asked for it
++/// ([`DeviceOptions::host_time_from_counter`](crate::DeviceOptions::host_time_from_counter)) and
++/// the CPU is an AArch64 one, the same clock is read from the CPU's counter ([`Anchor`]), with no
++/// call into the system but one a second.
+ pub fn host_time() -> u64 {
++    CALLS.fetch_add(1, Ordering::Relaxed);
+     #[cfg(unix)]
+     {
++        #[cfg(target_arch = "aarch64")]
++        if FROM_COUNTER.load(Ordering::Relaxed) {
++            static ANCHOR: Anchor = Anchor::new();
++            if let Some(now) = ANCHOR.now(counter_nanos, read_clock) {
++                return now;
++            }
++        }
+         read_clock().unwrap_or(0)
+     }
+     #[cfg(windows)]
+@@ -39,6 +53,18 @@ pub fn host_time() -> u64 {
+     }
+ }
+ 
++/// The calls of [`host_time`] in the process.
++static CALLS: AtomicU64 = AtomicU64::new(0);
++/// The readings of the system's clock those calls made.
++static READS: AtomicU64 = AtomicU64::new(0);
++
++/// OneiOS (rt patch 0060): the calls of [`host_time`] in the process so far, and the readings of
++/// the system's clock they made: each call one, or one a second with
++/// [`DeviceOptions::host_time_from_counter`](crate::DeviceOptions::host_time_from_counter).
++pub fn host_time_reads() -> (u64, u64) {
++    (CALLS.load(Ordering::Relaxed), READS.load(Ordering::Relaxed))
++}
++
+ /// The host's clock now.
+ #[cfg(unix)]
+ fn read_clock() -> Option<u64> {
+@@ -46,6 +72,7 @@ fn read_clock() -> Option<u64> {
+     const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
+     #[cfg(not(target_os = "macos"))]
+     const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
++    READS.fetch_add(1, Ordering::Relaxed);
+     let mut now = libc::timespec {
+         tv_sec: 0,
+         tv_nsec: 0,
+@@ -59,10 +86,168 @@ fn read_clock() -> Option<u64> {
+     Some(seconds * 1_000_000_000 + nanos)
+ }
+ 
++/// Whether [`host_time`] reads the CPU's counter: a device of the process was made with
++/// [`DeviceOptions::host_time_from_counter`](crate::DeviceOptions::host_time_from_counter).
++static FROM_COUNTER: AtomicBool = AtomicBool::new(false);
++
++/// Has [`host_time`] read the CPU's counter from now on, in every device of the process (the
++/// clock is the process's, not a device's). Nothing changes on a CPU other than an AArch64 one.
++pub(crate) fn read_from_counter() {
++    FROM_COUNTER.store(true, Ordering::Relaxed);
++}
++
++/// The CPU's virtual counter (`CNTVCT_EL0`) in nanoseconds of its frequency (`CNTFRQ_EL0`), both
++/// readable in user mode where the system's own clock reads them there (Linux, Android, macOS and
++/// the iOS processes of OneiOS). 0 where the frequency reads 0.
++#[cfg(all(unix, target_arch = "aarch64"))]
++fn counter_nanos() -> u64 {
++    let (ticks, frequency): (u64, u64);
++    // SAFETY: two reads of system registers into general registers; no memory, no flags.
++    unsafe {
++        std::arch::asm!(
++            "mrs {ticks}, cntvct_el0",
++            "mrs {frequency}, cntfrq_el0",
++            ticks = out(reg) ticks,
++            frequency = out(reg) frequency,
++            options(nomem, nostack, preserves_flags),
++        );
++    }
++    nanos_of(ticks, frequency)
++}
++
++/// `ticks` of a counter of `frequency` ticks a second, in nanoseconds; 0 where `frequency` is 0.
++#[cfg_attr(not(any(test, target_arch = "aarch64")), allow(dead_code))]
++pub(crate) fn nanos_of(ticks: u64, frequency: u64) -> u64 {
++    if frequency == 0 {
++        return 0;
++    }
++    // The whole seconds and the rest apart: the rest times a billion fits 64 bits for every
++    // frequency below 2^34 Hz.
++    (ticks / frequency).wrapping_mul(1_000_000_000)
++        + (ticks % frequency).wrapping_mul(1_000_000_000) / frequency
++}
++
++/// How long [`Anchor`] places the counter on the clock by one reading of the clock, in
++/// nanoseconds: once this much has passed since it, the next [`host_time`] reads the clock again.
++/// The two run at one rate but for the corrections the system makes to its clock (at most 500
++/// parts in a million), so a reading is at most half a microsecond off as the next one is due.
++#[cfg_attr(not(any(test, target_arch = "aarch64")), allow(dead_code))]
++pub(crate) const ANCHOR_PERIOD: u64 = 1_000_000_000;
++
++/// The longest a reading of the clock may take, between two readings of the counter, for
++/// [`Anchor`] to place the counter by it: a reading the thread was interrupted in says little
++/// about when the clock was read. The counter is placed at the middle of the span, so it is at
++/// most half of this off.
++#[cfg_attr(not(any(test, target_arch = "aarch64")), allow(dead_code))]
++pub(crate) const ANCHOR_SPAN: u64 = 100_000;
++
++/// How long after a reading that took longer than [`ANCHOR_SPAN`] the next one is tried.
++#[cfg_attr(not(any(test, target_arch = "aarch64")), allow(dead_code))]
++pub(crate) const ANCHOR_RETRY: u64 = 50_000_000;
++
++/// OneiOS (rt patch 0060): the host clock read from a counter. The clock's value is the
++/// counter's plus an offset taken from one reading of the two together, taken again every
++/// [`ANCHOR_PERIOD`]; no value is below one handed out before, on any thread.
++///
++/// Why: a read of the clock is a call into the system, and where that call is slow the times the
++/// runtime keeps of its own work cost more than the work. In an iOS process of OneiOS on a phone
++/// whose counter is not at 24 MHz every `mach_absolute_time` is a trap, and `clock_gettime`
++/// reaches it through `gettimeofday` (zm121, the Camera's preview: 11.8 % of the render server's
++/// CPU samples were under the runtime's `clock_gettime` calls, about ten of them at each texture
++/// Core Animation made, and making its surfaces' textures was 15.6 % of them).
++#[cfg_attr(not(any(test, target_arch = "aarch64")), allow(dead_code))]
++pub(crate) struct Anchor {
++    /// The clock minus the counter, wrapping.
++    offset: AtomicU64,
++    /// The counter at the last reading of the clock, less where the next is due sooner; 0 before
++    /// the first.
++    at: AtomicU64,
++    /// The last value handed out.
++    last: AtomicU64,
++}
++
++#[cfg_attr(not(any(test, target_arch = "aarch64")), allow(dead_code))]
++impl Anchor {
++    pub(crate) const fn new() -> Self {
++        Self {
++            offset: AtomicU64::new(0),
++            at: AtomicU64::new(0),
++            last: AtomicU64::new(0),
++        }
++    }
++
++    /// The clock now, from `counter` (nanoseconds of a counter that runs at the clock's rate,
++    /// never 0 once it runs) and, where a reading is due, `clock`. `None` where the counter reads
++    /// 0 or the first reading of the clock fails: the caller reads the clock itself.
++    pub(crate) fn now(
++        &self,
++        counter: impl Fn() -> u64,
++        clock: impl Fn() -> Option<u64>,
++    ) -> Option<u64> {
++        let mut count = counter();
++        if count == 0 {
++            return None;
++        }
++        let at = self.at.load(Ordering::Relaxed);
++        if at == 0 || count.wrapping_sub(at) >= ANCHOR_PERIOD {
++            count = self.place(count, at == 0, &counter, &clock)?;
++        }
++        // Another thread's reading may land between the two loads: either offset places this
++        // count within the clock's correction of a period, and `last` keeps the order.
++        let now = count.wrapping_add(self.offset.load(Ordering::Relaxed));
++        Some(self.last.fetch_max(now, Ordering::Relaxed).max(now))
++    }
++
++    /// Reads the clock between two readings of the counter and places the counter by it; returns
++    /// the counter after. The first placing takes the shortest of up to three readings, whatever
++    /// its span; a later one is left for [`ANCHOR_RETRY`] where the reading took longer than
++    /// [`ANCHOR_SPAN`], the old offset serving until then.
++    fn place(
++        &self,
++        mut before: u64,
++        first: bool,
++        counter: &impl Fn() -> u64,
++        clock: &impl Fn() -> Option<u64>,
++    ) -> Option<u64> {
++        let mut best: Option<(u64, u64)> = None;
++        let mut after = before;
++        for _ in 0..if first { 3 } else { 1 } {
++            let read = clock();
++            after = counter();
++            let Some(read) = read else {
++                break;
++            };
++            let span = after.wrapping_sub(before);
++            if best.map_or(true, |(shortest, _)| span < shortest) {
++                best = Some((span, read.wrapping_sub(before.wrapping_add(span / 2))));
++            }
++            if span <= ANCHOR_SPAN {
++                break;
++            }
++            before = counter();
++        }
++        match best {
++            Some((span, offset)) if first || span <= ANCHOR_SPAN => {
++                self.offset.store(offset, Ordering::Relaxed);
++                self.at.store(after.max(1), Ordering::Relaxed);
++            }
++            // No reading to place by: the first time the caller reads the clock itself, later the
++            // old offset serves until the next try.
++            None if first => return None,
++            _ => {
++                let next = after.wrapping_sub(ANCHOR_PERIOD - ANCHOR_RETRY);
++                self.at.store(next.max(1), Ordering::Relaxed);
++            }
++        }
++        Some(after)
++    }
++}
++
+ /// The performance counter now, in nanoseconds of its frequency, which is fixed at boot.
+ #[cfg(windows)]
+ fn read_counter() -> Option<u64> {
+     use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
++    READS.fetch_add(1, Ordering::Relaxed);
+     let mut ticks = 0_i64;
+     // SAFETY: `ticks` is a valid value for the call to fill.
+     let read = unsafe { QueryPerformanceCounter(&mut ticks) };

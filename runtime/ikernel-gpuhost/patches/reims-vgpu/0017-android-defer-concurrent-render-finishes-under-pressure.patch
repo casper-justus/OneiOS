@@ -1,0 +1,289 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 14 Dec 2026 22:44:24 +0530
+Subject: [PATCH] Android: defer overlapping Turnip render finishes under
+ memory pressure
+
+Several Vulkan render pipeline creates failed together while the host
+was also failing small allocations. Avoid adding concurrent speculative
+driver work when private RSS and available memory meet the existing
+pressure test. Keep all workers and the first finish; the first draw
+already makes any missing variant, with the same retry and error paths.
+Do not change the A840-specific allocator purge or other drivers.
+---
+ crates/reims-vgpu-vulkan/src/os.rs            |   2 +-
+ .../src/os/compile_helper.rs                  |   4 +-
+ crates/reims-vgpu-vulkan/src/os/linux.rs      |   2 +-
+ .../src/os/linux/heap_trim.rs                 | 134 +++++++++++++++++-
+ .../src/rt_platform/device.rs                 |   9 +-
+ .../src/rt_platform/render_pipeline.rs        |   8 +-
+ 6 files changed, 148 insertions(+), 11 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index dd5ed1b..e2437ca 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -68,9 +68,9 @@ pub(crate) use host_os::keep_thread_name;
+ /// A compile-pool make of 250 ms or more can request a background heap trim on glibc
+ /// and on Android with Turnip A840 under memory pressure (`os/linux/heap_trim.rs`).
+ pub use host_os::make_ended;
+ #[cfg(target_os = "android")]
+-pub(crate) use host_os::set_purge_enabled;
++pub(crate) use host_os::{finish_render_if_room, set_turnip_policy};
+ /// Each live thread of the process, its OS ID, name and CPU time, read at a host's ask for the
+ /// pacing line (`crate::pacing`): from `/proc/self/task` on Linux, with the Mach thread info calls
+ /// on macOS, and from a ToolHelp snapshot with `GetThreadTimes` on Windows
+ /// (`os/<os>/thread_times.rs`).
+diff --git a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+index 0780c0d..aa93e81 100644
+--- a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
++++ b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+@@ -151,10 +151,10 @@ use crate::core::num::ToU64 as _;
+ use crate::core::platform::os::{Clock, Deadline, MonoTime};
+ use crate::core::sync::{Condvar, Mutex, MutexGuard};
+ use crate::os::OsClock;
+
+-/// Headroom for Android heap reclaim, accounting for both MemAvailable and
+-/// the current process's cgroup. Read only by the background trim thread.
++/// Headroom for Android heap reclaim and speculative render finishes,
++/// accounting for both MemAvailable and the current process's cgroup.
+ #[cfg(target_os = "android")]
+ pub(super) fn reclaim_headroom() -> Option<u64> {
+     host::free_memory()
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
+index 0dae782..23e2ab9 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
+@@ -29,9 +29,9 @@ pub use device_lend::{
+ pub(crate) use device_lend::{dma_bufs_of_host, through_dma_bufs};
+ #[cfg(any(target_env = "gnu", target_os = "android"))]
+ pub use heap_trim::make_ended;
+ #[cfg(target_os = "android")]
+-pub(crate) use heap_trim::set_purge_enabled;
++pub(crate) use heap_trim::{finish_render_if_room, set_turnip_policy};
+ #[cfg(test)]
+ pub(crate) use import::{FreshImports, imports_need_files, several_dma_bufs_refused};
+ pub(crate) use import::{learn_dma_buf_granule, views_need_files};
+ pub use lease::{GuestMemoryLease, lease_guest_memory};
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
+index c9a17dc..50d8495 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
+@@ -55,11 +55,15 @@
+ //! (`heap-trim-us`) and the resident KiB they handed back (`heap-trim-returned-kib`).
+
+ use std::sync::Once;
+ #[cfg(target_os = "android")]
+-use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::AtomicBool;
++#[cfg(any(target_os = "android", test))]
++use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::time::Duration;
+
++#[cfg(any(target_os = "android", test))]
++use crate::core::platform::os::MonoTime;
+ use crate::core::platform::os::{Clock as _, Threads as _};
+ use crate::core::sync::{Condvar, Mutex};
+
+ use super::clock::LinuxClock;
+@@ -97,10 +101,90 @@ static STARTED: Once = Once::new();
+ #[cfg(target_os = "android")]
+ static PURGE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+ #[cfg(target_os = "android")]
+-pub(crate) fn set_purge_enabled(enabled: bool) {
+-    PURGE_ENABLED.store(enabled, Ordering::Relaxed);
++static TURNIP: AtomicBool = AtomicBool::new(false);
++
++#[cfg(target_os = "android")]
++pub(crate) fn set_turnip_policy(turnip: bool, reclaim_heap: bool) {
++    TURNIP.store(turnip, Ordering::Relaxed);
++    PURGE_ENABLED.store(reclaim_heap, Ordering::Relaxed);
++}
++
++/// Track concurrent optional render finishes across the host's compile workers.
++/// Never wait for another driver call. A failed or unwinding finish must not
++/// leave the next worker thinking there is still a compile in flight.
++#[cfg(any(target_os = "android", test))]
++struct RenderFinishes {
++    active: AtomicUsize,
++    sample: Mutex<Option<(MonoTime, bool)>>,
++}
++
++#[cfg(any(target_os = "android", test))]
++impl RenderFinishes {
++    const fn new() -> Self {
++        Self {
++            active: AtomicUsize::new(0),
++            sample: Mutex::new(None),
++        }
++    }
++
++    fn try_finish<T>(
++        &self,
++        now: impl FnOnce() -> MonoTime,
++        pressure: impl FnOnce() -> bool,
++        finish: impl FnOnce() -> T,
++    ) -> Option<T> {
++        struct Active<'a>(&'a AtomicUsize);
++        impl Drop for Active<'_> {
++            fn drop(&mut self) {
++                self.0.fetch_sub(1, Ordering::Relaxed);
++            }
++        }
++        let previous = self.active.fetch_add(1, Ordering::Relaxed);
++        let _active = Active(&self.active);
++        if previous != 0 {
++            // Sample only during overlapping makes, at most once per 100 ms.
++            // Drop the sample lock before calling the driver.
++            let mut sample = self.sample.lock();
++            let at = now();
++            if sample.is_none_or(|(until, _)| at >= until) {
++                *sample = Some((at.saturating_add(Duration::from_millis(100)), pressure()));
++            }
++            if sample.is_some_and(|(_, low)| low) {
++                return None;
++            }
++        }
++        Some(finish())
++    }
++}
++
++#[cfg(target_os = "android")]
++pub(crate) fn finish_render_if_room(
++    finish: impl FnOnce() -> Result<(), String>,
++) -> Result<(), String> {
++    if !TURNIP.load(Ordering::Relaxed) {
++        return finish();
++    }
++    static FINISHES: RenderFinishes = RenderFinishes::new();
++    FINISHES
++        .try_finish(
++            || LinuxClock::new().now_mono(),
++            || {
++                should_purge(
++                    true,
++                    Resident::now(),
++                    crate::os::compile_helper::reclaim_headroom,
++                )
++            },
++            finish,
++        )
++        .unwrap_or_else(|| {
++            // The state's reflection is already valid. No pipeline is marked
++            // made: metal2vulkan's first draw still creates it if needed.
++            crate::answer::count_kind("render-finishes-deferred");
++            Ok(())
++        })
+ }
+
+ /// Ignore shared guest RAM, file mappings and startup-sized heaps. Retain
+ /// reusable pages while there is room for another footprint this size.
+@@ -319,8 +403,52 @@ mod tests {
+         assert!(heavy(HEAVY));
+         assert!(heavy(Duration::from_secs(5)));
+     }
+
++    #[test]
++    fn turnip_defers_only_overlapping_finishes_until_headroom_recovers() {
++        let gate = RenderFinishes::new();
++        let now = || MonoTime::from_nanos(0);
++        let unread = || panic!("pressure must not be sampled");
++        let high = Resident::of_statm("900000 786432 524288", 4096);
++        std::thread::scope(|threads| {
++            let (started, ready) = mpsc::channel();
++            let (release, hold) = mpsc::channel();
++            let gate = &gate;
++            let first = threads.spawn(move || {
++                gate.try_finish(now, unread, || {
++                    started.send(()).unwrap();
++                    hold.recv().unwrap();
++                    Err::<(), _>("driver error")
++                })
++            });
++            ready.recv().unwrap();
++            let low = || should_purge(true, high, || Some(1 << 30));
++            assert_eq!(
++                gate.try_finish(now, low, || panic!("unexpected make")),
++                None::<()>
++            );
++            assert_eq!(gate.try_finish(now, unread, || ()), None);
++            let later = || MonoTime::from_nanos(100_000_000);
++            let room = || should_purge(true, high, || Some(2 << 30));
++            assert_eq!(gate.try_finish(later, room, || 42), Some(42));
++            assert_eq!(gate.try_finish(later, unread, || 43), Some(43));
++            release.send(()).unwrap();
++            assert_eq!(first.join().unwrap(), Some(Err("driver error")));
++        });
++        assert_eq!(gate.active.load(Ordering::Relaxed), 0);
++        assert_eq!(gate.try_finish(now, unread, || 44), Some(44));
++    }
++
++    #[test]
++    fn turnip_keeps_parallel_finishes_with_unknown_headroom() {
++        let gate = RenderFinishes::new();
++        let now = || MonoTime::from_nanos(0);
++        let missing = || should_purge(true, Resident::of_statm("750000 400000 0", 4096), || None);
++        let result = gate.try_finish(now, missing, || gate.try_finish(now, missing, || true));
++        assert_eq!(result, Some(Some(true)));
++    }
++
+     #[test]
+     fn android_purge_requires_the_selected_device_and_high_anonymous_rss() {
+         // 1 GiB anonymous, 2 GiB shared. Both Android page sizes give the same answer.
+         let high = Resident::of_statm("900000 786432 524288", 4096);
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index a6719d2..c2f40d0 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1613,22 +1613,25 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
+     options.block_mappings = Some(Arc::clone(&allocations) as Arc<dyn rt::BlockMappings>);
+     options.pipeline_cache_dir = crate::os::user_cache_directory().map(|dir| dir.join(CACHE));
+     options.pipeline_cache_cap = Some(SHADER_CACHE_CAPACITY);
+     #[cfg(target_os = "android")]
+-    let reclaim_heap = {
++    let (turnip, reclaim_heap) = {
+         // Use the physical device that will actually render. No model name
+         // heuristic, and no changes to CPU count, shader features or clocks.
+         let mut driver = vk::PhysicalDeviceDriverProperties::default();
+         let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+         // SAFETY: the chosen device belongs to this live Vulkan 1.3 instance.
+         unsafe { raw.get_physical_device_properties2(physical.raw(), &mut props) };
+         let id = props.properties.device_id;
+-        turnip_a840(driver.driver_id, id)
++        (
++            driver.driver_id == vk::DriverId::MESA_TURNIP,
++            turnip_a840(driver.driver_id, id),
++        )
+     };
+     let device = rt::Device::new(physical, options)?;
+     #[cfg(target_os = "android")]
+     {
+-        crate::os::set_purge_enabled(reclaim_heap);
++        crate::os::set_turnip_policy(turnip, reclaim_heap);
+         if reclaim_heap {
+             eprintln!("reims-vgpu: Turnip A840 active, Android heap reclaim under memory pressure");
+         }
+     }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index df0cd48..43522b9 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -632,9 +632,15 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
+     /// still, and the state's first draw of the failed one's class makes it again, waiting for
+     /// the make (rt's `Metrics::first_use_unfinished_waits`), failing as a draw rt refuses where
+     /// that make fails too.
+     fn finish(&self) -> Result<(), String> {
+-        super::pipeline::finished(self.rt.finish_pipeline())
++        // This is only the speculative second step, not the state creation
++        // or a draw. rt makes any missing variant on first use.
++        let finish = || super::pipeline::finished(self.rt.finish_pipeline());
++        #[cfg(target_os = "android")]
++        return crate::os::finish_render_if_room(finish);
++        #[cfg(not(target_os = "android"))]
++        finish()
+     }
+ }
+
+ #[cfg(test)]

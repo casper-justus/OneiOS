@@ -33,8 +33,10 @@ pub struct Snapshot {
 /// What `wifi=cell` would give iOS with the phone as it is now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CellUplink {
-    /// the default network is a modem data interface and a slot's data is connected: iOS's data goes over mobile data
+    /// Modem route with one connected slot, or one READY candidate when dumpsys is unavailable.
     MobileData { dev: String, slot: u32, rat: Option<String> },
+    /// The route names a modem interface, but there is no unique data slot to attribute it to.
+    ModemRoute { dev: String },
     /// the default network is One UI's Wi-Fi: iOS gets the Wi-Fi's internet through the NAT, not mobile data
     Wifi { dev: String },
     /// another default network (VPN, USB tethering)
@@ -50,6 +52,7 @@ impl CellUplink {
                 let rat = rat.as_deref().map(|r| format!(" {r}")).unwrap_or_default();
                 format!("over mobile data ({dev}, SIM{}{rat})", slot + 1)
             }
+            CellUplink::ModemRoute { dev } => format!("modem route ({dev}), data SIM unconfirmed"),
             CellUplink::Wifi { dev } => format!("over One UI's Wi-Fi ({dev}), not mobile data"),
             CellUplink::Other { dev } => format!("over {dev} (neither Wi-Fi nor mobile data)"),
             CellUplink::None { reason } => format!("no uplink: {reason}"),
@@ -104,22 +107,25 @@ impl Snapshot {
             return match up.kind {
                 Kind::Cellular => {
                     if self.registry.slots.is_empty() {
-                        // In a session (zygote stopped) or without dumpsys: infer active slot and RAT from getprop.
-                        let ready_slot = self.data_slot().unwrap_or(0);
+                        // IRadio's fallback slot can be locked or absent. A route alone doesn't identify a SIM.
+                        let mut ready =
+                            self.props.sim.iter().enumerate().filter(|(_, s)| **s == props::SimState::Ready);
+                        let (Some((ready_slot, _)), None) = (ready.next(), ready.next()) else {
+                            return CellUplink::ModemRoute { dev: up.dev.clone() };
+                        };
                         let rat = self.prop_rat(ready_slot);
                         CellUplink::MobileData { dev: up.dev.clone(), slot: ready_slot as u32, rat }
                     } else {
-                        let connected = (0..self.slot_count())
-                            .filter_map(|i| self.slot(i))
-                            .find(|s| s.data_state == DataState::Connected);
-                        match connected {
-                            Some(s) => CellUplink::MobileData {
+                        let mut connected = self.registry.slots.iter().filter(|s| s.data_state == DataState::Connected);
+                        match (connected.next(), connected.next()) {
+                            (_, Some(_)) => CellUplink::ModemRoute { dev: up.dev.clone() },
+                            (Some(s), None) => CellUplink::MobileData {
                                 dev: up.dev.clone(),
                                 slot: s.phone_id,
                                 rat: s.data_rat.clone(),
                             },
                             // The route is there but telephony says no slot is connected: a call being torn down.
-                            None => CellUplink::None {
+                            (None, None) => CellUplink::None {
                                 reason: format!("{} is the default route but no slot's data is connected", up.dev),
                             },
                         }
@@ -142,7 +148,7 @@ impl Snapshot {
         }
         let present: Vec<usize> = (0..self.props.sim.len()).filter(|&i| self.props.sim[i].present()).collect();
         if present.is_empty() {
-            return "no SIM (no card and no enabled eSIM profile)".into();
+            return "no SIM reported present".into();
         }
         if let Some(&i) = present.iter().find(|&&i| matches!(self.props.sim[i], props::SimState::Locked(_))) {
             return format!("SIM{} is {}", i + 1, self.props.sim[i].word());
@@ -203,11 +209,7 @@ impl Snapshot {
         if self.props.airplane {
             out += "; airplane mode";
         }
-        if self.subs.modems.is_some()
-            || !self.subs.active.is_empty()
-            || self.subs.stored > 0
-            || self.subs.euicc_enabled.is_some()
-        {
+        if self.subs.known() {
             out += &format!(
                 "; subscriptions {} active ({} eSIM), {} stored ({} eSIM profiles)",
                 self.subs.active.len(),

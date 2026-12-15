@@ -15,6 +15,7 @@
 use crate::backend::{input_format, p010_to_nv12, Backend, Coding, Polled, Session};
 use crate::proto::{MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_P010};
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 const STUB_RING: usize = 16;
 const STUB_HEADROOM: u64 = 65536;
@@ -581,6 +582,7 @@ pub const DEPTHS: [(u32, u32); 6] = [(8, 8), (4, 4), (3, 2), (2, 2), (2, 1), (1,
 struct Frame {
     nv12: Vec<u8>,
     pts_us: i64,
+    at: Instant,
 }
 
 /// A stand-in session (`br_enc_session` of backend_stub.c).
@@ -595,6 +597,9 @@ struct StubSession {
     eos_done: bool,
     /// the RBSP being written: one buffer for the session's life, not one a frame
     work: Vec<u8>,
+    /// How long after its feed a frame is coded (ONEIOS_ENCODER_STUB_LATE_MS, tests/late_output.rs; 0: at once): a
+    /// MediaCodec whose first units come out only after the feeds stopped, as the phone's did in zm153.
+    late: Duration,
 }
 
 impl StubSession {
@@ -649,7 +654,7 @@ impl Session for StubSession {
             }
             frame[..need].to_vec()
         };
-        self.ring.push_back(Frame { nv12, pts_us });
+        self.ring.push_back(Frame { nv12, pts_us, at: Instant::now() });
         Ok(())
     }
 
@@ -675,6 +680,9 @@ impl Session for StubSession {
     }
 
     fn poll(&mut self, buf: &mut [u8]) -> Result<Polled, i32> {
+        if self.ring.front().is_some_and(|f| f.at.elapsed() < self.late) {
+            return Ok(Polled::default()); // not coded yet
+        }
         if let Some(f) = self.ring.pop_front() {
             // every frame is an IDR
             let bytes = self.encode(&f.nv12, buf)?;
@@ -718,6 +726,9 @@ impl Backend for StubBackend {
             draining: false,
             eos_done: false,
             work: Vec::new(),
+            late: Duration::from_millis(
+                std::env::var("ONEIOS_ENCODER_STUB_LATE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            ),
         }))
     }
 }

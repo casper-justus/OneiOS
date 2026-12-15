@@ -1,0 +1,92 @@
+From 9265e3bc6c77531cd17a10662cc494d8e625d411 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 09:34:29 +0530
+Subject: [PATCH] OneiOS: cap iOS Apple GPU family at Apple3 when raster order
+ groups are absent
+
+---
+ guest/bundle/src/RgfxFeatureProfile.hpp | 27 ++++++++++++++++++++-----
+ guest/bundle/src/RgfxMetalDevice.mm     |  9 ++++++---
+ 2 files changed, 28 insertions(+), 8 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxFeatureProfile.hpp b/guest/bundle/src/RgfxFeatureProfile.hpp
+index 3607200..f8cbddd 100644
+--- a/guest/bundle/src/RgfxFeatureProfile.hpp
++++ b/guest/bundle/src/RgfxFeatureProfile.hpp
+@@ -58,23 +58,40 @@ constexpr uint64_t forGuest(bool metalHasArchitecture)
+ // families (2001, 2002, 4001, 4002) and the macOS and tvOS feature sets (10000 and up) no.
+ // False where the A15's answer is the host's own (the Common and Metal families, and any value
+ // that names nothing here).
+-constexpr bool iPhoneFamily(int64_t family, bool *answer)
++constexpr bool iPhoneFamily(int64_t family, bool rasterOrderGroups, bool *answer)
+ {
+ #if TARGET_OS_IPHONE
+-	if (family >= 1001 && family <= 1008)
++	// Apple4+ (A11 and newer) guarantees Metal raster order groups (areRasterOrderGroupsSupported),
++	// which makes iOS 27 QuartzCore pick inplace_copy_lph with [[texture(n), raster_order_group(0)]].
++	// On Vulkan drivers without VK_EXT_fragment_shader_interlock (such as Mesa Turnip on Adreno 750),
++	// cap the advertised Apple GPU family at Apple3 (1003), matching OneiOS's hosted S24 Ultra profile.
++	const int64_t maxApple = rasterOrderGroups ? 1008 : 1003;
++	if (family >= 1001 && family <= maxApple)
+ 		return *answer = true, true;
+-	if ((family >= 1009 && family <= 1999) || (family >= 2001 && family <= 2999) ||
++	if ((family > maxApple && family <= 1999) || (family >= 2001 && family <= 2999) ||
+ 	    (family >= 4001 && family <= 4999))
+ 		return *answer = false, true;
++#else
++	(void)family;
++	(void)rasterOrderGroups;
++	(void)answer;
+ #endif
+ 	return false;
+ }
+ 
+-constexpr bool iPhoneFeatureSet(uint64_t set, bool *answer)
++constexpr bool iPhoneFeatureSet(uint64_t set, bool rasterOrderGroups, bool *answer)
+ {
+ #if TARGET_OS_IPHONE
+-	return *answer = set <= 16, true;
++	// MTLFeatureSet_iOS_GPUFamily1_v1 (0) through iOS_GPUFamily5_v1 (16).
++	constexpr uint8_t kSetFamily[17] = {1, 2, 1, 2, 3, 1, 2, 3, 1, 2, 3, 4, 1, 2, 3, 4, 5};
++	if (set >= sizeof(kSetFamily))
++		return *answer = false, true;
++	const uint8_t maxFamily = rasterOrderGroups ? 5 : 3;
++	return *answer = kSetFamily[set] <= maxFamily, true;
+ #else
++	(void)set;
++	(void)rasterOrderGroups;
++	(void)answer;
+ 	return false;
+ #endif
+ }
+diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+index fa4b61b..dbd520b 100644
+--- a/guest/bundle/src/RgfxMetalDevice.mm
++++ b/guest/bundle/src/RgfxMetalDevice.mm
+@@ -2161,9 +2161,11 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+ {
+ 	// By raw value: the blob lists every family of the host's SDK and -1009, the device-info
+ 	// bit the host reports among them; any other value names no family, and is no. On an
+-	// iPhone the Apple and Mac families are the profile's (RgfxFeatureProfile.hpp).
++	// iPhone the Apple and Mac families are the profile's (RgfxFeatureProfile.hpp), capped at
++	// Apple3 when the host Vulkan driver does not expose fragmentShaderPixelInterlock.
+ 	bool answer = false;
+-	if (rgfx_profile::iPhoneFamily(static_cast<int64_t>(gpuFamily), &answer))
++	const bool rog = _caps.valid() && _caps.flag(kRgfxFlagAreRasterOrderGroupsSupported);
++	if (rgfx_profile::iPhoneFamily(static_cast<int64_t>(gpuFamily), rog, &answer))
+ 		return answer;
+ 	return _caps.supportsFamily(static_cast<int64_t>(gpuFamily));
+ }
+@@ -2180,7 +2182,8 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+ - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
+ {
+ 	bool answer = false;
+-	if (rgfx_profile::iPhoneFeatureSet(static_cast<uint64_t>(featureSet), &answer))
++	const bool rog = _caps.valid() && _caps.flag(kRgfxFlagAreRasterOrderGroupsSupported);
++	if (rgfx_profile::iPhoneFeatureSet(static_cast<uint64_t>(featureSet), rog, &answer))
+ 		return answer;
+ 	return _caps.supportsFeatureSet(static_cast<uint64_t>(featureSet));
+ }
+-- 
+2.56.1
+

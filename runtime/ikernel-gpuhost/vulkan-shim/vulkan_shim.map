@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# libidroid_vulkan.so's one exported symbol (vulkan_shim.c): what a Vulkan loader is opened for.
+{
+  global: vkGetInstanceProcAddr;
+  local: *;
+};

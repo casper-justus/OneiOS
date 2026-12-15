@@ -18,7 +18,7 @@ static FIXTURE_AIR: &[u8] = include_bytes!(env!("NMB_FIXTURE_AIR"));
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let Some(path) = args.get(1) else {
-        eprintln!("usage: m2v-rt-check DRIVER.so|DRIVER.dylib [--floor-only | --census FILE... | --pair LIB VERTEX FRAGMENT [FORMAT...] [--raw] | --selftest [--qc FILE]]");
+        eprintln!("usage: m2v-rt-check DRIVER.so|DRIVER.dylib [--floor-only | --census FILE... [--census-threads WxHxD] | --pair LIB VERTEX FRAGMENT [FORMAT...] [--raw] | --selftest [--qc FILE]]");
         return ExitCode::from(2);
     };
     let floor_only = args.iter().any(|a| a == "--floor-only");
@@ -98,7 +98,18 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if let Some(at) = args.iter().position(|a| a == "--census") {
-        return census_all(&physical, &args[at + 1..]);
+        let threads = match args.iter().position(|a| a == "--census-threads") {
+            Some(t) => match args.get(t + 1).and_then(|s| parse_size(s)) {
+                Some(size) => Some(size),
+                None => {
+                    eprintln!("m2v-rt-check: --census-threads WxHxD (e.g. 1024x1x1)");
+                    return ExitCode::from(2);
+                }
+            },
+            None => None,
+        };
+        let files: Vec<String> = args[at + 1..].iter().take_while(|a| !a.starts_with("--")).cloned().collect();
+        return census_all(&physical, &files, threads);
     }
     if let Some(at) = args.iter().position(|a| a == "--pair") {
         return pair(&physical, &args[at + 1..]);
@@ -166,9 +177,17 @@ fn compute(physical: &rt::PhysicalDevice) -> Result<u32, String> {
     Ok(values.iter().enumerate().filter(|(i, v)| **v != 3.0 * *i as f32).count() as u32)
 }
 
-/// `--census FILE...`: each library's census on one device; every failure listed. Exit 0 when no
+/// `WxHxD` as a threadgroup size.
+fn parse_size(text: &str) -> Option<[u32; 3]> {
+    let mut parts = text.split('x').map(|p| p.parse::<u32>().ok().filter(|&n| n > 0));
+    let size = [parts.next()??, parts.next().unwrap_or(Some(1))?, parts.next().unwrap_or(Some(1))?];
+    parts.next().is_none().then_some(size)
+}
+
+/// `--census FILE...`: each library's census on one device; every failure listed. With `--census-threads
+/// WxHxD`, each kernel's pipeline at that threadgroup size too (`census::census`). Exit 0 when no
 /// kernel or pair failed.
-fn census_all(physical: &rt::PhysicalDevice, files: &[String]) -> ExitCode {
+fn census_all(physical: &rt::PhysicalDevice, files: &[String], threads: Option<[u32; 3]>) -> ExitCode {
     let mut options = rt::DeviceOptions::default();
     options.pipeline_cache_dir = std::env::var_os("M2V_CHECK_CACHE").map(Into::into);
     let device = match rt::Device::new(physical, options) {
@@ -195,14 +214,20 @@ fn census_all(physical: &rt::PhysicalDevice, files: &[String]) -> ExitCode {
                 continue;
             }
         };
-        match adreno_metal_bridge_rt::census::census(&device, &indices, &bytes) {
+        match adreno_metal_bridge_rt::census::census(&device, &indices, &bytes, threads) {
             Ok(c) => {
-                println!("census {file}: {} functions, kernels {} ok {} failed, pairs {} ok {} failed, tile functions {}, {} ms",
-                    c.functions, c.kernels_ok, c.kernels_failed, c.pairs_ok, c.pairs_failed, c.tiles, c.time.as_millis());
+                println!("census {file}: {} functions, kernels {} ok {} failed, pairs {} ok {} failed, tile functions {}, constants: {} declare, {} dictionaries refused, {} ms",
+                    c.functions, c.kernels_ok, c.kernels_failed, c.pairs_ok, c.pairs_failed, c.tiles, c.with_constants, c.dictionaries_failed, c.time.as_millis());
+                if let Some([x, y, z]) = threads {
+                    println!(
+                        "  at {x}x{y}x{z}: {} made, {} refused by the driver, {} with no pipeline of their own at that size",
+                        c.sized_ok, c.sized_failed, c.sized_none
+                    );
+                }
                 for (name, why) in &c.failures {
                     println!("  failed {name}: {why}");
                 }
-                failed += c.kernels_failed + c.pairs_failed;
+                failed += c.kernels_failed + c.pairs_failed + c.dictionaries_failed;
             }
             Err(why) => {
                 println!("census {file}: {why}");

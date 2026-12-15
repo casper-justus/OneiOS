@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "ikernel-gpuhost"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Rust port of iDroid's gpu-host (tiann/iDroid gpu/host, commit 3bf37771): the GPU's host process for ikernel"
+publish = false
+
+[lib]
+name = "gpuhost"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ikernel-gpuhost"
+path = "src/main.rs"
+
+[workspace]
+members = [".", "vulkan-shim"]
+
+[dependencies]
+libc = "0.2"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

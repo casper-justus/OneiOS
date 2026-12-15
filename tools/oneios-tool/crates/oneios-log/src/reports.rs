@@ -302,7 +302,7 @@ fn host_cpu(log: &Log, notes: &mut Notes) -> (Table, Table) {
     );
     let mut clocks = Table::new(
         "host clocks (thermal: N s clocks; per cpufreq policy)",
-        &["time", "line", "policy", "cpus", "busy%", "mean_mhz", "top_mhz", "at_top%", "under_half%"],
+        &["time", "line", "policy", "cpus", "busy%", "mean_mhz", "top_mhz", "at_top%", "under_half%", "ceiling_mhz"],
     );
     for r in &log.recs {
         if let Some(text) = host(r, "perf: qos: ") {
@@ -340,7 +340,8 @@ fn host_cpu(log: &Log, notes: &mut Notes) -> (Table, Table) {
             };
             let mut any = false;
             for part in list.split("; ") {
-                // `policy0 (cpu0-1) busy 40%, mean 1478 of 2265 MHz, at the top 33%, under half 33%`
+                // `policy0 (cpu0-1) busy 40%, mean 1478 of 2265 MHz, at the top 33%, under half 33%` (rt-spam2: and `, ceiling
+                // now N MHz` when scaling_max_freq is under the top; blank without)
                 let mut s = Scan::new(part);
                 let Some(policy) = s.num("policy") else {
                     continue;
@@ -348,7 +349,7 @@ fn host_cpu(log: &Log, notes: &mut Notes) -> (Table, Table) {
                 let cpus = part.split_once('(').and_then(|x| x.1.split_once(')')).map_or("", |x| x.0);
                 let mut row = head(r);
                 row.extend([Cell::Int(policy as i64), Cell::text(cpus)]);
-                for label in ["busy ", "mean ", "of ", "at the top ", "under half "] {
+                for label in ["busy ", "mean ", "of ", "at the top ", "under half ", "ceiling now "] {
                     row.push(Cell::int(s.num(label)));
                 }
                 clocks.push(row);

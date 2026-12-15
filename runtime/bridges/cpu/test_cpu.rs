@@ -281,3 +281,39 @@ fn cpu() {
     assert!(plan.n_e == 0 && plan.affinity(0) == 0xf);
     assert!(Topology::read("/nonexistent").is_none());
 }
+
+/// Exynos 2600-shaped fixture: six lower-clock cores, three faster cores and one prime core.
+#[test]
+fn mixed_topology_uses_spare_e_cores_before_sharing_p_cores() {
+    let tmp = TempDir::new("exynos2600");
+    for i in 0..10 {
+        let (khz, first, capacity) = match i {
+            0..=5 => (2_750_000, 0, 550),
+            6..=8 => (3_250_000, 6, 750),
+            _ => (3_800_000, 9, 1024),
+        };
+        let cpu = format!("sys/devices/system/cpu/cpu{i}");
+        tmp.put(&format!("{cpu}/cpu_capacity"), format!("{capacity}\n"));
+        let base = format!("{cpu}/cpufreq");
+        tmp.put(&format!("{base}/cpuinfo_max_freq"), format!("{khz}\n"));
+        tmp.put(&format!("{base}/related_cpus"), format!("{first} {i}\n"));
+    }
+    let t = Topology::read(&tmp.at("sys")).unwrap();
+    assert_eq!((t.n_e, t.n_p), (6, 4));
+
+    // xnuhost makes a cluster-wide plan first, then pin_mask places each vCPU within the plan.
+    let plan = CpuPlan::make_ordered(&t, 8, false, true).unwrap();
+    assert_eq!((plan.n_e, plan.n_p), (4, 4));
+    let pins: Vec<_> = (0..8).map(|i| plan.pin_mask(&plan, i)).collect();
+    assert_eq!(pins, [1, 2, 4, 8, 1 << 9, 1 << 6, 1 << 7, 1 << 8]);
+
+    assert_eq!(CpuPlan::make(&t, 1, false).unwrap().n_e, 0);
+    assert_eq!(CpuPlan::make(&t, 4, false).unwrap().n_e, 1);
+    // A truly oversubscribed P cluster still uses the shared mask.
+    let mut small = t.clone();
+    small.cpu.drain(..4);
+    small.n_e = 2;
+    let shared = CpuPlan::make(&small, 8, false).unwrap();
+    assert_eq!((shared.n_e, shared.n_p), (2, 6));
+    assert_eq!(shared.pin_mask(&shared, 2), small.mask_of(P));
+}

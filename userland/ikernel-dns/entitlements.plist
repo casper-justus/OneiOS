@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.SystemConfiguration.SCDynamicStore-write-access</key>
+    <dict>
+        <key>keys</key>
+        <array>
+            <string>State:/Network/Service/dev.idroid.en0/IPv4</string>
+            <string>State:/Network/Service/dev.idroid.en0/DNS</string>
+        </array>
+        <key>patterns</key>
+        <array>
+            <string>^State:/Network/Service/[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}/(IPv4|DNS)$</string>
+        </array>
+    </dict>
+</dict>
+</plist>

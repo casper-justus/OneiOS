@@ -263,9 +263,20 @@ impl Shared {
                         result = s.sink.clone().map(|k| (k, DecEvent::Format(layout)));
                     }
                     DEC_MSG_FRAME => {
-                        let decode_us = payload.get(..4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-                        let frame =
-                            DecEvent::Frame { index: m.a, bytes: m.b, pts: m.pts, error: m.c & 1 != 0, decode_us };
+                        // decode, wait, place (rt-spam3); a helper before it sends the decode time alone
+                        let word = |i: usize| {
+                            payload.get(4 * i..4 * i + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        };
+                        let (decode_us, wait_us, place_us) = (word(0), word(1), word(2));
+                        let frame = DecEvent::Frame {
+                            index: m.a,
+                            bytes: m.b,
+                            pts: m.pts,
+                            error: m.c & 1 != 0,
+                            decode_us,
+                            wait_us,
+                            place_us,
+                        };
                         result = s.sink.clone().map(|k| (k, frame));
                     }
                     _ => {}

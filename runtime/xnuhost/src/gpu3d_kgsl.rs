@@ -251,7 +251,7 @@ struct Pending {
 /// class from them, the frame its last GEM_SUBMIT started (for the fence that follows), and each ring's last
 /// retirement. `shown`: the render server reads one of its surfaces; `shared`: another process does (the render
 /// server or not); Pages, create_blob. `slow`, `slow_max`: its fences over FENCE_SLOW_US since the last 10 s line.
-#[derive(Clone, Copy)]
+// Keep this non-Copy: each state also owns 256 pending fence slots.
 struct StatCtx {
     id: u32,
     render: bool,
@@ -722,7 +722,7 @@ impl Kgsl {
         // for future cross-context attachments.
         if chunks.len() == 1 {
             let c = chunks.pop().unwrap();
-            d2k::set_guest_blob_chunks(id, blob_id, vec![(c.fd, c.size)]).map_err(|_| Errno(libc::EINVAL))?;
+            d2k::set_guest_blob(id, blob_id, c.fd, c.size).map_err(|_| Errno(libc::EINVAL))?;
         } else if chunks.len() > 1 {
             let copies: Result<Vec<_>, Errno> = chunks.iter().map(|c| Ok((dup(c)?, c.size))).collect();
             let copies = copies.map_err(|_| Errno(libc::EINVAL))?;
@@ -762,7 +762,7 @@ impl Kgsl {
             if s.ctx[si].shown {
                 return;
             }
-            let c = s.ctx[si];
+            let c = &s.ctx[si];
             let was = c.cls;
             let cls = s.class_of(c.name(), c.hint[0], c.hint[1], true);
             let seen = &mut s.ctx[si];
@@ -846,14 +846,15 @@ impl Gpu3d for Kgsl {
             let mut g = st();
             let Some(s) = g.as_mut() else { return };
             let Some(i) = s.ctx.iter().position(|c| c.id == id) else { return };
-            let c = s.ctx[i];
+            let c = &s.ctx[i];
             // Unfenced submissions (and an older guest) carry no hint: the last one the context had stays.
             if c.said && h[0] & policy::HINT_VALID == 0 {
                 return;
             }
             let first = !c.said;
+            let was = c.cls;
             let changed = first || c.hint[0] != h[0] || c.hint[1] != h[1];
-            let new_cls = if changed { s.class_of(c.name(), h[0], h[1], c.shown) } else { c.cls };
+            let new_cls = if changed { s.class_of(c.name(), h[0], h[1], c.shown) } else { was };
             let ctx = &mut s.ctx[i];
             ctx.hint[2] = h[2];
             if changed {
@@ -865,7 +866,7 @@ impl Gpu3d for Kgsl {
             if !changed {
                 return;
             }
-            let said = first || new_cls != c.cls;
+            let said = first || new_cls != was;
             if said {
                 s.context_lines += 1;
             }
@@ -873,15 +874,15 @@ impl Gpu3d for Kgsl {
             // animation-window Top residency floor so app-open animations do not drop Mid/Governor across launch faults.
             let display_on = !OFF_LEVEL.load(Ordering::Relaxed)
                 || (onebridges::brightness::display_on() && !crate::display::is_headless());
-            let anim_action =
-                if display_on && !ctx.render && new_cls == Class::Front && (first || c.cls != Class::Front) {
-                    s.pol.anim_activity(now_us() * 1000)
-                } else {
-                    Action::None
-                };
+            let anim_action = if display_on && !ctx.render && new_cls == Class::Front && (first || was != Class::Front)
+            {
+                s.pol.anim_activity(now_us() * 1000)
+            } else {
+                Action::None
+            };
             (
                 first,
-                c.cls,
+                was,
                 new_cls,
                 ctx.lowest,
                 ctx.shown,
@@ -949,7 +950,8 @@ impl Gpu3d for Kgsl {
     }
 
     fn submit(&self, id: u32, commands: &[u8]) -> Result<(), Errno> {
-        if !d2k::context_exists(id) || commands.len() & 3 != 0 {
+        // Virgl resolves the context while submitting; don't take its mutex for a separate lookup.
+        if id == 0 || commands.len() & 3 != 0 {
             return Err(Errno(libc::EINVAL));
         }
         // The level for this work, before it reaches KGSL (policy.rs): a frame of the render server, or of a foreground
@@ -962,7 +964,8 @@ impl Gpu3d for Kgsl {
                     None => (Action::None, false, false, Class::Default),
                     Some(i) => {
                         let now = now_us() * 1000;
-                        let c = s.ctx[i];
+                        let c = &s.ctx[i];
+                        let lowest_was = c.lowest;
                         let display_off = OFF_LEVEL.load(Ordering::Relaxed)
                             && (!onebridges::brightness::display_on() || crate::display::is_headless());
                         let (action, next, lowest) = if display_off {
@@ -974,10 +977,13 @@ impl Gpu3d for Kgsl {
                             // KGSL's lowest level for a background context (gpu-priority=1) at a still screen, unless other
                             // work is queued, another process reads its surfaces, or its own oldest fence has waited past
                             // the bound (lowest_for).
-                            let oldest = (0..STAT_RINGS).filter_map(|r| c.oldest(r)).map(|p| p.at).min().unwrap_or(0);
-                            let lowest = c.cls == Class::Background
-                                && s.priority_on
-                                && s.pol.lowest_for(now, s.fg_pending, c.shared, oldest * 1000);
+                            let lowest = if c.cls == Class::Background && s.priority_on {
+                                let oldest =
+                                    (0..STAT_RINGS).filter_map(|r| c.oldest(r)).map(|p| p.at).min().unwrap_or(0);
+                                s.pol.lowest_for(now, s.fg_pending, c.shared, oldest * 1000)
+                            } else {
+                                false
+                            };
                             (action, next, lowest)
                         };
                         if lowest {
@@ -987,7 +993,7 @@ impl Gpu3d for Kgsl {
                         ctx.next = next;
                         ctx.has_next = next.budget_us != 0;
                         ctx.lowest = lowest;
-                        (action, lowest, c.lowest, c.cls)
+                        (action, lowest, lowest_was, ctx.cls)
                     }
                 }
             };
@@ -1014,7 +1020,8 @@ impl Gpu3d for Kgsl {
     }
 
     fn submit_fence(&self, id: u32, ring: u32, fence: u64) -> Result<(), Errno> {
-        if !d2k::context_exists(id) {
+        // As with submit, the actual operation validates the context under the renderer lock.
+        if id == 0 {
             return Err(Errno(libc::EINVAL));
         }
         let mut pushed = false;
@@ -1354,7 +1361,7 @@ pub fn open(
     };
     let caps = capset.caps;
     let mut s = St {
-        ctx: Box::new([StatCtx::EMPTY; STAT_CTX]),
+        ctx: Box::new([const { StatCtx::EMPTY }; STAT_CTX]),
         since: 0,
         t: Totals::default(),
         holds: 0,

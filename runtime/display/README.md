@@ -193,7 +193,9 @@ The hosted AHardwareBuffer path waits for a release fence or completion notifica
   buffer's format and dataspace and the guest frame's pixels.
 - **Leaving.** On SIGTERM, SIGINT or SIGHUP it removes its layers and exits 0. When xnuhost closes the socket without
   that (since 2026-11-25), it removes its layers and **connects again**, up to 8 times (`connecting again (N of 8; a guest
-  restart in place)`): a guest restart in place (iOS restarting itself, or its kernel starting the Data store over for a
+  restart in place)`), only with `--session DIR` (a session): with `--socket PATH` (`displayctl test`) the socket closing
+  ends the helper with exit 0 (since 2026-12-13; before, `displayctl test` reported `FAILED` with "the helper did not
+  leave within 3 s" on a display that showed every frame, issue #289). A guest restart in place (iOS restarting itself, or its kernel starting the Data store over for a
   new seed, the first boot of every new image) re-execs xnuhost, which makes the socket again and waits 10 s for a
   helper. Before, the helper left there, xnuhost logged `display: no helper connected within 10 s`, and iOS ran on with
   nothing on the panel (phone, v0.1.30, the first boot of a 27.2.1 image). When xnuhost ended for good the return kills

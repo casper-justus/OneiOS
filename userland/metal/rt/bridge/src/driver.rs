@@ -69,10 +69,51 @@ impl Driver {
     }
 }
 
+/// Whether the device's driver is Turnip: by its driver ID (`VkPhysicalDeviceDriverProperties`, Vulkan 1.2), or by a
+/// device name that begins with "Turnip". The name alone does not say it: Turnip names a device "Turnip Adreno (TM)
+/// 750" only where freedreno's own name of the GPU begins with "FD" (`tu_device.cc`), and the Adreno 830's is "Adreno
+/// (TM) 830", so the S25 Ultra's device is "Adreno (TM) 830 (raytracing disabled)" (zm122's iOS log, Vision's
+/// MLGPUComputeDevice line). The options asked of Turnip alone by the name (rt 0057's textures in place, rt 0005's
+/// DONT_CARE stores) were never on there: zm118 to zm122 ran `host_in_place=1` with every texture over a surface
+/// still a copy (`GK ob 27/59M ... co 27` in backboardd with no camera, `GO host ... u1`).
+pub fn is_turnip(instance: &rt::Instance, physical: &rt::PhysicalDevice) -> bool {
+    let (_, raw) = instance.raw();
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+    // SAFETY: the instance listed the device, and is Vulkan 1.1 or later (rt's floor is 1.3).
+    unsafe { raw.get_physical_device_properties2(physical.raw(), &mut properties) };
+    let id = driver.driver_id;
+    turnip(id, &device_name(instance, physical))
+}
+
+/// [`is_turnip`]'s rule, of a driver ID and a device name.
+pub(crate) fn turnip(id: vk::DriverId, name: &str) -> bool {
+    id == vk::DriverId::MESA_TURNIP || name.starts_with("Turnip")
+}
+
 /// The device's name, as the driver answers it.
 pub fn device_name(instance: &rt::Instance, physical: &rt::PhysicalDevice) -> String {
     let (_, raw) = instance.raw();
     // SAFETY: the instance listed the device.
     let properties = unsafe { raw.get_physical_device_properties(physical.raw()) };
     properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turnip;
+    use ash::vk;
+
+    /// The S25 Ultra's device has no "Turnip" in its name (zm122: "Adreno (TM) 830 (raytracing disabled)"), the S24
+    /// Ultra's has ("Turnip Adreno (TM) 750"): both are Turnip by the driver's ID, and a driver that answers no ID is by
+    /// such a name. Lavapipe and ANV (the host tests' devices) are not.
+    #[test]
+    fn turnip_is_known_by_its_driver_id_whatever_the_device_is_named() {
+        assert!(turnip(vk::DriverId::MESA_TURNIP, "Adreno (TM) 830 (raytracing disabled)"));
+        assert!(turnip(vk::DriverId::MESA_TURNIP, "Turnip Adreno (TM) 750"));
+        assert!(turnip(vk::DriverId::default(), "Turnip Adreno (TM) 750"));
+        assert!(!turnip(vk::DriverId::default(), "Adreno (TM) 830 (raytracing disabled)"));
+        assert!(!turnip(vk::DriverId::MESA_LLVMPIPE, "llvmpipe (LLVM 20.1.2, 256 bits)"));
+        assert!(!turnip(vk::DriverId::INTEL_OPEN_SOURCE_MESA, "Intel(R) Iris(R) Xe Graphics (RPL-P)"));
+    }
 }

@@ -44,11 +44,67 @@ fn client_config() -> Arc<rustls::ClientConfig> {
     }))
 }
 
+// Only the native launchd job sets this home (oneios-sapd/src/native.rs).
+// Hosted XNU and host-side asset fetches must keep using the system resolver.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn uses_ikernel_dns() -> bool {
+    cfg!(target_os = "ios")
+        && std::env::var_os("SAPD_HOME").as_deref()
+            == Some(std::ffi::OsStr::new("/private/var/oneios/native-sapd/sapd-home"))
+}
+
+#[cfg(target_os = "ios")]
+fn resolve4(host: &str, out: &mut [u8]) -> std::io::Result<usize> {
+    let mut len = out.len();
+    // SAFETY: iKernel reads exactly host.len() bytes (no NUL) and writes up to
+    // len bytes of packed IPv4 addresses. All buffers live through the call.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"net.idroid.resolve4".as_ptr(),
+            out.as_mut_ptr().cast(),
+            &mut len,
+            host.as_ptr().cast_mut().cast(),
+            host.len(),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(len)
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn ikernel_addrs(
+    host: &str,
+    port: u16,
+    lookup: impl FnOnce(&str, &mut [u8]) -> std::io::Result<usize>,
+) -> std::io::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    // The resolver reads the live DHCP configuration on each call. Preserve
+    // empty answers and errors so the next warm-up can retry after a change.
+    let mut buf = [0u8; 512];
+    let len = lookup(host, &mut buf)?;
+    if len > buf.len() || len % 4 != 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid iKernel DNS reply"));
+    }
+    Ok(buf[..len].chunks_exact(4).map(|a| SocketAddr::from(([a[0], a[1], a[2], a[3]], port))).collect())
+}
+
+fn resolve(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    #[cfg(target_os = "ios")]
+    if uses_ikernel_dns() {
+        return ikernel_addrs(host, port, resolve4);
+    }
+    Ok((host, port).to_socket_addrs()?.collect())
+}
+
 /// Connect to `host:port`, preferring IPv4 (the host's IPv6 is unreachable and
 /// a plain client has no happy-eyeballs fallback). A short per-address timeout
 /// keeps a dead family from stalling the whole request.
 fn connect(host: &str, port: u16) -> std::io::Result<TcpStream> {
-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    let addrs = resolve(host, port)?;
     if addrs.is_empty() {
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no address for host"));
     }
@@ -303,6 +359,42 @@ impl Seek for RangedFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_dns_retries_after_empty_answer_and_preserves_address_order() {
+        let host = "example.invalid";
+        assert!(ikernel_addrs(host, 443, |_, _| Ok(0)).unwrap().is_empty());
+        let addrs = ikernel_addrs(host, 8443, |name, out| {
+            assert_eq!(name, host);
+            out[..8].copy_from_slice(&[192, 0, 2, 1, 198, 51, 100, 2]);
+            Ok(8)
+        })
+        .unwrap();
+        assert_eq!(addrs, [SocketAddr::from(([192, 0, 2, 1], 8443)), SocketAddr::from(([198, 51, 100, 2], 8443))]);
+    }
+
+    #[test]
+    fn native_dns_rejects_malformed_replies_and_propagates_errors() {
+        use std::io::ErrorKind;
+        for len in [3, 516] {
+            let err = ikernel_addrs("example.invalid", 443, |_, _| Ok(len)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
+        let err = ikernel_addrs("example.invalid", 443, |_, _| Err(ErrorKind::TimedOut.into())).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn numeric_hosts_need_no_dns() {
+        let addrs = ikernel_addrs("192.0.2.1", 443, |_, _| panic!("queried literal")).unwrap();
+        assert_eq!(addrs, resolve("192.0.2.1", 443).unwrap());
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn host_uses_system_dns() {
+        assert!(!uses_ikernel_dns());
+    }
 
     #[test]
     fn user_agent_set() {

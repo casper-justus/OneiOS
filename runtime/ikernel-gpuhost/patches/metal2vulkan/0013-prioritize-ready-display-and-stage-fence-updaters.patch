@@ -1,0 +1,452 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 14 Dec 2026 10:44:00 +0530
+Subject: [PATCH] Honor display priority when room opens and stage held fence updates
+
+A room hold has no scheduled callbacks until submission. Compare its
+effective priority with ready work and preserve hold order on ties.
+Follow required fence producers to a real group or an earlier held
+head so a high-priority waiter cannot repeatedly close an empty group.
+Avoid taking unrelated event mutexes under the submit lock.
+Check held work using submission state and counters. Since patch 0005,
+a held command stays committed until the actual Vulkan submission.
+
+---
+ crates/metal2vulkan-runtime/src/submit.rs | 171 ++++++++++++++++-----
+ .../metal2vulkan-runtime/src/tests/command.rs      |  50 +++++-
+ .../crates/metal2vulkan-runtime/src/tests/fence.rs |  24 ++-
+ .../metal2vulkan-runtime/src/tests/labels.rs       |   1 +
+ 4 files changed, 191 insertions(+), 55 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 540f0abe9aebb3521ffda856c1d75e8e976b7363..17aa9160fb8d905936cae4db582985381b464096 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -2462,29 +2462,25 @@ impl WorkState {
+                 continue;
+             };
+             for (wait_ev, wait_val) in &segment.waits {
+-                let state = lock(&wait_ev.state);
+-                let met = state.floor >= *wait_val || state.submitted >= *wait_val;
+-                drop(state);
+-                if met {
+-                    continue;
+-                }
++                // The work mutex is held here. Only take an event mutex if this
++                // producer can actually satisfy the wait.
+                 if all_signals
+                     .clone()
+                     .any(|(sig_ev, sig_val)| Arc::ptr_eq(sig_ev, wait_ev) && *sig_val >= *wait_val)
+                 {
+-                    return true;
++                    let state = lock(&wait_ev.state);
++                    if state.floor < *wait_val && state.submitted < *wait_val {
++                        return true;
++                    }
+                 }
+             }
+         }
+         false
+     }
+
+-    /// The FIFO whose command buffer goes next, and whether its head waits for room
+-    /// ([`waits_for_room`](Self::waits_for_room)). First a head scheduled while held for room that
+-    /// no longer waits, highest effective priority then earliest held: it was scheduled before
+-    /// anything that comes next. Else, of the committed heads that are ended or whose next segment
+-    /// is ready, and of the first command buffers not yet scheduled behind heads that wait, ended
+-    /// or with every segment's waits met, highest effective priority then earliest committed.
++    /// The next FIFO and whether its candidate only gets marked held for room.
++    /// Within each priority, released holds go first in hold order, then new work
++    /// in commit order. A hold has not fired its scheduled handlers yet.
+     fn next_ready(&self) -> Option<(usize, bool)> {
+         let mut held: Option<(QueuePriority, u64, usize)> = None;
+         let mut best: Option<(QueuePriority, usize, bool, u64)> = None;
+@@ -2535,8 +2531,13 @@ impl WorkState {
+                 best = Some((eff_prio, index, waits, pending.seq));
+             }
+         }
+-        (held.map(|(_, _, index)| (index, false)))
+-            .or(best.map(|(_, index, waits, _)| (index, waits)))
++        // Only ready work can pass a released hold. Preserve hold order on
++        // ties, including a producer with inherited priority.
++        match (held, best) {
++            (Some((p, _, _)), Some((q, index, false, _))) if q > p => Some((index, false)),
++            (Some((_, _, index)), _) => Some((index, false)),
++            (None, best) => best.map(|(_, index, waits, _)| (index, waits)),
++        }
+     }
+
+     /// Whether the head of `fifo` waits in its list, not staged, for room: committed, with
+@@ -2647,12 +2648,8 @@ impl WorkState {
+         });
+     }
+
+-    /// Stages the next ready segment, in commit order, into its queue's group, or ends the next
+-    /// ended command buffer behind its queue's work. A command buffer whose last segment joins a
+-    /// group is scheduled at `now`, its scheduled handlers going to `joined`, but one that
+-    /// presents a drawable, which `submit` schedules once its submission has passed
+-    /// `vkQueueSubmit2`; one ended with nothing held goes to `ended`. Behind a head that waits
+-    /// for room, the next command buffer is scheduled instead ([`hold`](Self::hold)).
++    /// Stage a ready segment, first sending any earlier fence updates it needs.
++    /// A room hold defers scheduling until submission.
+     fn step(
+         &mut self,
+         now: u64,
+@@ -2661,7 +2658,7 @@ impl WorkState {
+         ended: &mut Vec<Ended>,
+     ) -> Step {
+         let counters = &core.counters;
+-        let Some((index, waits)) = self.next_ready() else {
++        let Some((mut index, waits)) = self.next_ready() else {
+             return Step::Idle;
+         };
+         if waits {
+@@ -2669,24 +2666,30 @@ impl WorkState {
+             return Step::Staged;
+         }
+         let stop = self.stop;
+-        let fifo = &mut self.fifos[index];
+-        let Some(entry) = fifo.entries.front_mut() else {
+-            return Step::Idle;
+-        };
+-        if let Some(error) = entry.error {
+-            if let Some(entry) = fifo.entries.pop_front() {
+-                fifo.end(entry, error, ended);
++        // A higher-priority waiter can win again on every pass. If its updater
++        // is held but not staged, closing an empty group makes no progress.
++        // Walk to its FIFO head now. Each such head has a strictly earlier
++        // hold number (updater_held), so this traversal cannot cycle.
++        loop {
++            let fifo = &mut self.fifos[index];
++            let Some(entry) = fifo.entries.front() else {
++                return Step::Idle;
++            };
++            if let Some(error) = entry.error {
++                if let Some(entry) = fifo.entries.pop_front() {
++                    fifo.end(entry, error, ended);
++                }
++                return Step::Staged;
+             }
+-            return Step::Staged;
+-        }
+-        // A command buffer that waits on a fence goes after each command buffer of another queue
+-        // held in a group or for room that updates it, which Metal would have submitted at its
+-        // commit (`crate::fence`): that queue goes through to it first, as a host wait for it
+-        // would send it.
+-        if let Some((other, place)) = self.updater_held(index) {
+-            let fifo = &mut self.fifos[other];
+-            fifo.send_through = fifo.send_through.max(place);
+-            return Step::Goes(other);
++            let Some((other, place)) = self.updater_held(index) else {
++                break;
++            };
++            let updater = &mut self.fifos[other];
++            updater.send_through = updater.send_through.max(place);
++            if updater.group.is_some() {
++                return Step::Goes(other);
++            }
++            index = other;
+         }
+         // If a higher-priority queue is waiting on an event that this lower-priority head signals,
+         // flush any earlier group held ahead of it immediately so the interactive waiter is not delayed.
+@@ -4439,7 +4442,7 @@ impl Upload {
+ }
+
+ #[cfg(test)]
+-mod priority_tests {
++pub(crate) mod priority_tests {
+     use super::*;
+
+     #[test]
+@@ -4458,4 +4461,92 @@ mod priority_tests {
+         assert!(QueuePriority::High > QueuePriority::Normal);
+         assert!(QueuePriority::Normal > QueuePriority::Background);
+     }
++
++    #[cfg(any(m2v_gpu, m2v_cpu_icd))]
++    pub(crate) fn check_held_poster(name: &str, device: crate::Device) {
++        use crate::tests::command::on_device::{finished, Arena, Release};
++        use std::sync::Barrier;
++
++        let mut arena = Arena::new(&device);
++        let poster = device
++            .new_command_queue_with_priority(4, QueuePriority::Background)
++            .unwrap();
++        let display = device
++            .new_command_queue_with_priority(4, QueuePriority::High)
++            .unwrap();
++        let fence = device.new_fence();
++        let source = arena.buffer();
++        let target = arena.buffer();
++        for (dependent, both_held) in [(false, false), (true, false), (true, true)] {
++            // Commit both candidates before the submit thread starts its next pass.
++            let park = Arc::new(Barrier::new(2));
++            let parked = Arc::clone(&park);
++            let gate = display.command_buffer().unwrap();
++            gate.add_scheduled_handler(move |_| {
++                parked.wait();
++                parked.wait();
++            })
++            .unwrap();
++            gate.commit().unwrap();
++            park.wait();
++            let mut release = Release::of(&park);
++            let order = Arc::new(Mutex::new(Vec::new()));
++            let writer = poster.command_buffer().unwrap();
++            let mut blit = writer.blit_command_encoder().unwrap();
++            blit.fill_buffer(&source, 0..64, 1).unwrap();
++            blit.update_fence(&fence).unwrap();
++            blit.end_encoding();
++            let seen = Arc::clone(&order);
++            writer
++                .add_scheduled_handler(move |_| lock(&seen).push("poster"))
++                .unwrap();
++            writer.commit().unwrap();
++            let draw = display.command_buffer().unwrap();
++            let mut blit = draw.blit_command_encoder().unwrap();
++            if dependent {
++                blit.wait_for_fence(&fence).unwrap();
++                blit.copy_from_buffer_to_buffer(&source, 0, &target, 0, 64)
++                    .unwrap();
++            } else {
++                blit.fill_buffer(&target, 0..64, 2).unwrap();
++            }
++            blit.end_encoding();
++            let seen = Arc::clone(&order);
++            draw.add_scheduled_handler(move |_| lock(&seen).push("display"))
++                .unwrap();
++            draw.commit().unwrap();
++            {
++                // Reproduce the first pass after a completion freed room.
++                let core = device.core();
++                let mut state = core.work.lock();
++                let mut hold = |priority| {
++                    let index = state
++                        .fifos
++                        .iter()
++                        .position(|f| f.queue.priority == priority)
++                        .unwrap();
++                    state.hold(index, 0, &core.counters, &mut Vec::new());
++                    assert!(state.fifos[index].entries[0].held.is_some());
++                };
++                hold(QueuePriority::Background);
++                if both_held {
++                    hold(QueuePriority::High);
++                }
++            }
++            release.now();
++            finished(name, &writer);
++            finished(name, &draw);
++            finished(name, &gate);
++            let expected = if dependent {
++                ["poster", "display"]
++            } else {
++                ["display", "poster"]
++            };
++            assert_eq!(
++                *lock(&order),
++                expected,
++                "{name}: dependent={dependent} both_held={both_held}"
++            );
++        }
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index d39300567e0ac7d08768ec083dd671b988267cd3..10e521cda0de3d1b9e619f66ce11047fc2feea9a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -249,6 +249,13 @@ pub(crate) mod on_device {
+     use std::thread;
+     use std::time::{Duration, Instant};
+
++    #[test]
++    fn ready_display_passes_a_held_poster_unless_it_needs_its_fence() {
++        each_device(Label::HeldPoster, |name, _, device| {
++            crate::submit::priority_tests::check_held_poster(name, device);
++        });
++    }
++
+     /// How long a test waits for what must happen.
+     pub(crate) const PATIENCE: Duration = Duration::from_secs(60);
+
+@@ -1700,7 +1707,7 @@ pub(crate) mod on_device {
+     }
+
+     /// An event's signal on a queue with three submissions running waits for room with the group
+-    /// held there, scheduled, as a waiter takes a signal staged as submitted, and a waiter on
++    /// held there, still committed, as a waiter takes a signal staged as submitted, and a waiter on
+     /// another queue that the submit thread holds for that value waits with it: nothing more goes
+     /// before the busy work ends. Then the group, the signaller and the waiter go, and the waiter
+     /// ends after the signaller. For a plain event's value and for a shared event's alike; the
+@@ -1726,7 +1733,13 @@ pub(crate) mod on_device {
+                     // waiter's value neither set nor promised: held in a group behind the busy
+                     // work.
+                     let held = queue_fill(&signaller_queue, &grouped, 1);
+-                    within(name, || held.status() != CommandBufferStatus::Committed);
++                    within(name, || device.core().work.in_flight(held.queue()).1);
++                    assert_eq!(
++                        held.status(),
++                        CommandBufferStatus::Committed,
++                        "{name}: unsent group"
++                    );
++                    let held_before_signal = device.counters().metrics().held_for_room;
+                     assert_eq!(
+                         (waiter.status(), sent()),
+                         (CommandBufferStatus::Committed, AHEAD),
+@@ -1737,12 +1750,12 @@ pub(crate) mod on_device {
+                     (signaller.encode_signal_event(event, 1)).expect("a signal");
+                     signaller.commit().expect("a commit");
+                     within(name, || {
+-                        signaller.status() != CommandBufferStatus::Committed
++                        device.counters().metrics().held_for_room > held_before_signal
+                     });
+                     assert_eq!(
+                         (signaller.status(), waiter.status(), sent()),
+                         (
+-                            CommandBufferStatus::Scheduled,
++                            CommandBufferStatus::Committed,
+                             CommandBufferStatus::Committed,
+                             AHEAD
+                         ),
+@@ -2558,7 +2571,7 @@ pub(crate) mod on_device {
+     /// the cursor with its number, 1 to 5 for A's and 6 for B's, so the log names the command
+     /// buffer that ran just before each (0 for none). `encode(number, command_buffer, after)`
+     /// encodes before (`after` false) and after that copy and fill. A's held work is checked
+-    /// before `body` runs and B commits: A1 and A2 submitted, the rest each scheduled with its
++    /// before `body` runs and B commits: A1 and A2 submitted, the rest still committed with no
+     /// scheduled handler run, `held` saying whether A holds a group and how many A holds for room,
+     /// not yet in a group (`Metrics::held_for_room`): A3 in a group and A4 and A5 for room, or,
+     /// where A3 signals an event, A3 to A5 for room. B's is staged, or held for an event's value,
+@@ -2602,12 +2615,28 @@ pub(crate) mod on_device {
+         let (group, held_for_room) = held;
+         let held = device.counters().metrics().held_for_room;
+         let a_work: Vec<CommandBuffer> = (1..=5).map(|number| logged(&a, number)).collect();
+-        within(name, || scheduled.load(Ordering::SeqCst) == 5);
++        within(name, || {
++            device.counters().metrics().held_for_room - held >= held_for_room
++        });
++        assert_eq!(
++            scheduled.load(Ordering::SeqCst),
++            2,
++            "{name}: only A1 and A2 submitted"
++        );
+         let statuses: Vec<_> = a_work.iter().map(CommandBuffer::status).collect();
+         assert_eq!(
+             (statuses, device.core().work.in_flight(a_work[0].queue())),
+-            (vec![CommandBufferStatus::Scheduled; 5], (2, group)),
+-            "{name}: A's held work, each scheduled"
++            (
++                vec![
++                    CommandBufferStatus::Scheduled,
++                    CommandBufferStatus::Scheduled,
++                    CommandBufferStatus::Committed,
++                    CommandBufferStatus::Committed,
++                    CommandBufferStatus::Committed
++                ],
++                (2, group)
++            ),
++            "{name}: A's held work stays committed until submitted"
+         );
+         let counted = device.counters().metrics().held_for_room - held;
+         assert_eq!(counted, held_for_room, "{name}: A's held for room");
+@@ -2621,6 +2650,11 @@ pub(crate) mod on_device {
+             finished(name, command_buffer);
+             assert_eq!(command_buffer.error(), None, "{name}");
+         }
++        assert_eq!(
++            scheduled.load(Ordering::SeqCst),
++            6,
++            "{name}: every handler ran once"
++        );
+         let contents = log.contents().expect("a Shared buffer");
+         // SAFETY: the buffer is alive and 256 bytes long, and no command writes it now.
+         let words = |at: usize| unsafe { contents.cast::<u32>().as_ptr().add(at).read_volatile() };
+diff --git a/crates/metal2vulkan-runtime/src/tests/fence.rs b/crates/metal2vulkan-runtime/src/tests/fence.rs
+index bf06d578d68f65ea1c6ff6d3aba08e55f07379d3..2a69a7cb4eee9a91c4802adfebf119ea08b4b5ce 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fence.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fence.rs
+@@ -228,7 +228,17 @@ mod on_device {
+         command_buffer
+     }
+
+-    /// Waits until `command_buffer` joined a submission or a group: it is no longer committed.
++    /// A group held behind the busy submissions has no scheduled callback yet.
++    fn grouped(name: &str, device: &Device, updater: &CommandBuffer) {
++        within(name, || device.core().work.in_flight(updater.queue()).1);
++        assert_eq!(
++            updater.status(),
++            CommandBufferStatus::Committed,
++            "{name}: unsent update"
++        );
++    }
++
++    /// Wait for the waiter on the idle queue to be submitted.
+     fn staged(name: &str, command_buffer: &CommandBuffer) {
+         within(name, || {
+             command_buffer.status() != CommandBufferStatus::Committed
+@@ -270,7 +280,7 @@ mod on_device {
+             let fence = device.new_fence();
+             behind_held_update(name, &device, |a, b| {
+                 let updater = update(a, &written, &fence);
+-                staged(name, &updater);
++                grouped(name, &device, &updater);
+                 let waiter = wait(b, &written, &copy, &fence, None);
+                 waiter.commit().expect("a commit");
+                 staged(name, &waiter);
+@@ -294,7 +304,7 @@ mod on_device {
+                 let waiter = wait(b, &written, &copy, &fence, Some(&event));
+                 waiter.commit().expect("a commit");
+                 let updater = update(a, &written, &fence);
+-                staged(name, &updater);
++                grouped(name, &device, &updater);
+                 event.set_signaled_value(1);
+                 staged(name, &waiter);
+                 (updater, waiter)
+@@ -319,7 +329,7 @@ mod on_device {
+             );
+             behind_held_update(name, &device, |a, b| {
+                 let updater = update(a, &written, &fence);
+-                staged(name, &updater);
++                grouped(name, &device, &updater);
+                 let waiter = b.command_buffer().expect("a command buffer");
+                 let mut render =
+                     (waiter.render_command_encoder(&pass(&color, None))).expect("an encoder");
+@@ -336,7 +346,7 @@ mod on_device {
+         });
+     }
+
+-    /// An update on queue A in a command buffer held for room, not yet in a group, scheduled,
++    /// An update on queue A in a command buffer held for room, not yet in a group, still committed,
+     /// which Metal would have submitted at its commit: a wait on queue B committed after it, B
+     /// having nothing in flight, has A go through to the update first, so the wait runs after it
+     /// (`two_queues`: A4 updates, B1 waits). Without that, B1 runs after A2.
+@@ -379,7 +389,7 @@ mod on_device {
+             behind_busy(name, &device, &a, |busy, _, _| {
+                 let work = &device.core().work;
+                 let updater = update(&a, &written, &updated);
+-                staged(name, &updater);
++                grouped(name, &device, &updater);
+                 let waiter = wait(&b, &written, &copy, &never, None);
+                 assert_eq!(
+                     (
+@@ -435,7 +445,7 @@ mod on_device {
+             let fence = device.new_fence();
+             behind_held_update(name, &device, |a, b| {
+                 let updater = update(a, &written, &fence);
+-                staged(name, &updater);
++                grouped(name, &device, &updater);
+                 let waiter = b.command_buffer().expect("a command buffer");
+                 let mut compute =
+                     (waiter.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 5685861f8aee0a03aba64f656a892481530fe349..54ceac827fc8984964a049abae86525617e5868c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -196,6 +196,7 @@ labels! {
+     CoherentTexelsBetweenThreadgroups = "coherent_texels_between_threadgroups",
+     AdjacentPrivatePassBarriers = "adjacent_private_pass_barriers",
+     CommandScheduledAfterSubmit = "command_scheduled_after_submit",
++    HeldPoster = "held_poster",
+     CommandAbandon = "command_abandon",
+     CommandBurst = "command_burst",
+     CommandCalibration = "command_calibration",

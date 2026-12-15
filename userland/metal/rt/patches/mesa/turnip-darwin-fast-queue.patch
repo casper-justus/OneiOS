@@ -1,0 +1,497 @@
+# Turnip's Darwin backend: a second, higher submit queue for a process (the "fast queue"), off unless asked for.
+#
+# A process has one submit queue on the host (dwv.queue_id, one fence ring), so a short job waits behind every longer
+# job the process already sent: on a Galaxy S25 Ultra the iPhone Camera's preview (0.3 ms command buffers, 30 a second)
+# stands 270-480 ms behind a photograph's 450 ms of work in cameracaptured (zm158, zm162: "xnu:cameracaptured 45 (max
+# 508 ms, behind its own queue's earlier work at most 468 ms)"). Holding work back in the runtime did not help and
+# stalled the daemon (docs/gpu.md, zm159, zm161).
+#
+# With TU_DARWIN_FAST_QUEUE=1 and a host that offers two priorities or more (xnuhost's gpu-rings=2: the capset's
+# priorities), the graphics queue family reports one more queue, its last. A device made with that queue gets a second
+# submit queue on the host, one msm priority above the first, on that priority's fence ring (dwv_fast_queue). xnuhost
+# runs a queue above the lowest priority at the front application's KGSL priority (drm2kgsl patch 0016, a ringbuffer of
+# its own that preempts the default one), so what the application submits to that Vulkan queue runs ahead of what the
+# first queue has in flight. The first queue is unchanged.
+#
+# - A fence of the fast queue is its ring's number with bit 31 set (DWV_FENCE_FAST), so a fence alone names its ring:
+#   NativeAdrenoMethodWaitFence waits on the right ring, and NativeAdrenoAbiSubmit.queue (0 or 1) picks the queue.
+# - tu_knl_darwin.cc keeps the fences in flight and the last fence for each of the two queues; a freed BO is given back
+#   once both queues' last fences at its release completed; a device going idle waits for both.
+# - A wait on a sync whose fence is the other queue's is waited for on the CPU before the submission is sent, with
+#   submit_mutex released (as the wait for an unsubmitted sync releases it). One of the queue's own ring is met by the
+#   ring, as before.
+# - Without the switch, with one priority, or on the non-virtio transport nothing changes: no extra queue is reported.
+#   Where the fast queue cannot be made (the first queue at the highest priority already), the Vulkan queue rides the
+#   first submit queue and a warning says so.
+#
+# The runtime that routes work to it is metal2vulkan-rt's (userland/metal/rt, the lanes); nothing uses the queue yet.
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 71b603c..bb16b06 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1882,6 +1882,23 @@ tu_physical_device_init(struct tu_physical_device *device,
+       }
+    }
+ 
++   /* OneiOS (turnip-darwin-fast-queue): one more queue in the graphics family, after its own and the emulated second one:
++    * the fast queue, a submit queue of its own above the first on the host. */
++   device->darwin_fast_queue = -1;
++#ifdef __APPLE__
++   if (tu_darwin_fast_queue()) {
++      for (unsigned i = 0; i < device->num_queue_families; i++) {
++         if (device->queue_families[i].properties->queueFlags &
++             VK_QUEUE_GRAPHICS_BIT) {
++            device->darwin_fast_queue = i;
++            device->darwin_fast_queue_index =
++               device->emulate_second_queue == (int) i ? 2 : device->queue_families[i].properties->queueCount;
++            break;
++         }
++      }
++   }
++#endif
++
+ #ifdef TU_USE_WSI_PLATFORM
+    result = tu_wsi_init(device);
+    if (result != VK_SUCCESS) {
+@@ -2093,6 +2110,8 @@ tu_GetPhysicalDeviceQueueFamilyProperties2(
+ 
+          if (pdevice->emulate_second_queue == (int) i)
+             p->queueFamilyProperties.queueCount = 2;
++         if (pdevice->darwin_fast_queue == (int) i)
++            p->queueFamilyProperties.queueCount = pdevice->darwin_fast_queue_index + 1;
+ 
+          vk_foreach_struct(ext, p->pNext) {
+             switch (ext->sType) {
+@@ -3020,6 +3039,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+           */
+          bool emulated = (q > 0 &&
+                           (int) qfi == physical_device->emulate_second_queue);
++         /* OneiOS (turnip-darwin-fast-queue): the family's fast queue is a queue of its own. */
++         if ((int) qfi == physical_device->darwin_fast_queue &&
++             q == physical_device->darwin_fast_queue_index) {
++            emulated = false;
++            device->queues[qfi][q].darwin_fast = true;
++         }
+ 
+          result = tu_queue_init(device, &device->queues[qfi][q], type,
+                                 global_priority, q, queue_create,
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index 28a2b7b..13d6ccb 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -175,6 +175,11 @@ struct tu_physical_device
+    /** Queue family index with an emulated second queue, or -1 if none */
+    int emulate_second_queue;
+ 
++   /** OneiOS (turnip-darwin-fast-queue): the queue family whose last queue is the fast queue, or -1 if none, and that
++    * queue's index in the family. */
++   int darwin_fast_queue;
++   unsigned darwin_fast_queue_index;
++
+    struct fd_dev_id dev_id;
+    struct fd_dev_info dev_info;
+    const struct fd_dev_info *info;
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 6fb17d6..6c2900e 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -184,9 +184,11 @@ static struct {
+    io_connect_t conn;
+    bool open;
+    pthread_mutex_t lock;
+-   /* Fences of the submissions still possibly in flight, oldest first (the kernel keeps at most eight jobs). */
+-   uint32_t inflight[8];
+-   unsigned inflight_count;
++   /* Fences of the submissions still possibly in flight, oldest first (the kernel keeps at most eight jobs). OneiOS
++    * (turnip-darwin-fast-queue): one list for each submit queue, the first and the fast one (dwv_fast_queue), whose fences are two
++    * sequences. */
++   uint32_t inflight[2][8];
++   unsigned inflight_count[2];
+    /* Transport. On the tablet a sandboxed process (the Metal plugin inside SpringBoard) reaches the driver through the AGX accelerator
+     * service with open type 0x4147, and the sandbox profile decides which external-method selector numbers are admitted, so every ABI
+     * method travels as {magic, method, payload} through one admitted selector (the same tunnel the plugin's own test uses). Direct
+@@ -195,7 +197,7 @@ static struct {
+    uint32_t selector;
+    /* Every method served over the guest's virtio GPU instead (tu_knl_darwin_virtgpu.cc). */
+    bool virtgpu;
+-   uint32_t last_fence;
++   uint32_t last_fence[2];   /* of each submit queue (the fast queue's carry DWV_FENCE_FAST) */
+    NativeAdrenoAbiDeviceInfo info;
+    NativeAdrenoAbiParams params;
+ } dw = { .lock = PTHREAD_MUTEX_INITIALIZER };
+@@ -208,6 +210,9 @@ struct darwin_retired_bo {
+    void *mapping;
+    uint32_t token, fence;
+    bool cacheable, read_only;
++   /* OneiOS (turnip-darwin-fast-queue): the fast submit queue's last fence as the BO was freed; 0 with one queue. Both must
++    * have completed. */
++   uint32_t fence_fast;
+ };
+ 
+ /* A freed BO whose fence completed stays whole (kernel handle, GPU mapping, CPU lease) in a size-class cache and is handed to the next
+@@ -339,8 +344,8 @@ dw_open_virtgpu(struct tu_instance *instance)
+       return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "virtio-gpu DRM context failed: 0x%x", kr);
+    }
+    dw.open = true;
+-   dw.inflight_count = 0;
+-   dw.last_fence = 0;
++   memset(dw.inflight_count, 0, sizeof(dw.inflight_count));
++   memset(dw.last_fence, 0, sizeof(dw.last_fence));
+    return VK_SUCCESS;
+ }
+ 
+@@ -392,8 +397,8 @@ dw_open_connection(struct tu_instance *instance)
+                                "NativeAdreno query failed: 0x%x", kr);
+    }
+    dw.open = true;
+-   dw.inflight_count = 0;
+-   dw.last_fence = 0;
++   memset(dw.inflight_count, 0, sizeof(dw.inflight_count));
++   memset(dw.last_fence, 0, sizeof(dw.last_fence));
+    return VK_SUCCESS;
+ }
+ 
+@@ -469,6 +474,16 @@ darwin_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+    /* The kernel client has queue 0 from open(); every submission rides the one shared ring. Through the virtio GPU that ring is
+     * at the host's default priority, and a queue made with a higher global priority raises it for the process. */
+    queue->msm_queue_id = 0;
++   /* OneiOS (turnip-darwin-fast-queue): the queue made as the fast one takes the transport's second submit queue, above the
++    * first, once the first has its priority (the device makes its queues in order). Where the transport cannot make it, the
++    * queue rides the first submit queue as every queue did. */
++   if (queue->darwin_fast) {
++      if (!dwv_enabled() || dwv_fast_queue() != KERN_SUCCESS) {
++         queue->darwin_fast = false;
++         mesa_logw("darwin: no fast submit queue: the fast Vulkan queue shares the first one's");
++      }
++      return 0;
++   }
+    if (dwv_enabled()) {
+       dwv_set_priority(queue->priority);
+       if (queue->global_priority >= VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR)
+@@ -477,6 +492,15 @@ darwin_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+    return 0;
+ }
+ 
++/* OneiOS (turnip-darwin-fast-queue): whether the graphics family offers one more queue, its last, as the fast queue:
++ * TU_DARWIN_FAST_QUEUE=1 and a host with two priorities or more (dwv_fast_queue_offered, the capset the enumeration read). */
++bool
++tu_darwin_fast_queue(void)
++{
++   const char *text = getenv("TU_DARWIN_FAST_QUEUE");
++   return text && !strcmp(text, "1") && dwv_enabled() && dwv_fast_queue_offered();
++}
++
+ static void
+ darwin_submitqueue_close(struct tu_device *dev, struct tu_queue *queue)
+ {
+@@ -978,6 +1002,8 @@ darwin_reap_locked(struct tu_device *dev, struct darwin_retire_state *retire)
+     * could mistake a later wrapped value for an old observed completion. */
+    uint32_t completed_fence = 0, pending_fence = 0;
+    bool have_completed_fence = false, have_pending_fence = false;
++   uint32_t completed_fast = 0, pending_fast = 0;
++   bool have_completed_fast = false, have_pending_fast = false;
+    /* Every entry is looked at, not only the oldest: one BO behind a fence still in flight must not hold back the completed ones queued
+     * after it (they would miss the cache). Entries that are not done yet keep their order at the front of the ring. */
+    const unsigned total = retire->count;
+@@ -1002,6 +1028,24 @@ darwin_reap_locked(struct tu_device *dev, struct darwin_retire_state *retire)
+             }
+          }
+       }
++      /* OneiOS (turnip-darwin-fast-queue): and the fast queue's fence, polled the same way, its results kept for the sweep. */
++      if (ready && bo->fence_fast) {
++         if (have_pending_fast && bo->fence_fast == pending_fast) {
++            ready = false;
++         } else if (!have_completed_fast || bo->fence_fast != completed_fast) {
++            VkResult result = dw_wait_fence_raw(dev, bo->fence_fast, 0);
++            if (result == VK_TIMEOUT) {
++               ready = false;
++               have_pending_fast = true;
++               pending_fast = bo->fence_fast;
++            } else if (result != VK_SUCCESS) {
++               return retire->failure = result;
++            } else {
++               have_completed_fast = true;
++               completed_fast = bo->fence_fast;
++            }
++         }
++      }
+       if (ready && !(bo->cacheable && darwin_cache_put(dev, retire, bo))) {
+          VkResult released = darwin_release_native(dev, retire, bo->handle, bo->iova, bo->size, &bo->mapping, &bo->token);
+          if (released == VK_NOT_READY)
+@@ -1334,10 +1378,15 @@ static VkResult
+ darwin_wait_idle(struct tu_device *dev)
+ {
+    pthread_mutex_lock(&dw.lock);
+-   uint32_t last = dw.last_fence;
++   const uint32_t last[2] = {dw.last_fence[0], dw.last_fence[1]};
+    pthread_mutex_unlock(&dw.lock);
+-   if (last)
+-      return dw_wait_fence_locked_free(dev, last, UINT64_MAX);   /* the kernel's hangcheck ends a hang */
++   for (unsigned lane = 0; lane < 2; lane++) {
++      if (last[lane]) {
++         VkResult result = dw_wait_fence_locked_free(dev, last[lane], UINT64_MAX);   /* the kernel's hangcheck ends a hang */
++         if (result != VK_SUCCESS)
++            return result;
++      }
++   }
+    return VK_SUCCESS;
+ }
+ 
+@@ -1388,11 +1437,12 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+    }
+    if (retire->count < retire->capacity) {
+       pthread_mutex_lock(&dw.lock);
+-      uint32_t fence = dw.last_fence;
++      uint32_t fence = dw.last_fence[0], fence_fast = dw.last_fence[1];
+       pthread_mutex_unlock(&dw.lock);
+       unsigned slot = (retire->head + retire->count) % retire->capacity;
+       retire->entries[slot] = record;
+       retire->entries[slot].fence = fence;
++      retire->entries[slot].fence_fast = fence_fast;
+       ++retire->count;
+       ++retire->enqueued;
+       darwin_reap_locked(dev, retire);
+@@ -1644,14 +1694,22 @@ const struct vk_sync_type vk_darwin_sync_type = {
+ };
+ 
+ static void
+-darwin_note_fence(uint32_t fence)
++darwin_note_fence(unsigned lane, uint32_t fence)
+ {
+-   if (dw.inflight_count == 8) {
+-      memmove(dw.inflight, dw.inflight + 1, 7 * sizeof(dw.inflight[0]));
+-      dw.inflight_count = 7;
++   if (dw.inflight_count[lane] == 8) {
++      memmove(dw.inflight[lane], dw.inflight[lane] + 1, 7 * sizeof(dw.inflight[lane][0]));
++      dw.inflight_count[lane] = 7;
+    }
+-   dw.inflight[dw.inflight_count++] = fence;
+-   dw.last_fence = fence;
++   dw.inflight[lane][dw.inflight_count[lane]++] = fence;
++   dw.last_fence[lane] = fence;
++}
++
++/* OneiOS (turnip-darwin-fast-queue): the submit queue a Vulkan queue's submissions ride: 1, the fast one, for the queue made as
++ * the fast queue where the transport made its submit queue (darwin_submitqueue_new), else 0. */
++static unsigned
++darwin_queue_lane(const struct tu_queue *queue)
++{
++   return queue->darwin_fast ? 1 : 0;
+ }
+ 
+ /* One kernel submission of up to NativeAdrenoAbiMaxBuffers indirect buffers; while the kernel's ring has no room (kIOReturnBusy, as msm
+@@ -1661,9 +1719,10 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
+                     unsigned count, uint32_t *fence)
+ {
+    struct tu_device *dev = queue->device;
++   const unsigned lane = darwin_queue_lane(queue);
+    NativeAdrenoAbiSubmit req = {};
+    req.buffer_count = count;
+-   req.queue = 0;
++   req.queue = lane;
+    for (unsigned i = 0; i < count; i++)
+       req.buffers[i] = entries[i];
+ 
+@@ -1678,7 +1737,7 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
+          return vk_device_set_lost(&dev->vk, "submit failed: 0x%x", kr);
+ 
+       pthread_mutex_lock(&dw.lock);
+-      uint32_t oldest = dw.inflight_count ? dw.inflight[0] : 0;
++      uint32_t oldest = dw.inflight_count[lane] ? dw.inflight[lane][0] : 0;
+       pthread_mutex_unlock(&dw.lock);
+       if (!oldest)
+          sched_yield();
+@@ -1721,6 +1780,20 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+       /* tu_queue_submit() holds submit_mutex here (tu_queue.cc), which the wait releases while it sleeps. */
+       while (s->state == DARWIN_SYNC_UNSIGNALED)
+          pthread_cond_wait(&dev->timeline_cond, &dev->submit_mutex);
++      /* OneiOS (turnip-darwin-fast-queue): with two submit queues only a fence of this queue's own ring is met by the ring. One
++       * of the other queue's is waited for here, before this submission is sent, with submit_mutex released as the wait above
++       * releases it: the other queue's submissions go on meanwhile, and this queue's later ones follow this one. The runtime
++       * sends the fast queue only what uses nothing the first queue has in flight, so the wait is the first queue's for the fast
++       * one's short work. */
++      if (s->state == DARWIN_SYNC_FENCE && dw.last_fence[1] &&
++          ((s->fence & DWV_FENCE_FAST) != 0) != (darwin_queue_lane(queue) != 0)) {
++         const uint32_t other = s->fence;
++         pthread_mutex_unlock(&dev->submit_mutex);
++         VkResult waited = dw_wait_fence_raw(dev, other, UINT64_MAX);
++         pthread_mutex_lock(&dev->submit_mutex);
++         if (waited != VK_SUCCESS)
++            return waited;
++      }
+    }
+ 
+    uint32_t fence = 0;
+@@ -1759,14 +1832,16 @@ darwin_queue_submit(struct tu_queue *queue, void *_submit,
+          if (result != VK_SUCCESS)
+             return result;
+          pthread_mutex_lock(&dw.lock);
+-         darwin_note_fence(chunk_fence);
++         darwin_note_fence(darwin_queue_lane(queue), chunk_fence);
+          pthread_mutex_unlock(&dw.lock);
+          fence = chunk_fence;
+       }
+       p_atomic_set(&queue->fence, fence);
+    } else {
+       /* Nothing to run: the signals resolve with the last earlier submission. */
+-      fence = p_atomic_read(&queue->fence) > 0 ? (uint32_t)p_atomic_read(&queue->fence) : 0;
++      /* (-1: none yet. The fast queue's fences have their top bit set, turnip-darwin-fast-queue.) */
++      const int last = p_atomic_read(&queue->fence);
++      fence = last != -1 ? (uint32_t)last : 0;
+    }
+ 
+    for (uint32_t i = 0; i < signal_count; i++) {
+diff --git a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
+index 7666dcf..1b9ea37 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
+@@ -106,6 +106,9 @@ static struct {
+    volatile uint8_t *shmem;
+    uint32_t shmem_handle, seqno;
+    uint32_t queue_id, ring, submit_fence, priority, queue_flags;
++   /* OneiOS (turnip-darwin-fast-queue): a second submit queue, one priority above the first on that priority's fence ring, for the
++    * Vulkan queue made as the fast one (dwv_fast_queue). Its fences carry DWV_FENCE_FAST. */
++   struct { uint32_t queue_id, ring, submit_fence; bool made; } fast;
+    uint64_t next_blob_id;
+    struct dwv_bo *bos;
+    uint32_t bo_capacity;
+@@ -327,6 +330,7 @@ dwv_open(void)
+       dwv.ring = queue.prio + 1;
+       dwv.submit_fence = 0;
+       dwv.next_blob_id = 1;
++      dwv.fast.made = false;
+    }
+    pthread_mutex_unlock(&dwv.lock);
+    if (kr != KERN_SUCCESS) {
+@@ -351,7 +355,8 @@ dwv_set_priority(uint32_t priority)
+ {
+    kern_return_t kr = KERN_SUCCESS;
+    pthread_mutex_lock(&dwv.lock);
+-   if (dwv.shmem && priority < dwv.priority && !dwv.submit_fence) {
++   /* (Not once the fast queue was made one above it, turnip-darwin-fast-queue.) */
++   if (dwv.shmem && priority < dwv.priority && !dwv.submit_fence && !dwv.fast.made) {
+       struct { uint32_t flags, prio, id; } queue = {dwv.queue_flags, priority, 0};
+       kr = vg_ioctl_simple(DWV_MSM_SUBMITQUEUE_NEW, &queue, sizeof(queue));
+       if (kr == KERN_SUCCESS) {
+@@ -366,6 +371,43 @@ dwv_set_priority(uint32_t priority)
+    return kr;
+ }
+ 
++/* OneiOS (turnip-darwin-fast-queue): whether a second, higher submit queue can be made: the host offers two priorities or more
++ * (its capset, read at the first open; gpu-rings=2 on xnuhost), each a fence ring of its own. With one priority two queues would
++ * share one ring, whose fences retire in order, and the second queue would gain nothing. */
++bool
++dwv_fast_queue_offered(void)
++{
++   return dwv_priorities() >= 2;
++}
++
++/* OneiOS (turnip-darwin-fast-queue): makes the process's second submit queue, one priority above the first (which stays as it
++ * is, at the host's lowest unless the application raised it), on that priority's fence ring. The host runs it ahead of the first
++ * queue's work (xnuhost's drm2kgsl: a queue above the lowest priority at the front application's KGSL priority, a ringbuffer
++ * that preempts the default one), and each queue's fences are a sequence of their own. Fails where the host offers one priority
++ * or the first queue is at the highest already. */
++kern_return_t
++dwv_fast_queue(void)
++{
++   kern_return_t kr = KERN_SUCCESS;
++   pthread_mutex_lock(&dwv.lock);
++   if (!dwv.shmem || dwv_priorities() < 2 || !dwv.priority) {
++      kr = kIOReturnUnsupported;
++   } else if (!dwv.fast.made) {
++      struct { uint32_t flags, prio, id; } queue = {0, dwv.priority - 1, 0};
++      kr = vg_ioctl_simple(DWV_MSM_SUBMITQUEUE_NEW, &queue, sizeof(queue));
++      if (kr == KERN_SUCCESS) {
++         dwv.fast.queue_id = queue.id;
++         dwv.fast.ring = queue.prio + 1;
++         dwv.fast.submit_fence = 0;
++         dwv.fast.made = true;
++      }
++      os_log(OS_LOG_DEFAULT, "dwv: fast submit queue: status 0x%x, first queue %u at priority %u (ring %u), fast queue %u at %u (ring %u)",
++             kr, dwv.queue_id, dwv.priority, dwv.ring, dwv.fast.queue_id, dwv.priority - 1, dwv.fast.ring);
++   }
++   pthread_mutex_unlock(&dwv.lock);
++   return kr;
++}
++
+ /* A submit queue flag of the host's drm2kgsl, beyond msm's: the queue's submissions have a deadline (a compositor's frames), and
+  * the host runs the GPU at full clock while they run rather than at what its governor makes of the GPU's load -- the governor
+  * kept a 2048x2732 compositor's frames at 160 MHz a third of the time, 4.5 ms a pass where 1200 MHz takes 1.5. A host that knows
+@@ -624,21 +666,24 @@ dwv_submit(const NativeAdrenoAbiSubmit *req, NativeAdrenoAbiSubmitReply *reply)
+    ccmd.header[0] = DWV_CCMD_GEM_SUBMIT;
+    ccmd.header[1] = size;
+    ccmd.header[2] = ++dwv.seqno;
+-   ccmd.queue_id = dwv.queue_id;
++   /* OneiOS (turnip-darwin-fast-queue): queue 1 of the ABI is the fast submit queue, where it was made. */
++   const bool fast = req->queue == 1 && dwv.fast.made;
++   ccmd.queue_id = fast ? dwv.fast.queue_id : dwv.queue_id;
+    ccmd.nr_bos = nr_bos;
+    ccmd.nr_cmds = req->buffer_count;
+-   ccmd.fence = ++dwv.submit_fence;
++   ccmd.fence = fast ? ++dwv.fast.submit_fence : ++dwv.submit_fence;
+    memcpy(packed, &ccmd, head);
+    memcpy(packed + head, ccmd.bos, bos_bytes);
+    memcpy(packed + head + bos_bytes, ccmd.cmds, cmds_bytes);
+    uint8_t exec[sizeof(struct droidvm_virtgpu_execbuffer) + sizeof(packed)];
+-   const struct droidvm_virtgpu_execbuffer e = {DROIDVM_VIRTGPU_EXEC_FENCE, dwv.ring, size, 0};
++   const struct droidvm_virtgpu_execbuffer e = {DROIDVM_VIRTGPU_EXEC_FENCE, fast ? dwv.fast.ring : dwv.ring, size, 0};
+    memcpy(exec, &e, sizeof(e));
+    memcpy(exec + sizeof(e), packed, size);
+    struct droidvm_virtgpu_execbuffer_reply fenced = {};
+    kern_return_t kr = vg_call(DROIDVM_VIRTGPU_EXECBUFFER, exec, sizeof(e) + size, &fenced, sizeof(fenced));
++   /* The fast queue's fences are its ring's numbers with DWV_FENCE_FAST set, so a fence alone names its ring (WaitFence). */
+    if (kr == KERN_SUCCESS)
+-      reply->fence = fenced.fence;
++      reply->fence = fast ? ((fenced.fence & ~(uint64_t)DWV_FENCE_FAST) | DWV_FENCE_FAST) : fenced.fence;
+    return kr;
+ }
+ 
+@@ -772,7 +817,10 @@ dwv_call_locked(uint32_t method, const void *in, size_t in_size, void *out, size
+       if (in_size != sizeof(NativeAdrenoAbiWaitFence))
+          return kIOReturnBadArgument;
+       const NativeAdrenoAbiWaitFence *req = (const NativeAdrenoAbiWaitFence *)in;
+-      const struct droidvm_virtgpu_wait_fence wait = {dwv.ring, 0, req->fence, req->timeout_ns};
++      /* OneiOS (turnip-darwin-fast-queue): a fence of the fast queue waits on that queue's ring. */
++      const bool fast = (req->fence & DWV_FENCE_FAST) && dwv.fast.made;
++      const struct droidvm_virtgpu_wait_fence wait = {fast ? dwv.fast.ring : dwv.ring, 0,
++                                                      fast ? (req->fence & ~(uint64_t)DWV_FENCE_FAST) : req->fence, req->timeout_ns};
+       return vg_call(DROIDVM_VIRTGPU_WAIT_FENCE, &wait, sizeof(wait), NULL, 0);
+    }
+    case NativeAdrenoMethodCreateQueue:
+diff --git a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h
+index 18a3a49..81b9112 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h
++++ b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.h
+@@ -18,6 +18,11 @@ kern_return_t dwv_open(void);
+ uint32_t dwv_priorities(void);
+ kern_return_t dwv_set_priority(uint32_t priority);
+ kern_return_t dwv_set_deadline(void);
++/* OneiOS (turnip-darwin-fast-queue): the fences of the fast submit queue carry this bit (a fence is otherwise its ring's number). */
++#define DWV_FENCE_FAST 0x80000000u
++/* Whether the host offers the priorities a second, higher submit queue needs, and that queue, made once. */
++bool dwv_fast_queue_offered(void);
++kern_return_t dwv_fast_queue(void);
+ void dwv_close(void);
+ /* One NativeAdreno ABI method, as dw_call would make it. */
+ kern_return_t dwv_call(uint32_t method, const void *in, size_t in_size, void *out, size_t out_size);
+diff --git a/src/freedreno/vulkan/tu_queue.h b/src/freedreno/vulkan/tu_queue.h
+index 2003f56..7498e19 100644
+--- a/src/freedreno/vulkan/tu_queue.h
++++ b/src/freedreno/vulkan/tu_queue.h
+@@ -39,7 +39,16 @@ struct tu_queue
+    unsigned render_pass_idx;
+ 
+    int fence;           /* timestamp/fence of the last queue submission */
++
++   /* OneiOS (turnip-darwin-fast-queue): the queue was made as its family's fast queue (tu_darwin_fast_queue): its submissions
++    * ride the Darwin transport's second, higher submit queue. Set before tu_queue_init; cleared where that queue cannot be
++    * made. */
++   bool darwin_fast;
+ };
++
++/* OneiOS (turnip-darwin-fast-queue): whether the graphics family offers one more queue, its last, as the fast queue
++ * (tu_knl_darwin.cc). */
++bool tu_darwin_fast_queue(void);
+ VK_DEFINE_HANDLE_CASTS(tu_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
+ 
+ VkResult

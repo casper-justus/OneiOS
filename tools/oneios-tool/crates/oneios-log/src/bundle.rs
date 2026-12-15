@@ -18,12 +18,16 @@ use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use oneios_common::logs::rel_path_of;
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The raw-bytes cap of a bundle without "max_bytes".
-pub const DEFAULT_MAX_BYTES: u64 = 64 << 20;
+/// Zero leaves private bundles without an application-level size cap.
+pub const DEFAULT_MAX_BYTES: u64 = 0;
+/// Decimal 100 MB compressed ZIP limit for an attested report.
+pub const TRACKER_MAX_BYTES: u64 = 100_000_000;
+/// Expanded ZIP scan limit, also used to bound selected-source reads.
+const TRACKER_SCAN_BYTES: u64 = 256 << 20;
 /// The report draft is cut here (`report.md`).
 const REPORT_MAX: usize = 32 << 10;
 /// The raw bytes of one base64 chunk of the streamed zip (its base64 stays under 64 KiB).
@@ -41,6 +45,8 @@ pub struct Bundle {
     pub files: Vec<(String, u64)>,
     /// Logs that were asked for and are not there.
     pub missing: Vec<String>,
+    /// Logs shortened or omitted in the tracker bundle, for the app and the ZIP manifest.
+    pub reductions: Vec<String>,
     /// The logs' bytes together, before redaction and packing.
     pub raw_bytes: u64,
     /// The zip's size.
@@ -63,6 +69,7 @@ pub struct Bundle {
 /// and GitHub; the tests round-trip it.
 struct Zip<W: Write> {
     out: W,
+    compression: Compression,
     /// `(name, crc, packed, plain, dos time, dos date, offset)` per member, for the central directory.
     entries: Vec<(String, u32, u32, u32, u16, u16, u32)>,
     written: u64,
@@ -70,7 +77,7 @@ struct Zip<W: Write> {
 
 impl<W: Write> Zip<W> {
     fn new(out: W) -> Zip<W> {
-        Zip { out, entries: Vec::new(), written: 0 }
+        Zip { out, compression: Compression::default(), entries: Vec::new(), written: 0 }
     }
 
     fn add(&mut self, name: &str, data: &[u8], mtime: Option<SystemTime>) -> std::io::Result<()> {
@@ -79,7 +86,7 @@ impl<W: Write> Zip<W> {
             crc.update(data);
             crc.sum()
         };
-        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(6));
+        let mut encoder = DeflateEncoder::new(Vec::new(), self.compression);
         encoder.write_all(data)?;
         let packed = encoder.finish()?;
         let (date, time) = dos_time(mtime);
@@ -185,8 +192,20 @@ pub fn file_name_of(id: &str) -> String {
 /// `logs/xnuhost-<epoch>.log`, the update logs (`logs/update-*.log`) when there are any, and the small ones —
 /// iOS's live log, the switch, the return, the display helper, the watchdog feeder, the USB watcher. Missing
 /// ones are named in the bundle, not an error.
-fn default_ids(stage: &str) -> Vec<String> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum History {
+    #[default]
+    Legacy,
+    Latest,
+    All,
+}
+
+fn default_ids(stage: &str, history: History) -> Vec<String> {
     let mut ids = vec!["xnuhost".to_owned()];
+    if history == History::Latest {
+        ids.extend(["ioslog", "switch", "return", "display", "watchdog", "usb"].map(str::to_owned));
+        return ids;
+    }
     let mut earlier: Vec<(u64, String)> = std::fs::read_dir(format!("{stage}/logs"))
         .into_iter()
         .flatten()
@@ -198,7 +217,8 @@ fn default_ids(stage: &str) -> Vec<String> {
         })
         .collect();
     earlier.sort();
-    ids.extend(earlier.iter().rev().take(5).map(|(_, name)| format!("logs/{name}")));
+    let archives = if history == History::All { earlier.len() } else { 5 };
+    ids.extend(earlier.iter().rev().take(archives).map(|(_, name)| format!("logs/{name}")));
     let mut updates: Vec<String> = std::fs::read_dir(format!("{stage}/logs"))
         .into_iter()
         .flatten()
@@ -218,7 +238,15 @@ fn default_ids(stage: &str) -> Vec<String> {
 /// `switch`, `return`, `display`, `watchdog` or `feeder`, `usb`, `logs/xnuhost-<epoch>.log`), `session` for the
 /// session's log, or an update log `logs/update-<stamp>.log`.
 pub fn stage_inputs(stage: &str, include: &[String]) -> Result<(Vec<Input>, Vec<String>)> {
-    let wanted = if include.is_empty() { default_ids(stage) } else { include.to_vec() };
+    stage_inputs_for_history(stage, include, History::Legacy)
+}
+
+pub fn stage_inputs_for_history(
+    stage: &str,
+    include: &[String],
+    history: History,
+) -> Result<(Vec<Input>, Vec<String>)> {
+    let wanted = if include.is_empty() { default_ids(stage, history) } else { include.to_vec() };
     let mut inputs: Vec<Input> = Vec::new();
     let mut missing = Vec::new();
     for id in &wanted {
@@ -253,8 +281,8 @@ pub fn checked_total(inputs: &[Input], max_bytes: u64) -> Result<u64, String> {
     let mut total = 0u64;
     for input in inputs {
         let size = std::fs::metadata(&input.path).map_err(|e| format!("{}: {e}", input.path.display()))?.len();
-        total += size;
-        if total > max_bytes {
+        total = total.checked_add(size).ok_or("the combined log size exceeds u64")?;
+        if max_bytes != 0 && total > max_bytes {
             return Err(format!(
                 "the logs are over the cap already at {}: {} bytes together, \"max_bytes\" is {max_bytes}",
                 input.name, total
@@ -273,58 +301,246 @@ pub struct Options<'a> {
     pub report: Option<&'a str>,
     /// Redact every log (the default); off, the bundle is for the owner's own machine only.
     pub redact: bool,
-    /// The raw-bytes cap ([`checked_total`] refuses above it before the work).
+    /// Source cap for private bundles, ZIP cap for tracker bundles. Zero uses the destination default.
     pub max_bytes: u64,
+}
+
+/// A compact comparison alongside explicitly selected raw logs. Read only startup
+/// records from the same log, never the phone's current configuration.
+fn session_switches(text: &str) -> String {
+    use std::collections::BTreeMap;
+
+    let mut version = "not recorded";
+    let mut switches = BTreeMap::new();
+    for line in text.lines().filter(|line| line.starts_with('[')) {
+        let Some((stamp, payload)) = line[1..].split_once("] ") else { continue };
+        if stamp.trim().parse::<f64>().is_err() {
+            continue;
+        }
+        let Some(host) = payload.strip_prefix("xnuhost I ") else { continue };
+        if host.starts_with("xnuhost: session ABI") {
+            version = "not recorded";
+            switches.clear();
+        } else if let Some(v) = host.strip_prefix("versions: runtime ").and_then(|v| v.split_whitespace().next()) {
+            let numeric = v.strip_prefix('v').unwrap_or(v);
+            let fields: Vec<_> = numeric.strip_suffix("-dev").unwrap_or(numeric).split('.').collect();
+            if fields.len() == 3
+                && fields.iter().all(|s| !s.is_empty() && s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                version = v;
+            }
+        } else if let Some(words) = host
+            .strip_prefix("switches: ")
+            .and_then(|s| s.split_once(" (docs/switches.md)").map(|(words, _)| words))
+            .or_else(|| host.strip_prefix("performance switches: "))
+        {
+            for (key, value) in words.split_whitespace().filter_map(|word| word.split_once('=')) {
+                // Never copy arbitrary args, paths, identity keys, or values out of the log.
+                let n = |max: u32| {
+                    !value.is_empty()
+                        && value.len() <= 7
+                        && value.bytes().all(|b| b.is_ascii_digit())
+                        && value.parse::<u32>().is_ok_and(|n| n <= max)
+                };
+                let accepted = match key {
+                    "display" => matches!(value, "drm" | "shm" | "none"),
+                    "display-resolution" => matches!(value, "auto" | "native" | "balanced"),
+                    "display-hz" => value == "auto" || n(240),
+                    "display-ack" => matches!(value, "send" | "done"),
+                    "display-present" => matches!(value, "ahb" | "window"),
+                    "display-post" => matches!(value, "serial" | "apart"),
+                    "display-drm-gpu-blit"
+                    | "display-strips"
+                    | "gpu-frame-offload"
+                    | "timer-coalesce"
+                    | "frame-gap-probe"
+                    | "ram-ondemand"
+                    | "task-trim"
+                    | "s25-case-cpu-cap" => {
+                        matches!(value, "0" | "1")
+                    }
+                    "gpu-kgsl-ui-rb" => matches!(value, "0" | "1" | "2"),
+                    "gpu-level" => matches!(value, "deadline" | "hold" | "governor"),
+                    "gpu-down" => matches!(value, "governor" | "bottom"),
+                    "session-mode" => matches!(value, "hosted" | "takeover"),
+                    "uclamp-rule" => matches!(value, "work" | "all"),
+                    "cpu-ui-hold-ms" | "gpu-anim-hold-ms" => n(10_000),
+                    "sensors-hz" => n(1_000),
+                    "ram-session-reserve-mib" => n(65_536),
+                    "thermal-cap-dwell-ms" => n(1_800_000),
+                    "thermal-cap-uclamp-max" => value == "off" || n(1_024),
+                    _ => false,
+                };
+                if accepted {
+                    switches.insert(key, value);
+                }
+            }
+        }
+    }
+    let mut row = format!("runtime: {version}\n");
+    if switches.is_empty() {
+        row.push_str("performance switches: not recorded\n");
+    } else {
+        for (key, value) in switches {
+            row.push_str(&format!("{key}={value}\n"));
+        }
+    }
+    row
 }
 
 /// Collect, redact, check and pack: the zip goes to `out`, what it holds comes back. The engine's `--check` rescan
 /// runs over every redacted log before it is packed; a survivor fails the bundle.
 pub fn build(inputs: &[Input], o: &Options, out: &mut dyn Write) -> Result<Bundle> {
+    build_selected(inputs, o, false, true, out)
+}
+
+/// Attested uploads preserve the complete selected text after redaction.
+pub fn build_for_tracker(inputs: &[Input], o: &Options, out: &mut dyn Write) -> Result<Bundle> {
+    build_selected(inputs, o, true, true, out)
+}
+
+pub fn build_selected(
+    inputs: &[Input],
+    o: &Options,
+    for_tracker: bool,
+    include_metrics: bool,
+    out: &mut dyn Write,
+) -> Result<Bundle> {
+    if for_tracker && !o.redact {
+        bail!("tracker bundles must be redacted");
+    }
+    build_inner(
+        inputs,
+        o,
+        for_tracker.then(|| if o.max_bytes == 0 { TRACKER_MAX_BYTES } else { o.max_bytes.min(TRACKER_MAX_BYTES) }),
+        include_metrics,
+        out,
+    )
+}
+
+#[cfg(test)]
+fn tracker_priority(name: &str) -> u8 {
+    match name {
+        "xnuhost-session.log" => 0,
+        "ioslog.log" | "ioslog-last-boot.txt" => 1,
+        _ if name.starts_with("xnuhost-") => 3,
+        _ if name.starts_with("update-") => 4,
+        _ => 2,
+    }
+}
+
+fn clean_member(engine: &mut Engine, text: &str, name: &str) -> Result<String> {
+    let (clean, _, _) = engine.redact(text);
+    if !engine.scan(&clean).is_empty() {
+        bail!("an identifier survived redaction in {name}; attach nothing");
+    }
+    Ok(clean)
+}
+
+fn build_inner(
+    inputs: &[Input],
+    o: &Options,
+    tracker_cap: Option<u64>,
+    include_metrics: bool,
+    out: &mut dyn Write,
+) -> Result<Bundle> {
     let mut engine = Engine::new();
-    let mut redacted: Vec<(String, u64, Vec<u8>)> = Vec::new();
+    // Pack one log at a time. Neither all raw logs nor all redacted logs stay in memory.
+    let mut zip = Zip::new(Vec::new());
+    if tracker_cap.is_some() {
+        zip.compression = Compression::best();
+    }
+    let mut redacted_bytes = 0;
+    let now = Some(SystemTime::now());
     let mut manifest = String::from("# redaction manifest: counts only, never values\n");
     let mut bundle = Bundle { missing: Vec::new(), ..Default::default() };
     let mut summary_source: Option<(String, String)> = None;
+    let mut session_settings = String::new();
+    if tracker_cap.is_some() && inputs.len() > 253 {
+        bail!("the tracker supports at most 253 selected log files; choose fewer");
+    }
+    if tracker_cap.is_some() {
+        checked_total(inputs, TRACKER_SCAN_BYTES)
+            .map_err(|why| anyhow!("could not pack all selected logs within the 256 MiB source limit: {why}"))?;
+    }
     for input in inputs {
-        let bytes = std::fs::read(&input.path).map_err(|e| anyhow!("{}: {e}", input.path.display()))?;
+        let bytes = if tracker_cap.is_some() {
+            let mut bytes = Vec::new();
+            let left = TRACKER_SCAN_BYTES - bundle.raw_bytes;
+            std::fs::File::open(&input.path)
+                .and_then(|file| file.take(left + 1).read_to_end(&mut bytes))
+                .map_err(|e| anyhow!("{}: {e}", input.name))?;
+            if bytes.len() as u64 > left {
+                bail!("selected logs exceed the 256 MiB source limit; choose fewer sessions or share a private ZIP");
+            }
+            bytes
+        } else {
+            std::fs::read(&input.path).map_err(|e| anyhow!("{}: {e}", input.path.display()))?
+        };
         let plain = bytes.len() as u64;
+        let name = if o.redact { clean_member(&mut engine, &input.name, "member name")? } else { input.name.clone() };
+        // A text log may carry stray NULs (a C string's padding printed as is, a tail the filesystem zero-filled
+        // after a crash). Drop them: the rest is still text, and the scanner then sees the bytes on both sides
+        // joined, never split. A log that is not UTF-8 even without its NULs stays binary.
+        let nuls = if o.redact { bytes.iter().filter(|&&b| b == 0).count() } else { 0 };
+        let bytes = if nuls > 0 { bytes.into_iter().filter(|&b| b != 0).collect() } else { bytes };
+        let unreadable = std::str::from_utf8(&bytes).is_err();
+        let duplicate = bundle.files.iter().any(|(existing, _)| existing == &name);
+        if o.redact && (unreadable || duplicate) {
+            if tracker_cap.is_some() {
+                let why = if duplicate { "is selected twice" } else { "is not UTF-8 text" };
+                bail!("{name} {why}, so it cannot be safely redacted as a distinct UTF-8 log; nothing uploaded");
+            }
+            bundle.reductions.push(format!("{name}: omitted (not UTF-8, or a duplicate member)"));
+            continue;
+        }
         bundle.raw_bytes += plain;
-        let binary = bytes[..bytes.len().min(8192)].contains(&0);
-        let keep = binary || !o.redact;
-        let data = if keep {
-            manifest.push_str(&format!(
-                "{}: kept as is ({})\n",
-                input.name,
-                if binary { "binary (NUL in the first 8 KiB)" } else { "redact off" }
-            ));
+        let data = if !o.redact {
+            manifest.push_str(&format!("{name}: kept as is (redact off)\n"));
             bytes
         } else {
             let (text, counts, lines) = engine.redact(&String::from_utf8_lossy(&bytes));
             let line = if counts.is_empty() {
-                format!("{}: no identifier found\n", input.name)
+                format!("{name}: no identifier found\n")
             } else {
-                format!("{}: {} ({} line(s))\n", input.name, fmt_counts(&counts), lines)
+                format!("{name}: {} ({} line(s))\n", fmt_counts(&counts), lines)
             };
             manifest.push_str(&line);
+            if nuls > 0 {
+                manifest.push_str(&format!("{name}: {nuls} NUL byte(s) dropped\n"));
+            }
+            if name == "xnuhost-session.log"
+                || name
+                    .strip_prefix("xnuhost-")
+                    .and_then(|n| n.strip_suffix(".log"))
+                    .is_some_and(|n| n.parse::<u64>().is_ok())
+            {
+                use std::fmt::Write as _;
+                let _ = writeln!(session_settings, "\n[{name}]");
+                session_settings.push_str(&session_switches(&text));
+            }
             if input.name == "xnuhost-session.log" {
                 summary_source = Some((input.path.display().to_string(), text.clone()));
             }
             for (line, kind) in engine.scan(&text) {
-                bundle.survivors.push(format!("{}:{line}: {kind}", input.name));
+                bundle.survivors.push(format!("{name}:{line}: {kind}"));
             }
             text.into_bytes()
         };
-        bundle.files.push((input.name.clone(), plain));
-        redacted.push((input.name.clone(), plain, data));
+        bundle.files.push((name.clone(), plain));
+        let mtime = std::fs::metadata(&input.path).and_then(|m| m.modified()).ok();
+        redacted_bytes += data.len() as u64;
+        if tracker_cap.is_some() && redacted_bytes > TRACKER_SCAN_BYTES {
+            bail!("the redacted tracker bundle exceeds the {TRACKER_SCAN_BYTES}-byte scan limit");
+        }
+        zip.add(&name, &data, mtime.or(now)).map_err(|e| anyhow!("{name}: {e}"))?;
     }
-    manifest.push_str(&format!("total: {}\n", fmt_counts(engine.totals())));
-    bundle.redactions = engine.totals().clone();
     if !bundle.survivors.is_empty() {
         bail!("{} identifier(s) survived the redaction (file:line on stderr): attach nothing", bundle.survivors.len());
     }
     bundle.summary = summary_text(&summary_source);
     let mut telem_summary = String::new();
-    if let Some((path, text)) = &summary_source {
+    if let Some((path, text)) = summary_source.as_ref().filter(|_| include_metrics) {
         let mut t = crate::telemetry::extract(text);
         if let Some(stage_dir) = std::path::Path::new(path).parent().and_then(|p| p.parent()) {
             t.config = crate::telemetry::redacted_config_lines(&stage_dir.display().to_string(), &mut engine);
@@ -334,33 +550,52 @@ pub fn build(inputs: &[Input], o: &Options, out: &mut dyn Write) -> Result<Bundl
     }
 
     // report.md: the user's draft, cut at 32 KiB on a character boundary.
-    let mut report = Vec::new();
+    let mut report = String::new();
     if let Some(text) = o.report {
-        let cut = text.char_indices().nth(REPORT_MAX).map_or(text.len(), |(at, _)| at);
-        report.extend_from_slice(&text.as_bytes()[..cut]);
-        if cut < text.len() {
-            report.extend_from_slice(b"\n\n[the report was cut at 32 KiB]\n");
+        let clean = if o.redact { clean_member(&mut engine, text, "report.md")? } else { text.to_owned() };
+        let cut = clean.floor_char_boundary(clean.len().min(REPORT_MAX));
+        report.push_str(&clean[..cut]);
+        if cut < clean.len() {
+            report.push_str("\n\n[the report was cut at 32 KiB]\n");
+            if o.redact {
+                report = clean_member(&mut engine, &report, "report.md")?;
+            }
         }
     }
 
-    // The zip: the logs, the report, the manifest and the summary.
-    let mtime = Some(SystemTime::now());
-    let mut zip = Zip::new(Vec::new());
-    for ((name, _, data), input) in redacted.iter().zip(inputs) {
-        let mtime = std::fs::metadata(&input.path).and_then(|m| m.modified()).ok().or(mtime);
-        zip.add(name, data, mtime).map_err(|e| anyhow!("{}: {e}", name))?;
+    for reduction in &bundle.reductions {
+        manifest.push_str(&format!("{reduction}\n"));
     }
-    if !report.is_empty() {
-        zip.add("report.md", &report, mtime).map_err(|e| anyhow!("report.md: {e}"))?;
-    }
-    zip.add("redaction-manifest.txt", manifest.as_bytes(), mtime).map_err(|e| anyhow!("manifest: {e}"))?;
+    manifest.push_str(&format!("total: {}\n", fmt_counts(engine.totals())));
+    bundle.redactions = engine.totals().clone();
     let mut sum_text = summary_txt(&bundle);
+    if !session_settings.is_empty() {
+        sum_text.push_str("\n== Recorded session settings (from the selected logs) ==\n");
+        sum_text.push_str(&session_settings);
+    }
     if !telem_summary.is_empty() {
         sum_text.push_str("\n== worked / failed / config ==\n");
         sum_text.push_str(&telem_summary);
     }
-    zip.add("summary.txt", sum_text.as_bytes(), mtime).map_err(|e| anyhow!("summary: {e}"))?;
+    if o.redact {
+        sum_text = clean_member(&mut engine, &sum_text, "summary.txt")?;
+    }
+    if tracker_cap.is_some() {
+        let total_text = redacted_bytes + (report.len() + manifest.len() + sum_text.len()) as u64;
+        if total_text > TRACKER_SCAN_BYTES {
+            bail!("the redacted tracker bundle exceeds the {TRACKER_SCAN_BYTES}-byte scan limit");
+        }
+    }
+
+    if !report.is_empty() {
+        zip.add("report.md", report.as_bytes(), now).map_err(|e| anyhow!("report.md: {e}"))?;
+    }
+    zip.add("redaction-manifest.txt", manifest.as_bytes(), now).map_err(|e| anyhow!("manifest: {e}"))?;
+    zip.add("summary.txt", sum_text.as_bytes(), now).map_err(|e| anyhow!("summary: {e}"))?;
     let bytes = zip.finish().map_err(|e| anyhow!("the zip could not be written: {e}"))?;
+    if tracker_cap.is_some_and(|cap| bytes.len() as u64 > cap) {
+        bail!("the compressed tracker bundle exceeds the upload limit");
+    }
     let mut hash = Sha256::new();
     hash.update(&bytes);
     bundle.sha256 = hex(&hash.finalize());
@@ -369,14 +604,11 @@ pub fn build(inputs: &[Input], o: &Options, out: &mut dyn Write) -> Result<Bundl
     Ok(bundle)
 }
 
-/// The `log summary` health of the session's log, computed from its redacted text (written to a temp file for the
-/// parser). None, with a note in `summary.txt`, when the log could not be parsed.
+/// The `log summary` health of the session's log, computed directly from its redacted text.
 fn summary_text(source: &Option<(String, String)>) -> Option<String> {
     let (_path, text) = source.as_ref()?;
-    let tmp =
-        oneios_common::job::temp(std::env::temp_dir().join(format!("oneios-log-bundle-{}.log", std::process::id())));
-    std::fs::write(tmp.path(), text).ok()?;
-    crate::parse::load(tmp.path()).ok().map(|log| crate::summary::report(&log, Default::default(), false))
+    let log = crate::parse::parse("xnuhost-session.log", text.as_bytes());
+    Some(crate::summary::report(&log, Default::default(), false))
 }
 
 /// `summary.txt`: the bundle's own contents and counts (the app shows it before opening the logs).
@@ -388,6 +620,9 @@ fn summary_txt(bundle: &Bundle) -> String {
     }
     for id in &bundle.missing {
         text.push_str(&format!("{id}: not there\n"));
+    }
+    for note in &bundle.reductions {
+        text.push_str(&format!("{note}\n"));
     }
     text.push_str(&format!("logs: {} bytes raw\n", bundle.raw_bytes));
     text.push_str(&format!(
@@ -426,7 +661,7 @@ pub struct Args {
     /// Keep the identifiers as they are: the bundle is for the owner's own machine only
     #[arg(long = "no-redact")]
     pub no_redact: bool,
-    /// Refuse when the logs are more than this many bytes together
+    /// Refuse when the logs are more than this many bytes together (0 leaves the size uncapped)
     #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_MAX_BYTES)]
     pub max_bytes: u64,
     /// The zip to write (default ./oneios-logs-<stamp>.zip)
@@ -496,6 +731,7 @@ fn stamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     /// A stand-in stage with planted identifiers; the tests' bundle around it.
     struct Stage {
@@ -693,8 +929,181 @@ mod tests {
         let inputs = vec![stage.input("xnuhost")];
         let total = checked_total(&inputs, DEFAULT_MAX_BYTES).unwrap();
         assert!(total > 0);
+        std::fs::File::options().write(true).open(&inputs[0].path).unwrap().set_len(75_000_000).unwrap();
+        assert_eq!(checked_total(&inputs, DEFAULT_MAX_BYTES).unwrap(), 75_000_000);
         let why = checked_total(&inputs, 10).unwrap_err();
         assert!(why.contains("over the cap") && why.contains("max_bytes"), "{why}");
+    }
+
+    #[test]
+    fn tracker_keeps_complete_lines_and_redacts_report_text() {
+        let stage = Stage::new("tracker");
+        let ioslog = PathBuf::from(stage.stage()).join(rel_path_of("ioslog").unwrap());
+        let original = "first event\r\n".to_owned()
+            + &"oversize log marker\n".repeat(900)
+            + "latest S24 frame\nref_Z0123456789abcdef0123456789abcdef01234567Z\nkey_A4111111111111111Z\n";
+        std::fs::write(&ioslog, &original).unwrap();
+        let (inputs, _) = stage_inputs(&stage.stage(), &[]).unwrap();
+        let options = Options { report: Some("id=A4111111111111111Z"), redact: true, max_bytes: 16384 };
+        assert!(checked_total(&inputs, options.max_bytes).is_err());
+        let mut zip = Vec::new();
+        let bundle = build_for_tracker(&inputs, &options, &mut zip).unwrap();
+        assert!(bundle.reductions.is_empty());
+        let files: BTreeMap<_, _> = unzip(&zip).into_iter().collect();
+        let live = std::str::from_utf8(&files["ioslog.log"]).unwrap();
+        assert_eq!(
+            live,
+            original
+                .replace("0123456789abcdef0123456789abcdef01234567", "[udid:1]")
+                .replace("4111111111111111", "[imei:2]")
+        );
+        assert_eq!(files["report.md"], b"id=A[imei:2]Z");
+        assert!(zip.len() <= options.max_bytes as usize);
+        assert!(build_for_tracker(&inputs, &Options { redact: false, ..options }, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn tracker_accepts_compressible_logs_above_the_wire_limit() {
+        let stage = Stage::new("tracker-large");
+        let input = stage.input("switch");
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&input.path).unwrap());
+        let line = "frame ".repeat(128) + "\n";
+        let block = line.repeat(1024);
+        for _ in 0..=TRACKER_MAX_BYTES / block.len() as u64 {
+            file.write_all(block.as_bytes()).unwrap();
+        }
+        file.write_all(b"last event id=A4111111111111111Z\n").unwrap();
+        file.flush().unwrap();
+
+        let mut zip = Vec::new();
+        let options = Options { report: None, redact: true, max_bytes: 0 };
+        let bundle = build_for_tracker(&[input], &options, &mut zip).unwrap();
+        assert!(bundle.raw_bytes > TRACKER_MAX_BYTES);
+        assert!(bundle.zip_bytes <= TRACKER_MAX_BYTES);
+        let (_, log) = unzip(&zip).into_iter().find(|(name, _)| name == "switch.log").unwrap();
+        assert!(log.ends_with(b"last event id=A[imei:1]Z\n"));
+        assert_eq!(log.len() as u64, bundle.raw_bytes - 8);
+    }
+
+    #[test]
+    fn nul_padded_session_logs_upload_without_their_nuls() {
+        // xnuhost printed the SSC's padded sensor names ("STK33F11 Light\0"): 14 NULs in every session log made the
+        // tracker refuse the whole report.
+        let stage = Stage::new("nul-padded");
+        let input = stage.input("xnuhost");
+        std::fs::write(
+            &input.path,
+            b"[1.0] xnuhost I sensors: light 0: \"STK33F11 Light\0\" (Sensortek\0) 5..15 Hz: used\nimei 41111111\x0011111111\n",
+        )
+        .unwrap();
+        let options = Options { report: None, redact: true, max_bytes: DEFAULT_MAX_BYTES };
+        let mut zip = Vec::new();
+        let bundle = build_for_tracker(std::slice::from_ref(&input), &options, &mut zip).unwrap();
+        assert!(bundle.reductions.is_empty());
+        let files: BTreeMap<_, _> = unzip(&zip).into_iter().collect();
+        let log = std::str::from_utf8(&files["xnuhost-session.log"]).unwrap();
+        assert!(log.contains("\"STK33F11 Light\" (Sensortek) 5..15 Hz"), "{log}");
+        // a NUL never splits an identifier away from the scanner
+        assert!(log.contains("imei [imei:1]") && !log.contains("1111111"), "{log}");
+        let manifest = std::str::from_utf8(&files["redaction-manifest.txt"]).unwrap();
+        assert!(manifest.contains("xnuhost-session.log: 3 NUL byte(s) dropped"), "{manifest}");
+    }
+
+    #[test]
+    fn tracker_rejects_unredactable_or_oversize_logs_instead_of_omitting() {
+        let stage = Stage::new("lossless-refuse");
+        let input = stage.input("switch");
+        let options = Options { report: None, redact: true, max_bytes: DEFAULT_MAX_BYTES };
+        build_for_tracker(std::slice::from_ref(&input), &options, &mut Vec::new()).unwrap();
+        std::fs::write(&input.path, b"binary\xff\xfelog").unwrap();
+        let mut zip = Vec::new();
+        assert!(build_for_tracker(std::slice::from_ref(&input), &options, &mut zip)
+            .unwrap_err()
+            .to_string()
+            .contains("safely redacted"));
+        std::fs::File::create(&input.path).unwrap().set_len(TRACKER_SCAN_BYTES + 1).unwrap();
+        assert!(build_for_tracker(&[input], &options, &mut zip)
+            .unwrap_err()
+            .to_string()
+            .contains("256 MiB source limit"));
+        assert!(zip.is_empty());
+    }
+
+    #[test]
+    fn explicit_history_scopes_and_binary_omission() {
+        let stage = Stage::new("history");
+        for n in 0..7 {
+            std::fs::write(stage.root.join(format!("stage/logs/xnuhost-179420000{n}.log")), "previous session\n")
+                .unwrap();
+        }
+        let (latest, _) = stage_inputs_for_history(&stage.stage(), &[], History::Latest).unwrap();
+        assert!(!latest.iter().any(|i| tracker_priority(&i.name) >= 3));
+        let (all, _) = stage_inputs_for_history(&stage.stage(), &[], History::All).unwrap();
+        let archives: Vec<_> = all.iter().filter(|i| tracker_priority(&i.name) == 3).collect();
+        assert_eq!(archives.len(), 9);
+        assert_eq!(archives[0].name, "xnuhost-1794200006.log");
+        let options = Options { report: None, redact: true, max_bytes: 16384 };
+        let mut zip = Vec::new();
+        let bundle = build_selected(&all, &options, true, false, &mut zip).unwrap();
+        assert_eq!(bundle.files.iter().filter(|(n, _)| tracker_priority(n) == 3).count(), 9);
+        assert!(bundle.telemetry.is_none());
+        let old = stage.input("logs/xnuhost-1794200000.log");
+        std::fs::write(&old.path, b"binary\xffdo not share").unwrap();
+        let mut local = Vec::new();
+        let bundle = build(&[old], &options, &mut local).unwrap();
+        assert!(bundle.files.is_empty());
+        assert_eq!(bundle.reductions.len(), 1);
+        assert!(!unzip(&local).iter().any(|(name, _)| name.ends_with(".log")));
+    }
+
+    #[test]
+    fn selected_history_uses_each_logs_recorded_switches() {
+        let stage = Stage::new("recorded-settings");
+        let latest = stage.input("xnuhost");
+        let archive = stage.input("logs/xnuhost-1794000000.log");
+        let incomplete = stage.input("logs/xnuhost-1794100000.log");
+        std::fs::create_dir_all(stage.root.join("stage/config")).unwrap();
+        std::fs::write(stage.root.join("stage/config/xnuhost.conf"), "display-hz=60\n").unwrap();
+        std::fs::write(
+            &latest.path,
+            "[   0.001] xnuhost I xnuhost: session ABI 2\n\
+             [   0.002] xnuhost I versions: runtime 0.1.82 (git unknown)\n\
+             [   0.003] xnuhost I switches: display-hz=120 display-resolution=native (docs/switches.md); all at their defaults\n\
+             [   0.004] xnuhost I performance switches: display=drm display-drm-gpu-blit=0 gpu-level=hold display-strips=1 gpu-kgsl-ui-rb=2\n",
+        ).unwrap();
+        std::fs::write(
+            &archive.path,
+            "[   0.001] xnuhost I versions: runtime 0.1.58 (git unknown)\n\
+             [   0.002] xnuhost I switches: display-hz=90 identity-serial=secret display-strips=3 gpu-kgsl-ui-rb=9 gpu-level=not-a-real-policy (docs/switches.md); all at their defaults\n\
+             [   0.003] guest switches: display-hz=60 (docs/switches.md)\n",
+        ).unwrap();
+        std::fs::write(
+            &incomplete.path,
+            "[   0.001] xnuhost I versions: runtime 0.1.58 (git unknown)\n\
+             [   0.002] xnuhost I switches: display-hz=90 (docs/switches.md); all at their defaults\n\
+             [   0.001] xnuhost I xnuhost: session ABI 2\n",
+        )
+        .unwrap();
+        let options = Options { report: None, redact: true, max_bytes: TRACKER_MAX_BYTES };
+        let mut zip = Vec::new();
+        let bundle = build_selected(&[latest, archive, incomplete], &options, true, false, &mut zip).unwrap();
+        assert!(bundle.telemetry.is_none());
+        let files: BTreeMap<_, _> = unzip(&zip).into_iter().collect();
+        let summary = std::str::from_utf8(&files["summary.txt"]).unwrap();
+        let section = summary.split_once("== Recorded session settings").unwrap().1;
+        assert!(section
+            .contains("[xnuhost-session.log]\nruntime: 0.1.82\ndisplay=drm\ndisplay-drm-gpu-blit=0\ndisplay-hz=120"));
+        assert!(section.contains("display-strips=1\n"));
+        assert!(section.contains("gpu-kgsl-ui-rb=2\n"));
+        assert!(section.contains("[xnuhost-1794000000.log]\nruntime: 0.1.58\ndisplay-hz=90\n"));
+        assert!(
+            section.contains("[xnuhost-1794100000.log]\nruntime: not recorded\nperformance switches: not recorded\n")
+        );
+        for forbidden in
+            ["display-hz=60", "identity-serial", "secret", "not-a-real-policy", "display-strips=3", "gpu-kgsl-ui-rb=9"]
+        {
+            assert!(!section.contains(forbidden), "{forbidden}: {section}");
+        }
     }
 
     #[test]

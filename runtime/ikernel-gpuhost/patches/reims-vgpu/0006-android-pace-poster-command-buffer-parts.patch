@@ -1,0 +1,132 @@
+From: OneiOS maintainers <oneios@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Android: limit eligible wallpaper parts to one 120 Hz interval of queue lead
+
+Shorten the existing split and completion-driven pace budgets for the native host's wallpaper
+queues. Keep the same cut points, event and surface-order bypasses, and failure handling. An
+indivisible encoder can still run longer than a frame.
+
+---
+diff --git a/crates/reims-vgpu/src/graphics/decode/split.rs b/crates/reims-vgpu/src/graphics/decode/split.rs
+--- a/crates/reims-vgpu/src/graphics/decode/split.rs
++++ b/crates/reims-vgpu/src/graphics/decode/split.rs
+@@ -361,13 +361,18 @@
+ impl Estimate {
+     /// Whether a walk cuts its part at an encoder's end, the part walked `walked`, `behind`
+     /// incomplete work its queue committed ("How many parts").
++    #[cfg(test)]
+     pub(crate) fn cuts(self, walked: Duration, behind: bool) -> bool {
++        self.cuts_with_budget(walked, behind, PART_GPU)
++    }
++
++    pub(crate) fn cuts_with_budget(self, walked: Duration, behind: bool, gpu_budget: Duration) -> bool {
+         if !behind {
+             return walked >= SPLIT_AFTER;
+         }
+         match self {
+             Estimate::Rate(rate) => {
+-                walked.as_secs_f64() * rate >= PART_GPU.as_secs_f64() || walked >= PART_WALK_MOST
++                walked.as_secs_f64() * rate >= gpu_budget.as_secs_f64() || walked >= PART_WALK_MOST
+             }
+             Estimate::Unknown => walked >= SPLIT_AFTER,
+             Estimate::Untimed => false,
+@@ -378,15 +383,20 @@
+     /// walked `walked` summed, the oldest of them committed `oldest` ago ("How far ahead of the
+     /// GPU"): their estimated GPU time is over [`PACE_AHEAD`], or the oldest is that old. One
+     /// part out never holds a walk: the GPU runs it while the walk walks the next.
++    #[cfg(test)]
+     pub(crate) fn waits(self, out: usize, walked: Duration, oldest: Duration) -> bool {
++        self.waits_with_budget(out, walked, oldest, PACE_AHEAD)
++    }
++
++    fn waits_with_budget(self, out: usize, walked: Duration, oldest: Duration, budget: Duration) -> bool {
+         if out < 2 {
+             return false;
+         }
+         match self {
+             Estimate::Rate(rate) => {
+-                walked.as_secs_f64() * rate > PACE_AHEAD.as_secs_f64() || oldest >= PACE_AHEAD
++                walked.as_secs_f64() * rate > budget.as_secs_f64() || oldest >= budget
+             }
+-            Estimate::Unknown => walked > PACE_UNKNOWN_WALK || oldest >= PACE_AHEAD,
++            Estimate::Unknown => walked > PACE_UNKNOWN_WALK || oldest >= budget,
+             Estimate::Untimed => false,
+         }
+     }
+@@ -429,19 +439,34 @@
+ /// A queue's last rate of GPU time to walk time, as a walk in parts of one of its buffers
+ /// measured it ([`Estimate::Rate`]), its `f64`'s bits; 0 before the first.
+ #[derive(Default)]
+-pub(crate) struct QueueRate(AtomicU64);
++pub(crate) struct QueueRate {
++    rate: AtomicU64,
++    poster: bool,
++}
+ 
+ impl QueueRate {
++    pub(crate) fn poster() -> Self {
++        Self { poster: true, ..Self::default() }
++    }
++
++    pub(crate) fn part_gpu_budget(&self) -> Duration {
++        if self.poster { PART_GPU / 2 } else { PART_GPU }
++    }
++
++    fn pace_ahead_budget(&self) -> Duration {
++        if self.poster { PACE_AHEAD / 2 } else { PACE_AHEAD }
++    }
++
+     /// The last rate measured, where one was.
+     pub(crate) fn get(&self) -> Option<f64> {
+-        let bits = self.0.load(Ordering::Relaxed);
++        let bits = self.rate.load(Ordering::Relaxed);
+         (bits != 0).then(|| f64::from_bits(bits))
+     }
+ 
+     /// Notes `rate`, a walk's measure.
+     pub(crate) fn set(&self, rate: f64) {
+         if rate.is_finite() && rate > 0.0 {
+-            self.0.store(rate.to_bits(), Ordering::Relaxed);
++            self.rate.store(rate.to_bits(), Ordering::Relaxed);
+         }
+     }
+ }
+@@ -772,7 +797,9 @@
+             }
+             let oldest = (ahead.out_at.front())
+                 .map_or(Duration::ZERO, |&at| now().saturating_duration_since(at));
+-            if !(ahead.estimate(&self.rate)).waits(ahead.out, ahead.out_walk, oldest) {
++            if !ahead.estimate(&self.rate).waits_with_budget(
++                ahead.out, ahead.out_walk, oldest, self.rate.pace_ahead_budget(),
++            ) {
+                 return true;
+             }
+             if over(ahead.completed) {
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -3277,7 +3277,7 @@
+             |parts| parts.estimate(),
+         );
+         let cuts = if behind {
+-            estimate.cuts(walked, true)
++            estimate.cuts_with_budget(walked, true, s.rate.part_gpu_budget())
+         } else {
+             walked >= self.split_after()
+         };
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -5288,7 +5288,11 @@
+                             drop_refused(m.obj_id, spare);
+                         }
+                         let lane = Lane::new(m.obj_id, Arc::clone(&self.shared.lanes));
+-                        entry.queue = Some(QueueCounts::on(lane, order));
++                        let mut counts = QueueCounts::on(lane, order);
++                        if cfg!(target_os = "android") && m.priority == 0x4f49_0002 {
++                            counts.rate = Arc::new(split::QueueRate::poster());
++                        }
++                        entry.queue = Some(counts);
+                         self.store(m.obj_id, entry);
+                         Ok(Ok(()))
+                     }

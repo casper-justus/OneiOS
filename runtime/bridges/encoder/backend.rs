@@ -11,7 +11,7 @@
 //! 10-bit pictures (2026-11-23): the guest sends iOS's 10-bit surfaces (x420, xf20) as P010. A backend codes them as
 //! HEVC Main10 when its encoder offers Main10 at that size, and else as 8-bit (each sample's high byte, NV12): the
 //! session says which ([`Coding`]).
-use crate::proto::{MEDIA_PIXFMT_H264, MEDIA_PIXFMT_NV12, MEDIA_PIXFMT_P010};
+use crate::proto::{MEDIA_PIXFMT_H264, MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, MEDIA_PIXFMT_P010};
 
 /// Rate control mode for an encoder session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,6 +76,23 @@ impl EncoderConfig {
             || self.fps > 0
             || codec == MEDIA_PIXFMT_H264
     }
+
+    /// [`EncoderConfig::is_streaming`] for a session of `width` x `height`: also an HEVC session that set nothing (the
+    /// guest's VideoToolbox host sends no control) whose picture is a camera recording's (1280x720, 1920x1080,
+    /// 3840x2160, and a Live Photo's 1440x1080 and 1920x1440, either way up). CMPhoto's HEIC stills come as 512x512 tiles
+    /// and keep the still-image settings. A recording with those settings has every frame an IDR at quality 90: far
+    /// above a recording's rate at 4K (a guess from the settings, not measured on the phone).
+    pub fn is_streaming_at(&self, codec: u32, width: u32, height: u32) -> bool {
+        self.is_streaming(codec)
+            || (codec == MEDIA_PIXFMT_HEVC && *self == EncoderConfig::default() && video_size(width, height))
+    }
+}
+
+/// A camera recording's picture size (either way up): 1280x720, 1920x1080, 3840x2160, and a Live Photo's 1440x1080 and
+/// 1920x1440.
+pub fn video_size(width: u32, height: u32) -> bool {
+    let (long, short) = (width.max(height), width.min(height));
+    matches!((long, short), (1280, 720) | (1920, 1080) | (3840, 2160) | (1440, 1080) | (1920, 1440))
 }
 
 /// What a poll gave: `bytes` of one coded access unit (0: none ready yet), whether it is a keyframe, its pts, and

@@ -1,0 +1,13 @@
+# A chat (Saved Messages, your own: never a bot or channel, whose buttons a stray tap could press) opened from the list, flicked, closed with the edge swipe; 4 times, then a long flick run
+repeat 4
+tap 50 50; wait 250                 # Saved Messages (your own chat: a stray tap there can send nothing)
+swipe 50 30 50 80 90 6; wait 50     # older messages
+swipe 50 80 50 30 90 6; wait 50
+swipe 0.5 50 75 50 120 6; wait 200  # back to the list
+end
+tap 50 50; wait 300                 # Saved Messages
+repeat 12
+swipe 50 30 50 80 80 6; wait 40
+swipe 50 80 50 30 80 6; wait 40
+end
+swipe 0.5 50 75 50 120 6

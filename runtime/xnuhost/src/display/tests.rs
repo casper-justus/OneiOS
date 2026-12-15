@@ -444,20 +444,21 @@ fn damage_track_skips_unchanged_and_marks_changed_tiles() {
     t.commit(3);
     assert!(t.valid);
     assert_eq!(t.epoch, 3);
-    assert!(t.diff().is_empty(), "an unchanged frame is skipped");
+    assert!(t.diff().0.is_empty(), "an unchanged frame is skipped");
     // The second tile of the first row changes: its rectangle only.
     t.scratch[1] = 0x5678;
-    assert_eq!(t.diff().rects(), &[(64, 0, 64, 64)]);
+    assert_eq!(t.diff().0.rects(), &[(64, 0, 64, 64)]);
     // Two adjacent tiles on one row merge into one rectangle.
     t.scratch[2] = 0x9abc;
     t.scratch[0] = 0xdead;
-    assert_eq!(t.diff().rects(), &[(0, 0, 192, 64)]);
-    // A tile of the next row (12 tiles a row at 720 px) merges into the strip above it.
+    assert_eq!(t.diff().0.rects(), &[(0, 0, 192, 64)]);
+    // A tile of the next row (12 tiles a row at 720 px) forms an L with the strip above it.
+    // Keep both dirty runs without copying the unchanged tiles to the right of the lower tile.
     t.scratch[12] = 0xbeef;
-    let merged = t.diff();
-    assert_eq!(merged.rects(), &[(0, 0, 192, 128)]);
+    let (damage, _) = t.diff();
+    assert_eq!(damage.rects(), &[(0, 0, 192, 64), (0, 64, 64, 64)]);
     t.commit(3);
-    assert!(t.diff().is_empty(), "after a commit the frame is the baseline");
+    assert!(t.diff().0.is_empty(), "after a commit the frame is the baseline");
     // A resolution (and stride) change: no baseline can be compared with, the grid is rebuilt.
     assert!(!t.prepare(1080, 2340, 4320));
     assert!(!t.valid);
@@ -474,12 +475,12 @@ fn damage_track_rejects_tiles_after_fallback_during_hash() {
     assert!(!track.prepare(128, 64, 512));
     track.commit(4);
     let full = DamageSet::full(128, 64);
-    let identical = track.diff();
+    let (identical, _) = track.diff();
     assert!(track.damage_at_epoch(4, identical, full).is_empty());
     assert_eq!(track.damage_at_epoch(5, identical, full).rects(), full.rects());
 
     track.scratch[1] = 1;
-    let partial = track.diff();
+    let (partial, _) = track.diff();
     assert_eq!(track.damage_at_epoch(4, partial, full).rects(), &[(64, 0, 64, 64)]);
     assert_eq!(track.damage_at_epoch(5, partial, full).rects(), full.rects());
 }
@@ -646,8 +647,7 @@ fn drm_queue_supersedes_stale_bgra_job_on_sync_frame() {
     assert!(q.supersede().is_none()); // queue already empty, but generation bumped
     assert!(!q.is_current(popped_gen)); // xh-drm-copy sees stale gen and skips drawing old pixels
 
-    // Case C: two rapid async posts preserve disjoint damage but only notify once. The rectangles are far apart on
-    // purpose: DamageSet merges rectangles that touch (even at a corner), so a touching pair would come back as one.
+    // Case C: two rapid async posts preserve disjoint damage but only notify once.
     let (g3, _, wake3) = q.post(make_job(12, (0, 0, 50, 50)), false).unwrap();
     let (g4, _, wake4) = q.post(make_job(13, (200, 200, 50, 50)), false).unwrap();
     assert!(wake3 && !wake4);
@@ -660,7 +660,6 @@ fn drm_queue_supersedes_stale_bgra_job_on_sync_frame() {
     // backpressure while preserving merged damage, and once popped the next frame acks at enqueue again.
     let (g_send1, ack_send1, wake_send1) = q.post(make_job(20, (0, 0, 40, 40)), true).unwrap();
     assert!(ack_send1, "empty DRM mailbox answers at enqueue under display-ack=send");
-    // Disjoint again: a corner-touching pair would be merged into one rectangle by DamageSet.
     let (g_send2, ack_send2, wake_send2) = q.post(make_job(21, (200, 200, 40, 40)), true).unwrap();
     assert!(!ack_send2, "second unpopped frame falls back to done backpressure");
     assert!(wake_send1 && !wake_send2);
@@ -690,17 +689,19 @@ fn drm_damage_avoids_copying_the_gap_and_bounds_fragmentation() {
     damage.add((1376, 3056, 64, 64));
     assert_eq!(damage.rects(), &[(0, 0, 64, 64), (1376, 3056, 64, 64)]);
     assert_eq!(damage.bbox(), (0, 0, 1440, 3120));
-    // A tile touching the first one extends it (damage.rs merges rectangles that overlap or touch).
+    // A tile touching the first one extends it (damage.rs joins these aligned rectangles).
     damage.add((64, 0, 64, 64));
     assert_eq!(damage.rects(), &[(1376, 3056, 64, 64), (0, 0, 128, 64)]);
-    // Up to MAX_DAMAGE_RECTS separate regions are kept; the next folds them into the box of them all.
+    // Up to MAX_DAMAGE_RECTS separate regions are kept; the next merges the cheapest pair.
     let mut many = DamageSet::EMPTY;
     for i in 0..damage::MAX_DAMAGE_RECTS as u32 {
         many.add((i * 16, 0, 8, 8));
     }
     assert_eq!(many.rects().len(), damage::MAX_DAMAGE_RECTS);
     many.add((900, 900, 10, 10));
-    assert_eq!(many.rects(), &[(0, 0, 910, 910)], "the ninth becomes the box of them all");
+    assert_eq!(many.rects().len(), damage::MAX_DAMAGE_RECTS);
+    assert!(many.rects().contains(&(900, 900, 10, 10)));
+    assert!(many.rects().contains(&(0, 0, 24, 8)));
     // A whole-frame write absorbs later partial damage.
     let mut full = DamageSet::full(1440, 3120);
     full.add((10, 20, 30, 40));
@@ -1811,6 +1812,7 @@ fn drm_copy_centers_1080x2340_guest_on_1440x3120_panel() {
         )
     };
     let drm = Drm {
+        hdr: None,
         fd: dsys::memfd("test-drm-view", 1).unwrap(),
         crtc: 0,
         connector: 0,
@@ -1983,7 +1985,7 @@ fn damage_track_bypasses_hashing_during_active_full_motion_and_resumes_at_idle()
     let (do_hash, gap) = track.begin_frame(1_008_333);
     assert!(do_hash);
     assert!(gap < MOTION_GAP_US);
-    track.note_diff(gap, &DamageSet::full(1440, 3120));
+    track.note_diff(gap, 1440 * 3120);
     for i in 1..=u64::from(MOTION_BYPASS_FRAMES) {
         let (do_hash, _) = track.begin_frame(1_008_333 + (i as i64) * 8_333);
         assert!(!do_hash, "active motion frame {i} should bypass tile hashing");
@@ -1994,10 +1996,31 @@ fn damage_track_bypasses_hashing_during_active_full_motion_and_resumes_at_idle()
     assert!(do_hash, "periodic probe must re-enable hashing");
 
     // Re-arm motion bypass, then simulate motion pausing (>= MOTION_GAP_US): bypass clears immediately.
-    track.note_diff(8_333, &DamageSet::full(1440, 3120));
+    track.note_diff(8_333, 1440 * 3120 / 2);
     let (do_hash, gap) = track.begin_frame(probe_t + MOTION_GAP_US + 1_000);
     assert!(do_hash, "pause >= MOTION_GAP_US must resume tile hashing immediately");
-    track.note_diff(gap, &DamageSet::from_rect((0, 0, 64, 64)));
+    track.note_diff(gap, 64 * 64);
     let (do_hash, _) = track.begin_frame(probe_t + MOTION_GAP_US + 9_333);
     assert!(do_hash, "small partial damage must stay in tile-diff mode");
+}
+
+#[test]
+fn sparse_tile_damage_does_not_arm_motion_bypass() {
+    let mut track = DamageTrack::new();
+    let (w, h) = (17 * DAMAGE_TILE, 17 * DAMAGE_TILE);
+    track.prepare(w, h, w * 4);
+    track.begin_frame(1_000_000);
+    track.commit(0);
+
+    // Nine separated changes exhaust the cap, but motion must still use the number of changed pixels.
+    for i in (0..17).step_by(2) {
+        track.scratch[i * 17 + i] = 1;
+    }
+    let (do_hash, gap) = track.begin_frame(1_008_333);
+    assert!(do_hash);
+    let (copy, changed_area) = track.diff();
+    assert_eq!(copy.bbox(), (0, 0, w, h));
+    assert_eq!(changed_area, 9 * u64::from(DAMAGE_TILE).pow(2));
+    track.note_diff(gap, changed_area);
+    assert!(track.begin_frame(1_016_666).0, "sparse damage must keep hashing");
 }

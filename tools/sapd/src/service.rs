@@ -162,6 +162,10 @@ impl Service {
     #[cfg(target_os = "ios")]
     fn wait_for_dns_ready() {
         use std::os::unix::net::UnixStream;
+        // Native takeover resolves through iKernel without mDNSResponder.
+        if crate::httpc::uses_ikernel_dns() {
+            return;
+        }
         for _ in 0..45 {
             if UnixStream::connect("/var/run/mDNSResponder").is_ok() {
                 return;
@@ -175,7 +179,7 @@ impl Service {
 
     /// The warm-up: build the signer in the background so the first real
     /// request is fast. sapd starts early, often before Wi-Fi/DNS is up, so
-    /// wait for mDNSResponder and retry with short backoff until Wi-Fi is ready
+    /// wait for mDNSResponder on hosted iOS and retry with short backoff until Wi-Fi is ready
     /// and the SAP setup handshake succeeds.
     fn warm(service: Arc<Self>) {
         std::thread::spawn(move || {

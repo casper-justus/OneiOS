@@ -1,0 +1,406 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 14 Dec 2026 20:26:00 +0530
+Subject: [PATCH] Android: reclaim unused Turnip A840 heap under memory pressure
+
+The S26 Ultra sample reached 6 GiB anonymous RSS before a global OOM
+kill. Most of the last complete mapping sample was in Scudo. Only the
+allocator knows how much of that is unused.
+
+Reuse the heavy-compile completion notification. On a background thread,
+check for a large private footprint and low system or cgroup headroom
+before asking bionic to return free pages. Coalesce bursts. Keep all
+compiler workers and the Vulkan creation path unchanged.
+
+---
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 110e305..a3a3197 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -117,9 +117,8 @@
+ //! no compile of the pool's is inside the driver's compiler as the driver's destructors run.
+ //!
+ //! **After a heavy make.** Each compile's wall time goes to the platform's OS layer as the
+-//! compile ends ([`reims_vgpu_vulkan::os::make_ended`]). On Linux with glibc, a make of 250 ms or
+-//! more asks a thread of the layer's own to hand back to Linux the heap the make's translation
+-//! left free; the compile's thread only asks, and nothing the guest sees changes.
++//! compile ends ([`reims_vgpu_vulkan::os::make_ended`]). On glibc or Android with Turnip A840,
++//! a make of 250 ms or more asks the background trim thread to reclaim free heap pages.
+
+ use std::cell::Cell;
+ use std::collections::{HashMap, VecDeque};
+diff --git a/crates/reims-vgpu-vulkan/src/answer.rs b/crates/reims-vgpu-vulkan/src/answer.rs
+index bedce00..93fd596 100644
+--- a/crates/reims-vgpu-vulkan/src/answer.rs
++++ b/crates/reims-vgpu-vulkan/src/answer.rs
+@@ -256,7 +256,7 @@ pub fn out_of_host_memory_count() -> u64 {
+ /// `private-take-span-us`), with the longest a take held the thread that carried it out
+ /// (`private-take-lane-us-most`); and the `Managed` buffers' creates at their CPU copies' addresses
+ /// that the platform made at others, where they are kept (`managed-at-copy-unkept`); and, on Linux
+-/// with glibc, the trims of the heap after heavy pipeline makes (`heap-trims`), their time in
++/// with glibc or Android with Turnip A840, heap trims after heavy makes (`heap-trims`), their time in
+ /// microseconds (`heap-trim-us`) and the resident KiB they handed back (`heap-trim-returned-kib`,
+ /// `os/linux/heap_trim.rs`).
+ static COUNTED: crate::core::sync::Mutex<Vec<(&'static str, u64)>> =
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
+index 6080fe9..0dae782 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
+@@ -2,7 +2,7 @@
+ //! calls over `mmap` ([`LinuxVm`]), whose views of the guest's pages map the files the backing
+ //! table names (`files`), dma-bufs of host memory lent to the device (`device_lend`), what
+ //! the window system's Vulkan extensions take here (`crate::os`'s `wsi`: the surface
+-//! extensions, Android's its own), and, with glibc, the heap a heavy pipeline make left free
++//! extensions, Android's its own), and, with glibc or bionic, the heap a heavy pipeline make left free
+ //! handed back to Linux (`heap_trim`). No Objective-C runs here: core pushes no autorelease pool
+ //! where none is installed.
+
+@@ -10,7 +10,7 @@ mod budget;
+ mod clock;
+ mod device_lend;
+ mod dma_buf;
+-#[cfg(target_env = "gnu")]
++#[cfg(any(target_env = "gnu", target_os = "android"))]
+ mod heap_trim;
+ mod hints;
+ mod import;
+@@ -27,8 +27,10 @@ pub use device_lend::{
+     mappings_held,
+ };
+ pub(crate) use device_lend::{dma_bufs_of_host, through_dma_bufs};
+-#[cfg(target_env = "gnu")]
++#[cfg(any(target_env = "gnu", target_os = "android"))]
+ pub use heap_trim::make_ended;
++#[cfg(target_os = "android")]
++pub(crate) use heap_trim::set_purge_enabled;
+ #[cfg(test)]
+ pub(crate) use import::{FreshImports, imports_need_files, several_dma_bufs_refused};
+ pub(crate) use import::{learn_dma_buf_granule, views_need_files};
+@@ -95,10 +97,8 @@ pub fn install_process_services() {
+     });
+ }
+
+-/// A compile-pool make ended after `took` of wall time: nothing where the allocator is not
+-/// glibc's, whose heap `heap_trim` trims after a heavy make. Other allocators keep free memory
+-/// otherwise, and are out of its scope.
+-#[cfg(not(target_env = "gnu"))]
++/// Other libc implementations have no heap trim here.
++#[cfg(not(any(target_env = "gnu", target_os = "android")))]
+ pub fn make_ended(_took: std::time::Duration) {}
+
+ /// The registry ID the platform answers for the runtime's default device in place of its own:
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index 0a1bad8..dd5ed1b 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -15,8 +15,7 @@
+ //! (`wsi.rs`), each OS naming its own surface extensions. The user's cache directory, where the
+ //! library keeps what later processes reuse, is each OS's own too ([`user_cache_directory`]), and
+ //! so is how a pipeline compile's helper process is capped and ended (`compile_helper.rs`), and
+-//! what follows a heavy pipeline make ([`make_ended`]: on Linux with glibc, the heap it left free
+-//! handed back, `os/linux/heap_trim.rs`; nothing elsewhere).
++//! what follows a heavy pipeline make ([`make_ended`], `os/linux/heap_trim.rs`).
+
+ /// Pipeline compiles in a helper process, capped and ended with the library's process
+ /// (`os/compile_helper.rs`).
+@@ -66,10 +65,11 @@ pub(crate) use host_os::allocate_aliasable;
+ /// (`os/linux/thread_times.rs`).
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+ pub(crate) use host_os::keep_thread_name;
+-/// A compile-pool make ended after `took` of wall time: on Linux with glibc, a make of 250 ms or
+-/// more is followed by a trim of the heap on a thread of its own, which hands back to Linux the
+-/// memory the make's translation left free (`os/linux/heap_trim.rs`); nothing on other hosts.
++/// A compile-pool make of 250 ms or more can request a background heap trim on glibc
++/// and on Android with Turnip A840 under memory pressure (`os/linux/heap_trim.rs`).
+ pub use host_os::make_ended;
++#[cfg(target_os = "android")]
++pub(crate) use host_os::set_purge_enabled;
+ /// Each live thread of the process, its OS ID, name and CPU time, read at a host's ask for the
+ /// pacing line (`crate::pacing`): from `/proc/self/task` on Linux, with the Mach thread info calls
+ /// on macOS, and from a ToolHelp snapshot with `GetThreadTimes` on Windows
+diff --git a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+index fdfa4b2..0780c0d 100644
+--- a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
++++ b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+@@ -152,6 +152,13 @@ use crate::core::platform::os::{Clock, Deadline, MonoTime};
+ use crate::core::sync::{Condvar, Mutex, MutexGuard};
+ use crate::os::OsClock;
+
++/// Headroom for Android heap reclaim, accounting for both MemAvailable and
++/// the current process's cgroup. Read only by the background trim thread.
++#[cfg(target_os = "android")]
++pub(super) fn reclaim_headroom() -> Option<u64> {
++    host::free_memory()
++}
++
+ /// The most memory a helper may hold on any host: 3 GiB.
+ const MEMORY_MOST: u64 = 3 << 30;
+
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
+index d86ea89..c9a17dc 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
+@@ -1,6 +1,7 @@
+-//! Handing back to Linux the heap that a heavy pipeline make leaves free ([`make_ended`]). This
+-//! runs only where the process's allocator is glibc's (`target_env = "gnu"`). musl's allocator,
+-//! macOS's and Windows' differ and are out of scope: there `crate::os`'s `make_ended` does nothing.
++//! Handing back to Linux the heap that a heavy pipeline make leaves free ([`make_ended`]).
++//! On Android only Turnip A840 requests this. The S26 Ultra capture showed GiBs of anonymous
++//! Scudo pages during compilation. Their free fraction is unknown. Ask bionic to return unused
++//! pages only under memory pressure, coalescing requests for one second after each purge.
+ //!
+ //! **Why.** A pipeline's make lowers its functions (rt's translation) in the process, on the thread
+ //! that makes it, and then the driver compiles them. Past rt's stage bound the compile helper does
+@@ -54,6 +55,8 @@
+ //! (`heap-trim-us`) and the resident KiB they handed back (`heap-trim-returned-kib`).
+
+ use std::sync::Once;
++#[cfg(target_os = "android")]
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::time::Duration;
+
+ use crate::core::platform::os::{Clock as _, Threads as _};
+@@ -90,12 +93,40 @@ static TRIMMER: Trimmer = Trimmer::new();
+ /// Starts the trim thread at the first heavy make.
+ static STARTED: Once = Once::new();
+
++/// One rt device per process. Refresh the gate each time it opens.
++#[cfg(target_os = "android")]
++static PURGE_ENABLED: AtomicBool = AtomicBool::new(false);
++
++#[cfg(target_os = "android")]
++pub(crate) fn set_purge_enabled(enabled: bool) {
++    PURGE_ENABLED.store(enabled, Ordering::Relaxed);
++}
++
++/// Ignore shared guest RAM, file mappings and startup-sized heaps. Retain
++/// reusable pages while there is room for another footprint this size.
++/// A missing measurement never forces an allocator purge.
++#[cfg(any(target_os = "android", test))]
++fn should_purge(
++    enabled: bool,
++    resident: Option<Resident>,
++    headroom: impl FnOnce() -> Option<u64>,
++) -> bool {
++    enabled
++        && resident.is_some_and(|r| {
++            r.private >= 1 << 30 && headroom().is_some_and(|free| free <= r.private)
++        })
++}
++
+ /// A compile-pool make ended after `took` of wall time. Where that reaches [`HEAVY`], a trim of
+ /// the heap follows on the trim thread, coalesced with the others asked for (the module docs).
+ pub fn make_ended(took: Duration) {
+     if !heavy(took) {
+         return;
+     }
++    #[cfg(target_os = "android")]
++    if !PURGE_ENABLED.load(Ordering::Relaxed) {
++        return;
++    }
+     STARTED.call_once(|| LinuxThreads::new().spawn(THREAD, STACK, Box::new(serve)));
+     TRIMMER.ask();
+ }
+@@ -108,7 +139,20 @@ fn heavy(took: Duration) -> bool {
+ /// The trim thread's body: one trim after another, each when asked.
+ fn serve() {
+     loop {
+-        TRIMMER.serve_one(trim);
++        TRIMMER.serve_one(|asks| {
++            let before = Resident::now();
++            #[cfg(target_os = "android")]
++            if !should_purge(
++                PURGE_ENABLED.load(Ordering::Relaxed),
++                before,
++                crate::os::compile_helper::reclaim_headroom,
++            ) {
++                return;
++            }
++            trim(asks, before);
++            #[cfg(target_os = "android")]
++            TRIMMER.coalesce_for(Duration::from_secs(1));
++        });
+     }
+ }
+
+@@ -150,16 +194,47 @@ impl Trimmer {
+         };
+         trim(asks);
+     }
++
++    /// A process-wide purge may contend with other allocator users. Keep requests during
++    /// cooldown queued for one fresh pressure check, including the last make in a burst.
++    #[cfg(any(target_os = "android", test))]
++    fn coalesce_for(&self, duration: Duration) {
++        let clock = LinuxClock::new();
++        let deadline =
++            crate::core::platform::os::Deadline::Mono(clock.now_mono().saturating_add(duration));
++        let mut asked = self.asked.lock();
++        while !clock
++            .wait_until(&self.woken, &mut asked, deadline)
++            .timed_out()
++        {}
++    }
++}
++
++/// Android NDK malloc.h, API 28. M_PURGE asks only for free pages. Leave allocator
++/// decay and other process settings alone.
++#[cfg(target_os = "android")]
++fn purge() -> bool {
++    const M_PURGE: libc::c_int = -101;
++    unsafe extern "C" {
++        fn mallopt(option: libc::c_int, value: libc::c_int) -> libc::c_int;
++    }
++    // SAFETY: bionic ignores the integer value for M_PURGE and takes no caller pointer.
++    unsafe { mallopt(M_PURGE, 0) == 1 }
+ }
+
+ /// Trims the heap for the `asks` heavy makes that asked, then logs the trim and counts it (the
+ /// module docs).
+-fn trim(asks: u32) {
++fn trim(asks: u32, before: Option<Resident>) {
+     let clock = LinuxClock::new();
+-    let before = Resident::now();
+     let started = clock.now_mono();
++    #[cfg(target_os = "android")]
++    if !purge() {
++        log::warn!(kind:% = "heap purge failed"; "bionic rejected mallopt(M_PURGE, 0)");
++        return;
++    }
+     // SAFETY: `malloc_trim` takes no pointer of ours. glibc walks its own arenas, each under its
+     // lock, and hands back only pages no allocation holds.
++    #[cfg(target_env = "gnu")]
+     let _ = unsafe { libc::malloc_trim(0) };
+     let took = clock.now_mono().saturating_duration_since(started);
+     let after = Resident::now();
+@@ -245,6 +320,69 @@ mod tests {
+         assert!(heavy(Duration::from_secs(5)));
+     }
+
++    #[test]
++    fn android_purge_requires_the_selected_device_and_high_anonymous_rss() {
++        // 1 GiB anonymous, 2 GiB shared. Both Android page sizes give the same answer.
++        let high = Resident::of_statm("900000 786432 524288", 4096);
++        let low = || Some(1 << 30);
++        assert!(should_purge(true, high, low));
++        assert!(should_purge(
++            true,
++            Resident::of_statm("300000 196608 131072", 16384),
++            low
++        ));
++        assert!(!should_purge(true, high, || Some((1 << 30) + 1)));
++        assert!(!should_purge(true, high, || None));
++        let unread = || panic!("unneeded headroom check");
++        assert!(!should_purge(false, high, unread));
++        assert!(!should_purge(true, None, unread));
++        assert!(!should_purge(
++            true,
++            Resident::of_statm("900000 786431 524288", 4096),
++            unread
++        ));
++        assert!(!should_purge(
++            true,
++            Resident::of_statm("900000 786432 786432", 4096),
++            unread
++        ));
++    }
++
++    #[test]
++    fn s26_capture_keeps_warm_pages_until_the_system_runs_short() {
++        // KiB from the same status and meminfo samples, before the OOM kill.
++        for (rss, private, available, reclaim) in [
++            (389_532, 161_408, 6_552_004, false),
++            (867_540, 576_904, 5_906_504, false),
++            (2_834_632, 2_544_076, 3_755_828, false),
++            (4_965_952, 4_685_760, 1_728_832, true),
++            (6_630_132, 6_396_640, 382_404, true),
++        ] {
++            let resident = Some(Resident {
++                total: rss * 1024,
++                private: private * 1024,
++            });
++            assert_eq!(
++                should_purge(true, resident, || Some(available * 1024)),
++                reclaim
++            );
++        }
++    }
++
++    #[test]
++    fn cooldown_keeps_the_last_requests_in_a_burst() {
++        let trimmer = Trimmer::new();
++        let clock = LinuxClock::new();
++        let started = clock.now_mono();
++        let duration = Duration::from_millis(5);
++        trimmer.ask();
++        trimmer.ask();
++        trimmer.coalesce_for(duration);
++        assert!(clock.now_mono().saturating_duration_since(started) >= duration);
++        trimmer.serve_one(|asks| assert_eq!(asks, 2));
++        assert_eq!(*trimmer.asked.lock(), 0);
++    }
++
+     /// Makes that end while a trim runs ask, together, for one more trim, and no further trim
+     /// follows it
+     #[test]
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 2b31bac..63e5356 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1511,6 +1511,30 @@ impl From<rt::Error> for Unopened {
+     }
+ }
+
++// Turnip publishes the low word of chip_id as deviceID. These are the
++// three- and two-slice Adreno 840 entries in the pinned Mesa device table.
++#[cfg(any(target_os = "android", test))]
++fn turnip_a840(driver: vk::DriverId, id: u32) -> bool {
++    driver == vk::DriverId::MESA_TURNIP && matches!(id, 0x4405_0a31 | 0x4405_0a21)
++}
++
++#[cfg(test)]
++mod compiler_tests {
++    use super::{turnip_a840, vk};
++    #[test]
++    fn match_only_the_affected_turnip_chips() {
++        let turnip = vk::DriverId::MESA_TURNIP;
++        assert!(turnip_a840(turnip, 0x4405_0a31));
++        assert!(turnip_a840(turnip, 0x4405_0a21));
++        assert!(!turnip_a840(turnip, 0x4405_0a20));
++        assert!(!turnip_a840(turnip, 0x4305_1411));
++        assert!(!turnip_a840(
++            vk::DriverId::QUALCOMM_PROPRIETARY,
++            0x4405_0a31
++        ));
++    }
++}
++
+ /// Makes the process's rt device (the module's docs), on a host of pages of `page_size` bytes,
+ /// and logs it, then the answers rt chose its forms on there ([`RtForms`]), then, at warn, the
+ /// library's build and the device's Shared memory type ([`BuildLine`]).
+@@ -1589,7 +1613,25 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
+     options.block_mappings = Some(Arc::clone(&allocations) as Arc<dyn rt::BlockMappings>);
+     options.pipeline_cache_dir = crate::os::user_cache_directory().map(|dir| dir.join(CACHE));
+     options.pipeline_cache_cap = Some(SHADER_CACHE_CAPACITY);
++    #[cfg(target_os = "android")]
++    let reclaim_heap = {
++        // Use the physical device that will actually render. No model name
++        // heuristic, and no changes to CPU count, shader features or clocks.
++        let mut driver = vk::PhysicalDeviceDriverProperties::default();
++        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
++        // SAFETY: the chosen device belongs to this live Vulkan 1.3 instance.
++        unsafe { raw.get_physical_device_properties2(physical.raw(), &mut props) };
++        let id = props.properties.device_id;
++        turnip_a840(driver.driver_id, id)
++    };
+     let device = rt::Device::new(physical, options)?;
++    #[cfg(target_os = "android")]
++    {
++        crate::os::set_purge_enabled(reclaim_heap);
++        if reclaim_heap {
++            eprintln!("reims-vgpu: Turnip A840 active, Android heap reclaim under memory pressure");
++        }
++    }
+     // Where it binds no several dma-bufs behind one buffer, a view more than one holds is mapped
+     // from its files from the first (`buffer`'s docs, "Pages no pin takes").
+     #[cfg(any(target_os = "linux", target_os = "android"))]

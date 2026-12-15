@@ -3,10 +3,10 @@
 # Live iOS 27.2.1 backboardd binds buffer index 9 at 4-byte-aligned offsets (stride 176)
 # which plain Metal runs; refusing them dropped 62 backboardd command buffers in 2 minutes.
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index f485d8e0f..723bd569f 100644
+index 34ad44f..2ed62bb 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -114,6 +114,9 @@ pub struct RenderPipelineState {
+@@ -115,6 +115,9 @@ pub struct RenderPipelineState {
  pub(crate) struct RenderInner {
      /// What the state's content compiles to, shared with every state of that content.
      pub(crate) compiled: Arc<RenderCompiled>,
@@ -16,7 +16,7 @@ index f485d8e0f..723bd569f 100644
      /// The samplers the state numbers and the indices the consumer gave them.
      pub(crate) numbered: Numbered,
      /// The descriptor the state was made of, whose functions keep their library: the content of
-@@ -122,6 +125,87 @@ pub(crate) struct RenderInner {
+@@ -123,6 +126,87 @@ pub(crate) struct RenderInner {
      descriptor: RenderPipelineDescriptor,
  }
  
@@ -104,7 +104,7 @@ index f485d8e0f..723bd569f 100644
  /// The vertex function's index in a draw's tables, and the fragment function's.
  pub(crate) const VERTEX: usize = 0;
  pub(crate) const FRAGMENT: usize = 1;
-@@ -591,6 +675,7 @@ impl crate::Device {
+@@ -681,6 +765,7 @@ impl crate::Device {
          Ok(RenderPipelineState {
              inner: Arc::new(RenderInner {
                  compiled,
@@ -113,21 +113,20 @@ index f485d8e0f..723bd569f 100644
                  descriptor: descriptor.clone(),
              }),
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 82abbdae3..6ecf316ae 100644
+index 508049f..ab42509 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -107,7 +107,9 @@ use crate::pass::{
- };
+@@ -108,7 +108,8 @@ use crate::pass::{
  use crate::pipeline::{address_word, FieldValue, PUSH_STAGES};
  use crate::record::{memory_barrier, Reach};
--use crate::render::{DrawPlace, Draws, Raster, RenderPipelineState, FRAGMENT, VERTEX};
-+use crate::render::{
-+    DrawPlace, Draws, Raster, RenderCompiled, RenderPipelineState, FRAGMENT, VERTEX,
-+};
+ use crate::render::{
+-    DrawPlace, Draws, OffsetLayout, OffsetUse, Raster, RenderPipelineState, FRAGMENT, VERTEX,
++    DrawPlace, Draws, OffsetLayout, OffsetUse, Raster, RenderCompiled, RenderPipelineState,
++    FRAGMENT, VERTEX,
+ };
  use crate::ring::{Placed, CHUNK};
  use crate::sampler::SamplerState;
- use crate::shadow::{self, Area, Held};
-@@ -282,6 +284,9 @@ struct Facts {
+@@ -284,6 +285,9 @@ struct Facts {
      /// The draw's push carries a storage texture's level count or first level element
      /// ([`FieldValue::TextureLevels`], [`FieldValue::TextureLevelBase`]).
      levels: bool,
@@ -137,15 +136,15 @@ index 82abbdae3..6ecf316ae 100644
  }
  
  impl Facts {
-@@ -952,6 +957,7 @@ impl RenderCommandEncoder {
+@@ -1021,6 +1025,7 @@ impl RenderCommandEncoder {
      /// bytes again.
      fn changed(&mut self) {
          self.facts.held = false;
 +        self.facts.variant = None;
          self.push_filled = false;
+         self.dirty_offsets = [0; 2];
      }
- 
-@@ -2524,15 +2530,22 @@ impl RenderCommandEncoder {
+@@ -2621,15 +2626,22 @@ impl RenderCommandEncoder {
              // A buffer argument bound to nothing reads the nil buffer (`Ring::nil`), and a checked
              // load outside its buffer the zero range (`Ring::zero`). An execution's commands bind
              // their own slots, so the encoder's bindings are neither read nor checked for it, and
@@ -170,7 +169,7 @@ index 82abbdae3..6ecf316ae 100644
                              }
                              Some(Bound::Buffer { .. } | Bound::Bytes(..)) => {}
                              Some(Bound::Empty) | None => nil = self.core.ring.nil(&self.core)?,
-@@ -2543,9 +2556,41 @@ impl RenderCommandEncoder {
+@@ -2640,9 +2652,41 @@ impl RenderCommandEncoder {
                      _ => {}
                  }
              }
@@ -212,7 +211,7 @@ index 82abbdae3..6ecf316ae 100644
          let count = match call {
              Call::Direct { vertex_count, .. } => Some(vertex_count),
              Call::Indexed { index_count, .. } => Some(index_count),
-@@ -2655,8 +2700,13 @@ impl RenderCommandEncoder {
+@@ -2751,8 +2795,13 @@ impl RenderCommandEncoder {
          // the moves are made, so a draw tests it alone.
          let unslotted = self.declared.held
              && (commands
@@ -228,7 +227,7 @@ index 82abbdae3..6ecf316ae 100644
          let building = (self.building.as_mut())
              .expect("an encoder holds its command buffer's recording until it ends");
          if unslotted {
-@@ -2675,6 +2725,12 @@ impl RenderCommandEncoder {
+@@ -2771,6 +2820,12 @@ impl RenderCommandEncoder {
          let (bind, first) = building.bind_graphics(pipeline);
          if !self.push_filled || commands {
              if let Some(state) = &self.pipeline {
@@ -241,7 +240,7 @@ index 82abbdae3..6ecf316ae 100644
                  let factors = (self.factors.as_ref()).map_or(0, |(buffer, offset)| {
                      buffer.gpu_address().wrapping_add(*offset)
                  });
-@@ -2683,7 +2739,8 @@ impl RenderCommandEncoder {
+@@ -2779,7 +2834,8 @@ impl RenderCommandEncoder {
                      (&self.tables, self.facts.nil, factors),
                      [self.alpha_test, self.viewport_count as u32],
                      (&self.moved, &self.shadow_slots, &self.pass),
@@ -251,7 +250,7 @@ index 82abbdae3..6ecf316ae 100644
                  );
                  // An execution's commands bind their own slots, which go unchecked, and read their
                  // range where it lies.
-@@ -2697,12 +2754,11 @@ impl RenderCommandEncoder {
+@@ -2793,12 +2849,11 @@ impl RenderCommandEncoder {
                      let range = range.map_or(self.facts.nil.2, |(buffer, offset)| {
                          BufferObject::gpu_address(buffer).wrapping_add(offset)
                      });
@@ -265,7 +264,7 @@ index 82abbdae3..6ecf316ae 100644
                  for (block, made) in self.blocks.iter().zip(made) {
                      if let Some((_, at)) = *made {
                          let address = building.write_ring(block)?;
-@@ -3300,7 +3356,12 @@ impl RenderCommandEncoder {
+@@ -3390,7 +3445,12 @@ impl RenderCommandEncoder {
          let Some(state) = &self.pipeline else {
              return Err(Error::Refused(Refusal::NoPipeline));
          };
@@ -279,7 +278,7 @@ index 82abbdae3..6ecf316ae 100644
          let tables = &self.tables;
          let factors = (self.factors.as_ref())
              .filter(|_| draws.patches)
-@@ -3365,7 +3426,12 @@ impl RenderCommandEncoder {
+@@ -3455,7 +3515,12 @@ impl RenderCommandEncoder {
          let Some(state) = &self.pipeline else {
              return Ok(());
          };
@@ -293,7 +292,7 @@ index 82abbdae3..6ecf316ae 100644
          let tables = &self.tables;
          let bound = (draws.buffers.iter()).map(|&(table, slot, access)| {
              (
-@@ -3447,7 +3513,12 @@ impl RenderCommandEncoder {
+@@ -3537,7 +3602,12 @@ impl RenderCommandEncoder {
          let Some(state) = &self.pipeline else {
              return false;
          };
@@ -307,7 +306,7 @@ index 82abbdae3..6ecf316ae 100644
          let tables = &self.tables;
          let managed = |buffer: &Arc<BufferInner>| buffer.managed_overs().is_some();
          let factors = (self.factors.as_ref())
-@@ -3468,7 +3539,12 @@ impl RenderCommandEncoder {
+@@ -3558,7 +3628,12 @@ impl RenderCommandEncoder {
          let Some(state) = &self.pipeline else {
              return;
          };
@@ -321,7 +320,7 @@ index 82abbdae3..6ecf316ae 100644
          (self.building.as_mut())
              .expect("an encoder holds its command buffer's recording until it ends")
              .overs_after(
-@@ -3836,10 +3912,9 @@ fn fill_push(
+@@ -3930,10 +4005,9 @@ fn fill_push(
      (tables, (nil, zero, whole), factors): (&[Tables; 2], (u64, u64, u64), u64),
      [alpha_test, viewports]: [u32; 2],
      (moved, shadow_slots, pass): (&[Moved], &[(usize, u32)], &Pass),
@@ -335,7 +334,7 @@ index 82abbdae3..6ecf316ae 100644
      push.resize(draws.push_len.next_multiple_of(4) as usize, 0);
      for (block, made) in blocks.iter_mut().zip(&draws.blocks) {
 diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
-index 406179311..7db1fcc02 100644
+index 4061793..7db1fcc 100644
 --- a/crates/metal2vulkan-runtime/src/tests/draw.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
 @@ -2653,7 +2653,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {

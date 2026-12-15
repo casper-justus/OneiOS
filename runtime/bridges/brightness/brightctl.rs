@@ -133,8 +133,8 @@ fn print_info(i: &Info) {
     println!("backend: {}", i.backend.name());
     if i.panel {
         println!(
-            "panel: {}  max_brightness {}, slider range {}..{}, One UI's value {}",
-            i.node, i.max_brightness, i.floor, i.ceiling, i.saved
+            "panel: {}  max_brightness {}, slider range {}..{}, One UI's value {}, oled={}, aod={}",
+            i.node, i.max_brightness, i.floor, i.ceiling, i.saved, i.oled_panel, i.aod_supported
         );
     } else {
         println!("panel: no backlight device");

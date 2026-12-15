@@ -158,6 +158,29 @@ pub struct OcFrame {
     pub reserved: [u32; 2],
 }
 
+impl OcFrame {
+    /// Still capture request tag stored in `reserved[0]` (`0` for preview frames, non-zero for stills).
+    /// Keeps `OcFrame`'s 64-byte C wire layout (`drivers/camera/oneios_camera_proto.h`) unchanged.
+    pub fn still_tag(&self) -> u32 {
+        self.reserved[0]
+    }
+
+    /// Stores the still capture request tag in `reserved[0]`.
+    pub fn set_still_tag(&mut self, tag: u32) {
+        self.reserved[0] = tag;
+    }
+
+    /// Exposure bias in milli-EV stored in `reserved[1]` (`0` = unbiased).
+    pub fn exposure_bias_milli(&self) -> i32 {
+        self.reserved[1] as i32
+    }
+
+    /// Stores exposure bias in milli-EV in `reserved[1]`.
+    pub fn set_exposure_bias_milli(&mut self, bias_milli: i32) {
+        self.reserved[1] = bias_milli as u32;
+    }
+}
+
 // SAFETY: repr(C), u32/u64 fields only, laid out without padding (the static asserts below and tests/headers.rs).
 unsafe impl Pod for OcRequest {}
 // SAFETY: as above.

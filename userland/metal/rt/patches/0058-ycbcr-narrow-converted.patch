@@ -1,0 +1,305 @@
+# An 8-bit two-plane texture read converted is held in RGB10A2Unorm (OneiOS, docs/gpu.md 5.6).
+# rt 0049 halved the code formats' images (RGB8_420_2P in RGBA8Unorm, RGB10_420_2P in
+# RGB10A2Unorm); a format read converted (YCBCR8_420_2P, what CoreAnimation makes of the camera's
+# preview surfaces) stayed RGBA16Float, 8 bytes a texel: zm115's backboardd held 8-15 such images
+# of 1920x1440, 21 MiB each, 169-324 MiB.
+#
+# `DeviceOptions::ycbcr_narrow_converted` (false, the default: as before) holds an unpacked 8-bit
+# format read converted in RGB10A2Unorm (`ycbcr::held_format_with`, exported as
+# `ycbcr_held_format_with` for the consumer's attachment formats). Its texels are steps of 1/2048
+# in [0, 1] (`metal2vulkan::bind::ycbcr_convert`), which the image holds rounded to the nearest
+# of 1023 steps, at most 1/2046 off, a quarter of an 8-bit code's step; alpha is 1. The 10-bit
+# formats, the packed ones and the `_sRGB` twins (a grid of 1/8192) stay RGBA16Float, and the
+# code formats keep 0049's rule. A device that cannot store the format directly keeps
+# RGBA16Float, as for the code formats. The decode writes its storage view without a format and
+# the encode reads the image through a sampled view, so neither changes.
+#
+# Test: `every_device_holds_an_8_bit_converted_texture_narrow_within_its_rounding` reads a
+# YCBCR8_420_2P texture over '420f' and '420v' planes of every luma code and varied chroma with
+# and without the option and compares each channel (lavapipe and Intel ANV: the worst 0.000489,
+# 1/2046); `holds_code_formats_in_half_the_bytes` has the rule.
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 5a3b23b..6f5dff6 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -415,6 +415,8 @@ pub(crate) struct Core {
+     pub(crate) ycbcr_share: bool,
+     /// [`DeviceOptions::ycbcr_narrow`] (rt patch 0049).
+     pub(crate) ycbcr_narrow: bool,
++    /// [`DeviceOptions::ycbcr_narrow_converted`] (rt patch 0058).
++    pub(crate) ycbcr_narrow_converted: bool,
+     /// [`DeviceOptions::shared_heap_textures_refused`] (rt patch 0051).
+     pub(crate) shared_heap_textures_refused: bool,
+     /// [`DeviceOptions::surface_copies_kept`] (rt patch 0053).
+@@ -556,6 +558,12 @@ pub struct DeviceOptions {
+     /// `RGB10A2Unorm`, half the bytes, every code exact ([`crate::ycbcr::held_format`]). False,
+     /// the default: in `RGBA16Float`, as before the patch.
+     pub ycbcr_narrow: bool,
++    /// OneiOS (rt patch 0058): a two-plane texture of an 8-bit format read converted
++    /// (`YCBCR8_420_2P`, `YCBCR8_422_2P`, `YCBCR8_444_2P`) is held in `RGB10A2Unorm`, half the
++    /// bytes of `RGBA16Float` ([`crate::ycbcr::held_format_with`]): its values, multiples of
++    /// `1 / 2048` in [0, 1], rounded to the nearest of 1023 steps, finer than the 8-bit codes
++    /// they come of. False, the default: in `RGBA16Float`, every value exact, as before.
++    pub ycbcr_narrow_converted: bool,
+     /// OneiOS (rt patch 0053): a two-plane texture over a surface (`YcbcrSpec::surface` not 0)
+     /// takes its copy in only where an event changed its bytes, as one over an exported block does
+     /// (`crate::over::ExportedOvers`): its making, a submitted command's write of them, and the
+@@ -1102,6 +1110,7 @@ impl Device {
+             dont_care_stores: options.dont_care_stores,
+             ycbcr_share: options.ycbcr_share,
+             ycbcr_narrow: options.ycbcr_narrow,
++            ycbcr_narrow_converted: options.ycbcr_narrow_converted,
+             shared_heap_textures_refused: options.shared_heap_textures_refused,
+             surface_copies_kept: options.surface_copies_kept,
+             fence_waiter: options.fence_waiter,
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 7973b06..21ad065 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -173,5 +173,7 @@ pub use texture::{
+     BytesPlace, HeapRange, Region, SizeAndAlign, StorageMode, Texture, TextureDescriptor,
+ };
+ pub use xr::{half_bits, half_value, XrEncoding, XrForm, XrPlanes};
+-pub use ycbcr::{held_format as ycbcr_held_format, YcbcrSpec};
++pub use ycbcr::{
++    held_format as ycbcr_held_format, held_format_with as ycbcr_held_format_with, YcbcrSpec,
++};
+ pub use times::{host_time, HOST_DOMAIN};
+diff --git a/crates/metal2vulkan-runtime/src/tests/copy_over.rs b/crates/metal2vulkan-runtime/src/tests/copy_over.rs
+index 63cf7d0..10dc0c6 100644
+--- a/crates/metal2vulkan-runtime/src/tests/copy_over.rs
++++ b/crates/metal2vulkan-runtime/src/tests/copy_over.rs
+@@ -1424,6 +1424,150 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
+         }
+     }
+ 
++    /// rt 0058 (`DeviceOptions::ycbcr_narrow_converted`): an 8-bit two-plane texture read
++    /// converted is held in `RGB10A2Unorm`, 4 bytes a texel, and each of its channels is the
++    /// `RGBA16Float` image's value (a step of `1 / 2048`, exact there) rounded to the nearest of
++    /// 1023 steps: at most `1 / 2046` off, under an 8-bit display's step (`1 / 255`); alpha is 1.
++    /// Over full-range ('420f') and video-range ('420v') planes of every luma code and varied
++    /// chroma.
++    #[test]
++    fn every_device_holds_an_8_bit_converted_texture_narrow_within_its_rounding() {
++        const W: u32 = 64;
++        const H: u32 = 8;
++        let mut wide: Vec<(String, u32, Vec<[f32; 4]>)> = Vec::new();
++        let mut narrow: Vec<(String, u32, Vec<[f32; 4]>)> = Vec::new();
++        for narrowed in [false, true] {
++            let options = move || crate::DeviceOptions {
++                ycbcr_narrow_converted: narrowed,
++                ..crate::DeviceOptions::default()
++            };
++            let read = if narrowed { &mut narrow } else { &mut wide };
++            crate::tests::command::on_device::each_device_with(
++                "narrow converted images",
++                options,
++                |name, _, device| {
++                    let block = (device.take_block(MemoryClass::Shared, LEN))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    let buffer = (device.new_buffer(block.id, 0, LEN, None))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    // Luma: 8 rows of 64 codes at a pitch of 64, every code of a byte twice; chroma
++                    // at 4096: 4 rows of 32 pairs, the blue and red differences apart.
++                    let mut planes = vec![0u8; LEN as usize];
++                    for (i, luma) in planes[..512].iter_mut().enumerate() {
++                        *luma = (i / 2) as u8;
++                    }
++                    for (i, pair) in planes[4096..4352].chunks_exact_mut(2).enumerate() {
++                        pair[0] = (i * 7 % 256) as u8;
++                        pair[1] = (255 - i * 5 % 256) as u8;
++                    }
++                    write(&buffer, &planes);
++                    let out_block = (device.take_block(MemoryClass::Shared, LEN))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    let out = (device.new_buffer(out_block.id, 0, LEN, None))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    (device.grant_indices(IndexClass::Texture, 4096, 2)).expect("a grant");
++                    let queue = device.new_command_queue(4).expect("a queue");
++                    for (at, fourcc) in [0x3432_3066u32, 0x3432_3076].into_iter().enumerate() {
++                        let mut d = TextureDescriptor::new(
++                            TextureType::Type2D,
++                            PixelFormat::YCBCR84202P,
++                            W,
++                            H,
++                        );
++                        d.usage = TextureUsage::SHADER_READ;
++                        let spec = crate::YcbcrSpec {
++                            luma_offset: 0,
++                            luma_bytes_per_row: 64,
++                            chroma_offset: 4096,
++                            chroma_bytes_per_row: 64,
++                            fourcc,
++                            surface: 0,
++                        };
++                        let texture = (buffer.new_ycbcr_texture(&d, Some(4096 + at as u32), spec))
++                            .unwrap_or_else(|e| panic!("{name}: {e}"));
++                        let format = texture.descriptor().pixel_format;
++                        let texel: u64 = match format {
++                            PixelFormat::RGB10A2Unorm => 4,
++                            PixelFormat::RGBA16Float => 8,
++                            other => panic!("{name}: held in {other:?}"),
++                        };
++                        // A device that does not store RGB10A2Unorm keeps RGBA16Float.
++                        assert!(
++                            narrowed || texel == 8,
++                            "{name}: {format:?} without the option"
++                        );
++                        run(name, &queue, |cb| {
++                            let mut encoder = cb.blit_command_encoder().expect("an encoder");
++                            let layout = BufferLayout {
++                                offset: 0,
++                                bytes_per_row: u64::from(W) * texel,
++                                bytes_per_image: 0,
++                            };
++                            (encoder.copy_from_texture_to_buffer(
++                                &texture,
++                                TexturePlace::default(),
++                                [W, H, 1],
++                                &out,
++                                layout,
++                            ))
++                            .unwrap_or_else(|e| panic!("{name}: a read of the texture: {e}"));
++                            encoder.end_encoding();
++                        });
++                        let bytes = held(&out);
++                        let texels = (bytes[..(u64::from(W * H) * texel) as usize])
++                            .chunks_exact(texel as usize)
++                            .map(|t| match texel {
++                                4 => {
++                                    let w = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
++                                    [
++                                        (w & 1023) as f32 / 1023.0,
++                                        ((w >> 10) & 1023) as f32 / 1023.0,
++                                        ((w >> 20) & 1023) as f32 / 1023.0,
++                                        (w >> 30) as f32 / 3.0,
++                                    ]
++                                }
++                                _ => [0, 2, 4, 6].map(|i| {
++                                    crate::xr::half_value(u16::from_le_bytes([t[i], t[i + 1]]))
++                                }),
++                            })
++                            .collect::<Vec<_>>();
++                        read.push((name.to_string(), fourcc, texels));
++                        drop(texture);
++                    }
++                    (device.release_block(out_block)).unwrap_or_else(|e| panic!("{name}: {e}"));
++                    (device.release_block(block)).unwrap_or_else(|e| panic!("{name}: {e}"));
++                },
++            );
++        }
++        assert!(!wide.is_empty() && wide.len() == narrow.len());
++        for ((name, fourcc, exact), (_, _, rounded)) in wide.iter().zip(&narrow) {
++            let mut worst = 0f32;
++            let mut distinct = std::collections::BTreeSet::new();
++            for (e, r) in exact.iter().zip(rounded) {
++                for c in 0..3 {
++                    worst = worst.max((e[c] - r[c]).abs());
++                    distinct.insert((e[c] * 2048.0).round() as u32);
++                }
++                assert_eq!((e[3], r[3]), (1.0, 1.0), "{name}: alpha");
++            }
++            println!(
++                "narrow converted: {name}: {fourcc:#x}: {} texels, {} distinct values, the worst \
++                 channel {worst:.6} off (1/2046 is {:.6})",
++                exact.len(),
++                distinct.len(),
++                1.0 / 2046.0
++            );
++            assert!(
++                distinct.len() > 200,
++                "{name}: {fourcc:#x}: the planes' codes vary"
++            );
++            assert!(
++                worst <= 1.0 / 2046.0 + 1e-6,
++                "{name}: {fourcc:#x}: a channel {worst} off its RGBA16Float value"
++            );
++        }
++    }
++
+     /// rt 0053 with rt 0049's shared images: two textures over one surface's two imports (a
+     /// camera pool's surface imported again, as the frontend does once the first import went)
+     /// share an image. Once the second decoded its bytes into it, the first copies its own in again
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 28a23c1..3a0779e 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -6826,7 +6826,11 @@ impl Buffer {
+         }
+         let mut backing_d = d;
+         let wide = !self.device().core().ycbcr_narrow;
+-        backing_d.pixel_format = crate::ycbcr::held_format(d.pixel_format, wide);
++        backing_d.pixel_format = crate::ycbcr::held_format_with(
++            d.pixel_format,
++            wide,
++            self.device().core().ycbcr_narrow_converted,
++        );
+         backing_d.usage = TextureUsage::SHADER_READ
+             | TextureUsage::SHADER_WRITE
+             | usage.intersection(TextureUsage::RENDER_TARGET);
+diff --git a/crates/metal2vulkan-runtime/src/ycbcr.rs b/crates/metal2vulkan-runtime/src/ycbcr.rs
+index be8dda1..6dbda78 100644
+--- a/crates/metal2vulkan-runtime/src/ycbcr.rs
++++ b/crates/metal2vulkan-runtime/src/ycbcr.rs
+@@ -161,8 +161,30 @@ pub(crate) fn describe(fourcc: u32, flags: u32) -> String {
+ /// [`DeviceOptions::ycbcr_narrow`](crate::DeviceOptions::ycbcr_narrow) is false) holds every
+ /// format in `RGBA16Float`, as before.
+ pub fn held_format(pf: PixelFormat, wide: bool) -> PixelFormat {
++    held_format_with(pf, wide, false)
++}
++
++/// [`held_format`], and with `narrow_converted`
++/// ([`DeviceOptions::ycbcr_narrow_converted`](crate::DeviceOptions::ycbcr_narrow_converted),
++/// OneiOS rt patch 0058) an 8-bit format read converted (`YCBCR8_420_2P`, ...) in `RGB10A2Unorm`
++/// too: its texels are multiples of `1 / 2048` in [0, 1] (`metal2vulkan::bind::ycbcr_convert`),
++/// which the image holds rounded to the nearest of its 1023 steps (at most `1 / 2046` off, a
++/// quarter of an 8-bit code's step), alpha 1, in half the bytes (a 1920x1440 surface's 10.5 MiB,
++/// not 21; OneiOS zm115: backboardd held 15 of them, 324 MiB). A 10-bit format, a packed one and
++/// an `_sRGB` twin (a grid of `1 / 8192`) stay in `RGBA16Float`. A pass that renders into such a
++/// texture renders into the narrower image (the consumer's attachment format), which clamps to
++/// [0, 1] as the encode into the planes does.
++pub fn held_format_with(pf: PixelFormat, wide: bool, narrow_converted: bool) -> PixelFormat {
+     let codes = metal2vulkan::metal::format::ycbcr_format(pf).and_then(YCbCrCodes::of);
+     match codes {
++        Some(c)
++            if c.output == YCbCrOutput::Converted
++                && narrow_converted
++                && !c.packed
++                && c.bits == 8 =>
++        {
++            PixelFormat::RGB10A2Unorm
++        }
+         Some(c) if c.output == YCbCrOutput::Codes && !wide && !c.packed => match c.bits {
+             8 => PixelFormat::RGBA8Unorm,
+             _ => PixelFormat::RGB10A2Unorm,
+@@ -467,6 +489,30 @@ mod tests {
+         // Converted values need RGBA16Float's grid; `wide` holds codes there too.
+         assert_eq!(held_format(P::YCBCR84202P, false), P::RGBA16Float);
+         assert_eq!(held_format(P::RGB104202P, true), P::RGBA16Float);
++        // rt 0058: an 8-bit converted format in RGB10A2Unorm where the consumer says so; 10-bit
++        // ones, the sRGB twins and the code formats' own rule are as without it.
++        assert_eq!(
++            held_format_with(P::YCBCR84202P, true, true),
++            P::RGB10A2Unorm
++        );
++        assert_eq!(
++            held_format_with(P::YCBCR84202P, false, true),
++            P::RGB10A2Unorm
++        );
++        assert_eq!(
++            held_format_with(P::YCBCR84202P, false, false),
++            P::RGBA16Float
++        );
++        assert_eq!(
++            held_format_with(P::YCBCR84202PSRGB, false, true),
++            P::RGBA16Float
++        );
++        assert_eq!(
++            held_format_with(P::YCBCR104202P, false, true),
++            P::RGBA16Float
++        );
++        assert_eq!(held_format_with(P::RGB84202P, false, true), P::RGBA8Unorm);
++        assert_eq!(held_format_with(P::RGB84202P, true, true), P::RGBA16Float);
+         for p in [P::RGBA8Unorm, P::RGB10A2Unorm, P::RGBA16Float] {
+             assert!(held_vk_format(p).is_some(), "{p:?}");
+         }

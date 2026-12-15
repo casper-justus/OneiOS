@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "ikernel"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Rust port of iDroid's ikernel (tiann/iDroid kernel/, commit 2340844): XNU's user-space stand-in"
+publish = false
+build = "build.rs"
+
+[workspace]
+
+[dependencies]
+libc = "0.2"
+sha2 = "0.10"
+
+[features]
+default = ["main"]
+# Compatibility feature kept so `--features main` stays valid now that main() is built by default.
+main = []
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

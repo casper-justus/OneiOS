@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 04:29:37 -0600
+Subject: [PATCH] Narrow render pass renderArea from optional scissor hint
+
+Adapted from tiann/iDroid 4bab87218827e9e350e56895a2470362c061c0e1
+gpu/patches/metal2vulkan/0034-Narrow-render-pass-renderArea-from-optional-scissor-.patch
+---
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index eb07bf593b95f9f46b2f3ac9c4694cc78712fc74..937e78ae48c94ae77aeb1c9abf5732200d0da6d4 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -377,10 +377,14 @@ impl Shape {
+         // uses framebuffer-space stages by region.
+         let pass = unsafe { core.device.create_render_pass2(&info, None) }
+             .map_err(Error::vulkan("vkCreateRenderPass2"))?;
++        // SAFETY: `pass` is a valid render pass created on `core.device`.
++        let granularity = unsafe { core.device.get_render_area_granularity(pass) };
+         core.counters.rise(Gauge::RenderPasses);
+         Ok(Arc::new(Object {
+             core: Arc::clone(core),
+             pass,
++            subpass: active,
++            granularity,
+             ordered,
+         }))
+     }
+@@ -392,6 +396,8 @@ impl Shape {
+ pub(crate) struct Object {
+     core: Arc<Core>,
+     pass: vk::RenderPass,
++    subpass: u32,
++    granularity: vk::Extent2D,
+     /// The subpass orders input attachment reads. Its pipelines need the matching blend flag.
+     pub(crate) ordered: bool,
+ }
+@@ -841,14 +847,11 @@ impl Begun {
+         contents: vk::SubpassContents,
+     ) {
+         let held = &self.held;
+-        let [width, height] = pass.reach;
++        let area = crate::pass::align_render_area(pass.render_area, object.granularity, pass.reach);
+         let info = vk::RenderPassBeginInfo::default()
+             .render_pass(object.pass)
+             .framebuffer(held.framebuffer.framebuffer)
+-            .render_area(vk::Rect2D {
+-                offset: vk::Offset2D { x: 0, y: 0 },
+-                extent: vk::Extent2D { width, height },
+-            })
++            .render_area(area)
+             .clear_values(&self.clears);
+         let contents = vk::SubpassBeginInfo::default().contents(contents);
+         // SAFETY: as the caller states; the framebuffer was made with a render pass object
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 1843b3aa129de9a7290060043ba24a2fd264352b..2334370ec772c0d2d134a02d7dc118bbd60cc04b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -646,6 +646,8 @@ labels! {
+     LaterCellsLines = "later_cells_lines",
+     LaterCellsPoints = "later_cells_points",
+     Layered = "layered",
++    RenderAreaHintDepthStencil = "render_area_hint_depth_stencil",
++    RenderAreaHintAndClearUndefined = "render_area_hint_and_clear_undefined",
+     Layouts = "layouts",
+     LineFirstDraw = "line_first_draw",
+     LineWidth = "line_width",

@@ -36,7 +36,19 @@ with SUID discovery but is interpreted only on the streaming sensor socket. See
 [Android's CHRE SEE decoder](https://android.googlesource.com/platform/system/chre/+/d020c8b148343e39140397e5a38e1431307fadd2/platform/slpi/see/see_helper.cc)
 for the physical-rate status behavior.
 
+Bridge callers can set `Options::batch_ms` to request motion reports in batches
+of up to 1000 ms. Zero (the default) keeps the original request. Each motion
+stream retries unbatched on refusal or timeout. Samples retain their SSC
+timestamps and follow the same delivery and coalescing paths.
+
+SSC report, SUID, event and sample parsing walks protobuf fields directly. This avoids constructing
+temporary field lists even for samples that are later coalesced. The decoder still validates the whole
+report before dispatching events, including reports that put the SUID last.
+
 With coalescing selected by the host, one latest motion frame is kept for the guest.
+The explicit `motion-coalesce=1` opt-in selects this path on SM-S911B (base S23)
+and SM-S948B (S26 Ultra) only; `motion-coalesce=0` restores legacy delivery.
+The SM-S928B/U default and its independent `s24-motion-coalesce` rollback are unchanged.
 The first frame after display wake is offered without an extra cadence delay; later
 attempts are spaced by the configured `sensors-hz` period, including attempts that
 find a full ring. Superseded samples do not touch the guest. The pending frame
@@ -103,17 +115,19 @@ Its cost is the FMQ and `EventFlag` code (`runtime/bridges/hal` has neither yet)
 
 1. A lookup of service 400 at the local node's name server (1.5 s at most). None: `Err`, and `sensors=auto` takes the
    old path.
-2. Per data type, one socket: a SUID lookup (`default_only` for the motion sensors; every SUID of `ambient_light`), then
+2. Per data type, a temporary discovery socket: a SUID lookup (`default_only` for the motion sensors; every SUID of `ambient_light`), then
    the attributes of each (name, vendor, stream type, rates). The light used is `sensors-light=N`, else the first whose
    name and vendor do not say "rear" (the S24's rear sensor is not on the hub [F 7a], so this is a guard). Each found
    sensor is logged.
-3. Nothing streams yet.
+3. Close the discovery socket and open a fresh client for the selected SUID. Nothing streams yet.
 
 `Hub::start` (with the bridges): the accelerometer and gyroscope at `sensors-hz` (default 50; 25 from the Xiaomi Mi A3's host
 table row since 2026-12-01, `docs/hardware.md` 7i: each frame is three HID reports backboardd takes), the magnetometer at
 min(hz, 25), the light on change; one thread blocks in `poll()` on the sockets and an eventfd. Each accelerometer sample
 makes one motion frame for the guest (with the last gyroscope and magnetometer values); each light reading goes to the
 brightness bridge's listener (`Bright::als_feed`: a change of a tenth or 1 lux, or 2 s, then `OB_BRIGHT_ALS`).
+Samples and physical-rate reports are accepted only from the stream's selected SUID. An SSC error from a different
+SUID is reported with its source and the receiving client instead of being attributed to the selected sensor.
 
 - **Pause:** iOS's display off (the bridge device's `OB_BRIGHT_POWER`) stops every stream on the hub (`disable`), its
   display on asks for them again and re-sends the last light reading at once.
@@ -151,7 +165,10 @@ device's (`DroidVMMotionHid.inc`: 256 per g, 16 per deg/s); the magnetometer's a
   the guest's motion device`, or `sensors: motion: not given to the guest: KERNEL has com.apple.driver.AppleSPU, whose
   AppleSPUHIDDevice would clash with the kernel's (v0.1.29's panic); prelink it again. The light sensor only` (a collection
   prelinked before 2026-11-25's roots: `docs/hardware.md` 7i, "Motion").
-- `sensors: light N: SUID "name" (vendor) ...: used`: each light sensor the hub has.
+- `sensors: light N: SUID "name" (vendor) ...: used`: each light sensor the hub has. The hub pads some strings (name,
+  vendor, data type) with NULs C style (`"STK33F11 Light\0"`); `sns::c_text` cuts them at the first NUL. Until 2026-12-12
+  the NULs reached `xnuhost.log` (14 per session on the S24 Ultra), and the tracker's redaction then refused the whole
+  log as binary.
 - `sensors: streaming: accelerometer, gyroscope, magnetometer, light (paused while iOS's display is off)`.
 - `sensors: paused: iOS's display is off, every stream stopped on the hub` / `sensors: resumed: ...`.
 - Every 60 s: `sensors: 60 s: accelerometer N, gyroscope N, magnetometer N samples; N motion frames to the guest, N
@@ -187,3 +204,37 @@ cargo test -p xnuhost motion            # the guest's motion device: its frames,
 
 Not tested on the host: a real hub (no QRTR on the build laptop). The stand-in phone tests `oneios-tool phone qrtr`
 (`tools/oneios-tool/tests/phone/qrtr.sh`).
+
+### Reuse outside the hosted XNU runtime
+
+`Hub::start_with_raw_motion` is the alternative to the hosted aggregate callback. It starts
+only accel/gyro/magnetometer streams and offers each valid physical report exactly once,
+with no fixed-point encoding or reuse of a stale reading from another channel. The caller
+must provide a nonblocking callback and handle its own rate negotiation and bounded delivery
+queue. `Hub::set_active(false)` stops the streams; the raw path does not forward reports
+while paused. Hosted XNU keeps its current callback and units.
+
+Raw records report portrait axes (x right, y toward the top, z out of the screen), signed g
+(face-up at rest is approximately -1 g), radians per second, or microteslas. A record has no
+fused orientation, rotation quaternion, or gravity-subtracted acceleration. SSC tick counts
+are tagged separately from host monotonic nanoseconds and unknown time. An adapter must
+not emit a host-clock timestamp from SSC ticks unless it has verified a clock conversion.
+
+The native host adapter can use `MotionSource::open` to discover only the three raw motion
+sensors and start the existing SSC worker. It honors the configured motion switch and rate.
+One worker owns the hub in a process. The adapter controls the native feed through
+`MotionSource::set_active` and drains it through `take_latest`. Dropping the source disconnects
+the queue and stops and joins the SSC worker. Hosted display events continue to govern the
+hosted feed. These APIs leave sensor fusion and fallback to the adapter.
+
+`MotionHandoff` is the in-process bounded queue. Its callback never
+waits and retains at most one unread sample per channel. A producer that hits a busy drain
+drops that reading and counts it; replacing an unread sample also counts as missed. Drain
+the three slots, then write to the transport outside the lock. The handoff starts paused.
+On pause, unread samples are discarded and a producer already in flight cannot carry a
+sample through a pause/resume transition. Disconnect clears the queue permanently; create
+a new handoff for a new connection. The transport owns batches already taken from the
+queue and must serialize its own sends with pause/disconnect, discarding any undelivered
+batch. The lifecycle host test starts the real worker with an eventfd and a fake sensor list.
+It covers worker exclusivity, activation, discard on pause, and cleanup. Live QRTR behavior
+of the native source is unverified.

@@ -1,0 +1,263 @@
+# A host wait sends a command buffer past its queue's own room, not past the device's bound
+# (OneiOS, docs/gpu.md "zm158").
+# `Work::send` (a `waitUntilCompleted` or `waitUntilScheduled` to come) sends the group a command
+# buffer is in at once, whatever is in flight. zm158, the Camera at a photograph, with 0063's
+# bound of 2: "GB h 39 lift 0" (the bound held 39) beside "GD 0:289 1:32 2:9 3:4 4:57 ah 10649":
+# 57 submissions of a 10 s still went with four or more in flight, and the preview waited 468 ms
+# behind them. In that 10 s cameracaptured's threads spent 4000 ms in waitUntilCompleted and
+# 185 ms in waitUntilScheduled ("GW ... wc 4000 ws 185"): the photograph's work is committed
+# and waited for at once, by several threads on several queues, and each such wait sent its
+# group past the bound.
+#
+# With `DeviceOptions::in_flight_bound` a group a host waits for goes once the bound leaves its
+# queue a place: it is ready whatever its queue's own room (`WorkState::yield_marks`), and
+# `Fifo::goes` sends it only where it is not `capped`. The wait lasts until the work is done
+# either way, and the places free as the submissions in flight complete, which no waiting
+# thread holds up. A wait made on the completion thread, which sees no completion while it
+# waits, sends its group at once as before (`Fifo::urgent_through`), and so does the teardown.
+# Without the bound nothing changes. `Metrics::sent_past_bound` counts the submissions that
+# still go past it (the teardown, an urgent wait, a group that must lead another's).
+#
+# Test (tests/command.rs, a device): `every_device_holds_a_host_wait_to_the_bound`.
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 3cd5638..fe550f9 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -927,7 +927,7 @@ impl CommandBuffer {
+             return;
+         }
+         if let Some(core) = self.inner.queue.core() {
+-            core.work.send(&self.inner);
++            core.work.send(&self.inner, self.on_completion_thread());
+         }
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 0d1f1f0..32feedb 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -867,6 +867,7 @@ struct Atomics {
+     held_to_yield: AtomicU64,
+     held_to_bound: AtomicU64,
+     bound_lifted: AtomicU64,
++    sent_past_bound: AtomicU64,
+     maker_wait_max_nanos: AtomicU64,
+     maker_memory_calls: AtomicU64,
+     maker_yields: AtomicU64,
+@@ -1668,6 +1669,12 @@ impl Counters {
+         self.atomics.bound_lifted.fetch_add(1, Relaxed);
+     }
+ 
++    /// OneiOS (rt patch 0064): a submission went though the device's bound left its queue no
++    /// place ([`Metrics::sent_past_bound`]).
++    pub(crate) fn sent_past_bound(&self) {
++        self.atomics.sent_past_bound.fetch_add(1, Relaxed);
++    }
++
+     /// A pass of the block-maker thread over the pool ([`Metrics::maker_passes`]).
+     pub(crate) fn maker_pass(&self) {
+         self.atomics.maker_passes.fetch_add(1, Relaxed);
+@@ -2247,6 +2254,7 @@ impl Counters {
+             held_to_yield: a.held_to_yield.load(Relaxed),
+             held_to_bound: a.held_to_bound.load(Relaxed),
+             bound_lifted: a.bound_lifted.load(Relaxed),
++            sent_past_bound: a.sent_past_bound.load(Relaxed),
+             maker_wait_max_nanos: a.maker_wait_max_nanos.load(Relaxed),
+             maker_memory_calls: a.maker_memory_calls.load(Relaxed),
+             maker_yields: a.maker_yields.load(Relaxed),
+@@ -3044,6 +3052,10 @@ pub struct Metrics {
+     /// OneiOS (rt patch 0063): the times that bound was lifted for work it held with nothing
+     /// of the device in flight (the places had gone to queues that sent nothing).
+     pub bound_lifted: u64,
++    /// OneiOS (rt patch 0064): the submissions that went though the device's bound left their
++    /// queue no place: at the teardown, for a host wait made on the completion thread, and
++    /// where a group must lead another's (a fence's updater, a copy that leans on it).
++    pub sent_past_bound: u64,
+     /// The longest of those waits, in nanoseconds of [`host_time`](crate::host_time); a maximum
+     /// since the device was made, so the difference of two reads does not apply to it.
+     pub maker_wait_max_nanos: u64,
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 6d05355..f0f775b 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -344,6 +344,9 @@ struct Fifo {
+     /// A host wait is to come for the command buffer at this place: a group from it or before
+     /// goes at once.
+     send_through: u64,
++    /// OneiOS (rt patch 0064): as `send_through`, for a wait the device's bound may not hold
++    /// ([`Work::send`]'s `urgent`).
++    urgent_through: u64,
+     /// The progress value at which the last command buffer it ended with nothing held retires:
+     /// the next retires no earlier.
+     behind: u64,
+@@ -879,7 +882,12 @@ impl Work {
+     /// in goes at once, or, where it is not yet staged, the group held ahead of it and the one it
+     /// joins. Nothing for a command buffer submitted, ended or not committed. It takes the lock
+     /// briefly and waits for no GPU work.
+-    pub(crate) fn send(&self, cb: &Arc<CbInner>) {
++    ///
++    /// OneiOS (rt patch 0064): with the device's bound on its submissions in flight
++    /// (`DeviceOptions::in_flight_bound`) the group goes once the bound leaves its queue a
++    /// place, as the host's wait lasts that long anyway; `urgent`, a wait made on the
++    /// completion thread, which sees no completion while it waits, sends it at once.
++    pub(crate) fn send(&self, cb: &Arc<CbInner>, urgent: bool) {
+         let mut state = self.lock();
+         let Some(fifo) = (state.fifos.iter_mut()).find(|fifo| fifo.queue.is(&cb.queue)) else {
+             return;
+@@ -896,10 +904,17 @@ impl Work {
+                 })
+                 .map(|entry| entry.place)
+         });
+-        let Some(place) = place.filter(|&place| place > fifo.send_through) else {
++        let through = match urgent {
++            true => fifo.urgent_through,
++            false => fifo.send_through,
++        };
++        let Some(place) = place.filter(|&place| place > through) else {
+             return;
+         };
+-        fifo.send_through = place;
++        fifo.send_through = fifo.send_through.max(place);
++        if urgent {
++            fifo.urgent_through = place;
++        }
+         state.dirty = true;
+         drop(state);
+         self.wake();
+@@ -1729,6 +1744,7 @@ impl WorkState {
+                     blocked: 0,
+                     capped: false,
+                     send_through: 0,
++                    urgent_through: 0,
+                     behind: 0,
+                     held_since: None,
+                 });
+@@ -1966,7 +1982,13 @@ impl WorkState {
+                     None => fifo.head()?.seq,
+                 };
+                 let share = fifo.queue.served.load(Ordering::Relaxed).max(served);
+-                fifo.own_room(run).then_some((share, first))
++                // OneiOS (rt patch 0064): one a host waits for is ready whatever its own room.
++                let waited = match &fifo.group {
++                    Some(group) => fifo.send_through >= group.first,
++                    None => (fifo.entries.front())
++                        .is_some_and(|entry| fifo.send_through >= entry.place),
++                };
++                (waited || fifo.own_room(run)).then_some((share, first))
+             })
+             .collect();
+         for (fifo, capped) in (self.fifos.iter_mut()).zip(capped(&ready, depth, bound as usize)) {
+@@ -2268,6 +2290,11 @@ impl WorkState {
+         let fifo = &mut self.fifos[index];
+         let mut batch = fifo.group.take()?;
+         core.counters.submitted_behind(depth, ahead, batch.count as u64, fifo.queue.yields());
++        // OneiOS (rt patch 0064): one that goes though the bound left it no place (the
++        // teardown, a wait on the completion thread, a group that must lead another's).
++        if fifo.capped {
++            core.counters.sent_past_bound();
++        }
+         // OneiOS (rt patch 0063): the queue's share of the `VkQueue` begins where the last
+         // submission's began, or where its own last one ended, and ends its expected run later
+         // (a run not known counts 4 ms, one known at least 1 ms).
+@@ -2463,7 +2490,11 @@ impl Fifo {
+     /// waits for the round to end.
+     fn goes(&self, stop: bool) -> bool {
+         self.group.as_ref().is_some_and(|group| {
+-            stop || self.send_through >= group.first || self.room(group.run)
++            // OneiOS (rt patch 0064): a host wait sends it past its own room, not past the
++            // device's bound, a wait on the completion thread excepted.
++            stop || self.urgent_through >= group.first
++                || (!self.capped
++                    && (self.send_through >= group.first || self.own_room(group.run)))
+         })
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index 221fb60..8e06466 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -2633,6 +2633,84 @@ pub(crate) mod on_device {
+         });
+     }
+ 
++    /// OneiOS (rt patch 0064). A host wait does not send a command buffer past the device's
++    /// bound: with `DeviceOptions::in_flight_bound` of 1 and a completed handler parked (no
++    /// completion is seen), A1 goes, B1 of another queue is held, and stays held when the host
++    /// is to wait for it (`CommandBuffer::send`, as `waitUntilCompleted` begins), where without
++    /// the bound it went at once. Once the round ends it goes, nothing having gone past the
++    /// bound, and both complete with their writes.
++    #[test]
++    fn every_device_holds_a_host_wait_to_the_bound() {
++        let options = || DeviceOptions {
++            in_flight_bound: Some(1),
++            ..DeviceOptions::default()
++        };
++        each_device_with("command_bound_wait", options, |name, _, device| {
++            let mut arena = Arena::new(&device);
++            let (buffer, b_buffer) = (arena.buffer(), arena.buffer());
++            let (a, b, parked_queue, other) =
++                (queue(&device), queue(&device), queue(&device), queue(&device));
++            let park = Arc::new(std::sync::Barrier::new(2));
++            let round = parked_queue.command_buffer().expect("a command buffer");
++            (round.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
++            let parked = Arc::clone(&park);
++            (round.add_completed_handler(move |_| {
++                parked.wait();
++                parked.wait();
++            }))
++            .expect("a handler");
++            round.commit().expect("a commit");
++            park.wait();
++            let mut release = Release::of(&park);
++            let before = device.counters().metrics();
++            let work = &device.core().work;
++            let first = queue_fill(&a, &buffer, 1);
++            within(name, || work.in_flight(first.queue()).0 == 1);
++            let waited = queue_fill(&b, &b_buffer, 9);
++            waited.send();
++            let looked = other.command_buffer().expect("a command buffer");
++            looked.commit().expect("a commit");
++            within(name, || looked.status() != CommandBufferStatus::Committed);
++            let now = device.counters().metrics();
++            assert_eq!(
++                (
++                    work.in_flight(waited.queue()),
++                    now.submissions - before.submissions,
++                ),
++                ((0, true), 1),
++                "{name}: B1 held though the host waits for it"
++            );
++            release.now();
++            for command_buffer in [&first, &waited, &round] {
++                finished(name, command_buffer);
++            }
++            assert_eq!((word(&buffer), word(&b_buffer)), (1, 9), "{name}");
++            let after = device.counters().metrics();
++            assert_eq!(
++                (
++                    after.sent_past_bound - before.sent_past_bound,
++                    after.bound_lifted - before.bound_lifted,
++                ),
++                (0, 0),
++                "{name}"
++            );
++            drop((
++                first,
++                waited,
++                looked,
++                round,
++                buffer,
++                b_buffer,
++                arena,
++                a,
++                b,
++                parked_queue,
++                other,
++                device,
++            ));
++        });
++    }
++
+     /// So does one whose signal is in a later segment: each of A1 to A5 waits after its work for
+     /// a value another event already holds, which ends its first segment (`encodeWaitForEvent`
+     /// splits a segment with commands), then signals; A3 to A5 wait for room whole.

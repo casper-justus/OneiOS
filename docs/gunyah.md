@@ -257,6 +257,10 @@ When `bin/oneios-gunyah` is staged and executable, `oneios-tool package manifest
 adds `"gunyah_runner": "bin/oneios-gunyah"` to `runtime.json`. When absent, `"gunyah_runner"` is omitted so existing
 manifests remain byte-for-byte backward-compatible. Standard `scripts/release/release.sh` defaults are untouched.
 
+Actual runner sessions record the runtime package version and the hypervisor selected by the launch plan at
+startup and shutdown. A dry run only shows the plan. Retained telemetry uses `gunyah` when the runner chose Gunyah.
+KVM is a separate hypervisor and remains uncategorized in the current telemetry schema.
+
 ---
 
 ## 8. Verification status

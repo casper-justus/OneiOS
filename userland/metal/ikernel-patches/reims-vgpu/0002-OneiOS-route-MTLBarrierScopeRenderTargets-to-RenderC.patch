@@ -1,0 +1,43 @@
+From f3592dda9b45d4834617696ed103ae21fc2e1d31 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 23:27:47 +0530
+Subject: [PATCH] OneiOS: route MTLBarrierScopeRenderTargets to
+ RenderCommandEncoder::texture_barrier
+
+The guest bundle lowers [encoder textureBarrier] to memoryBarrierWithScope:4
+(MTLBarrierScopeRenderTargets). Route scope == 0 to no-op and render-targets-only
+scopes ((scope & !4) == 0) to metal2vulkan-runtime's RenderCommandEncoder::texture_barrier()
+so render-target barriers do not split the pass after buffer-writing draws.
+---
+ .../reims-vgpu-vulkan/src/rt_platform/render.rs   | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index 15f7f73..e0a4209 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -606,7 +606,20 @@ impl RtRenderEncoder {
+                 let range = super::icb::commands(execution_range)?;
+                 e.execute_commands_in_buffer(indirect_command_buffer.rt(), range)?;
+             }
+-            RenderCmd::MemoryBarrierWithScope { .. } => e.memory_barrier()?,
++            RenderCmd::MemoryBarrierWithScope { scope, .. } => {
++                // `MTLBarrierScope`: Buffers = 1, Textures = 2, RenderTargets = 4.
++                // `textureBarrier` and `memoryBarrierWithScope:MTLBarrierScopeRenderTargets`
++                // order only render-target writes before later attachment reads, so route them to
++                // `texture_barrier()` without splitting the render pass on prior buffer writes.
++                const RENDER_TARGETS: u64 = 4;
++                if scope == 0 {
++                    // Empty scope orders nothing.
++                } else if (scope & !RENDER_TARGETS) == 0 {
++                    e.texture_barrier()?;
++                } else {
++                    e.memory_barrier()?;
++                }
++            }
+             RenderCmd::SetBlendColorRed {
+                 red,
+                 green,
+-- 
+2.56.1
+

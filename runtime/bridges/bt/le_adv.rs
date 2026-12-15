@@ -26,7 +26,6 @@ use super::le_scan::{EventStep, Verdict};
 use std::collections::{HashMap, VecDeque};
 use xh_core::bytes::le;
 
-const OP_HCI_RESET: u16 = 0x0c03;
 const OP_LE_SET_ADV_SET_RANDOM_ADDR: u16 = 0x2035;
 const OP_LE_SET_EXT_ADV_PARAMS: u16 = 0x2036;
 const OP_LE_SET_EXT_ADV_ENABLE: u16 = 0x2039;
@@ -88,10 +87,6 @@ impl LeAdv {
             return None;
         }
         match le::u16(c, 0) {
-            OP_HCI_RESET => {
-                self.reset();
-                None
-            }
             OP_LE_CLEAR_ADV_SETS => {
                 // Keep cached random_addr in case bluetoothd skips 0x2035 on re-create,
                 // but mark every set unapplied on the controller.
@@ -329,7 +324,7 @@ mod tests {
         let rpa = [0xd5, 0x3d, 0x61, 0x9e, 0xdf, 0x66];
         adv.command(&cmd_2035(0, rpa));
         adv.event(&cc(OP_LE_SET_ADV_SET_RANDOM_ADDR, 0x42));
-        adv.command(&[0x03, 0x0c, 0x00]); // HCI Reset
+        adv.reset(); // Successful HCI Reset completion
         adv.command(&cmd_2036(0, 1));
         let step = adv.event(&cc_2036(0x00, 20));
         assert!(step.to_controller.is_empty());

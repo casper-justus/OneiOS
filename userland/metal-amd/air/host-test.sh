@@ -49,9 +49,18 @@ check compute "$(has "$W/tid.out" 'buffer 0 was written; first six words 0000000
   "tid_store wrote tid * 3 + 5"
 check compute "$(has "$W/tid.out" 'execution width 32')" "threadExecutionWidth 32"
 
-RWA_SOFTWARE=1 "$TEST" --draw "$W/fragpos.bc" fragPos 125 > "$W/fragpos.out" 2>&1
+RWA_SOFTWARE=1 RWA_TRACE_STAGE_CACHE=1 "$TEST" --draw "$W/fragpos.bc" fragPos 125 > "$W/fragpos.out" 2>&1
 check render "$(grep -A4 'pixel at (0, 0) of attachment 0' "$W/fragpos.out" | tr -s ' \n' ' ' | grep -q 'came back as: 0.5 0.5 0 1'; echo $?)" \
   "fragPos at (0,0) is 0.5 0.5 0 1"
+check render "$(has "$W/fragpos.out" 'radeon-air: shared fragment shader stage')" \
+  "a second float pipeline reuses the fragment stage without invalidating the first"
+RWA_SOFTWARE=1 RWA_TRACE_STAGE_CACHE=1 RWA_DISABLE_STAGE_CACHE=1 \
+  "$TEST" --draw "$W/fragpos.bc" fragPos 125 > "$W/fragpos-off.out" 2>&1
+rc=$?
+check render "$( [ "$rc" = 0 ] && ! grep -q 'radeon-air: shared' "$W/fragpos-off.out" &&
+  grep -A4 'pixel at (0, 0) of attachment 0' "$W/fragpos-off.out" | tr -s ' \n' ' ' |
+  grep -q 'came back as: 0.5 0.5 0 1'; echo $?)" \
+  "the escape hatch bypasses reuse and keeps the same pixel result"
 
 RWA_SOFTWARE=1 "$TEST" --argbufs "$W/argbuf_set.bc" > "$W/argbufs.out" 2>&1
 check argbufs "$(has "$W/argbufs.out" 'encodedLength 40 +alignment 8 +5 members')" "argbuf_set declares 5 members, 40 bytes"

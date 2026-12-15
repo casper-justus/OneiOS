@@ -323,7 +323,10 @@ impl ProbeInfo {
         le::put_u32(&mut out, cap::GPU_ID, self.gpu_id);
         le::put_u32(&mut out, cap::GMEM_SIZE, self.gmem_size);
         le::put_u64(&mut out, cap::GMEM_BASE, self.gmem_base);
-        le::put_u64(&mut out, cap::CHIP_ID, self.chip_id);
+        // Turnip matches FD730 by its exact revision, not a numeric GPU ID.
+        // Keep the existing capset identity on all other chips.
+        let capset_chip_id = if self.raw_chip_id == 0x0703_0001 { self.raw_chip_id } else { self.chip_id };
+        le::put_u64(&mut out, cap::CHIP_ID, capset_chip_id);
         le::put_u32(&mut out, cap::MAX_FREQ, 0);
         le::put_u32(&mut out, cap::HIGHEST_BANK_BIT, self.highest_bank_bit);
         le::put_u64(&mut out, cap::UBWC_SWIZZLE, 0);
@@ -822,6 +825,21 @@ mod tests {
         assert_eq!(IOCTL_KGSL_GPU_COMMAND, 0xc040_094a);
         assert_eq!(size_of::<KgslDeviceWaittimestampCtxtid>(), 12);
         assert_eq!(IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, 0x400c_0907);
+    }
+
+    #[test]
+    fn capset_preserves_only_the_known_fd730_revision() {
+        for (gpu_id, chip_id, raw_chip_id, advertised) in [
+            (730, 0x0703_0000, 0x0703_0001, 0x0703_0001),
+            (730, 0x0703_0000, 0x0703_0002, 0x0703_0000),
+            (750, 0x4305_1400, 0x4305_1401, 0x4305_1400),
+            (740, 0x4305_0a00, 0x4305_0a01, 0x4305_0a00),
+        ] {
+            let info = ProbeInfo { gpu_id, chip_id, raw_chip_id, ..ProbeInfo::default() };
+            let bytes = info.encode_capset(1);
+            assert_eq!(le::u32(&bytes, cap::GPU_ID), gpu_id);
+            assert_eq!(le::u64(&bytes, cap::CHIP_ID), advertised);
+        }
     }
 
     #[test]

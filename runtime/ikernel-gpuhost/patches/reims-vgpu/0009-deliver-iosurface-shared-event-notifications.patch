@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lancy <i@lancy.me>
+Date: Sun, 13 Dec 2026 10:46:52 +0000
+Subject: [PATCH] bundle: Deliver shared event notifications on IOSurface
+ queues
+
+The event returned by -IOSurfaceSharedEvent is the Metal event itself.
+When screen recording starts, backboardd gives it an IOSurface listener.
+Sending that listener Metal's dispatchQueue getter raises an unrecognized
+selector exception.
+
+Use the getter when available. For an IOSurfaceSharedEventListener without
+one, look up its queue by ivar name and check for an object before reading
+it. Keep the default queue when no queue is available. Exercise both real
+listeners in the native immediate and deferred notification tests.
+
+Upstream-Status: Pending
+Signed-off-by: Lancy <i@lancy.me>
+---
+ guest/bundle/src/RgfxSharedEvent.mm | 21 +++++++++++++++++++--
+ guest/bundle/tests/shell_tests.mm   | 12 +++++++++---
+ 2 files changed, 28 insertions(+), 5 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxSharedEvent.mm b/guest/bundle/src/RgfxSharedEvent.mm
+index 4db5180701e58fb80aaba8140b21ae358d7178e1..e21aaccd6f1ee7c658bb35afbcbfceac1dc7ed78 100644
+--- a/guest/bundle/src/RgfxSharedEvent.mm
++++ b/guest/bundle/src/RgfxSharedEvent.mm
+@@ -1,11 +1,12 @@
+ /*
+- * RgfxSharedEvent: see RgfxSharedEvent.h. Our own ObjC++; no Apple private SPI.
++ * RgfxSharedEvent: see RgfxSharedEvent.h.
+  */
+ 
+ #import "RgfxSharedEvent.h"
+ #import "RgfxUnsupported.h"
+ #import "RgfxInterop.h"
+ #import "RgfxMetalPrivate.h"
++#import <objc/runtime.h>
+ 
+ #include "RgfxReplyReader.hpp"
+ #include "RgfxSerializer.hpp"
+@@ -30,6 +31,22 @@ - (void)rgfxRaiseTo:(uint64_t)value;
+ @end
+ 
+ namespace {
++// -IOSurfaceSharedEvent returns this same event, so backboardd also registers IOSurface
++// listeners here. Unlike Metal's listener, IOSurface's keeps the queue passed to
++// initWithDispatchQueue: in an object ivar but has no getter (measured on macOS 27).
++dispatch_queue_t rgfxListenerQueue(MTLSharedEventListener *listener)
++{
++	if ([listener respondsToSelector:@selector(dispatchQueue)])
++		return listener.dispatchQueue;
++
++	Class surfaceListener = NSClassFromString(@"IOSurfaceSharedEventListener");
++	if (surfaceListener == Nil || ![listener isKindOfClass:surfaceListener])
++		return nil;
++	Ivar queue = class_getInstanceVariable(surfaceListener, "_dispatchQueue");
++	const char *type = queue ? ivar_getTypeEncoding(queue) : nullptr;
++	return type && type[0] == '@' ? object_getIvar(listener, queue) : nil;
++}
++
+ // This process's events by their ports, so an event made from one of them here is its alias:
+ // weak, each removed as its event goes. The lock is never destroyed: an event may go while the
+ // process exits.
+@@ -338,7 +355,7 @@ - (void)notifyListener:(MTLSharedEventListener *)listener
+ 		                    }];
+ 		return;
+ 	}
+-	dispatch_queue_t queue = listener.dispatchQueue;
++	dispatch_queue_t queue = rgfxListenerQueue(listener);
+ 	if (queue == nil)
+ 		queue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+ 	MTLSharedEventNotificationBlock copied = [block copy];
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index d9e6b53afc45d9f3de897437af578369cd2cc29d..7c373a8eceaf7ccb0423d8812a15cc4d6a5e3790 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -12665,7 +12665,7 @@ void test_reply_reader_reflection()
+ // registered at, as Metal's do (measured on the M3 Max). The host posts it on the queue's
+ // completion ring, whose reader hands it to the device's, where the event listens. A lower
+ // value leaves the value; a block registered at a value reached fires at once, on its queue.
+-void test_reply_reader_event()
++void test_reply_reader_event(Class listenerClass)
+ {
+ 	// The readers are declared before the inner pool so they outlive the autoreleased
+ 	// event, whose dealloc deregisters its listener from the device's reader (as the
+@@ -12691,7 +12691,11 @@ void test_reply_reader_event()
+ 	dispatch_queue_t lq = dispatch_queue_create("rgfx.test.listener", DISPATCH_QUEUE_SERIAL);
+ 	static char onListener;
+ 	dispatch_queue_set_specific(lq, &onListener, &onListener, nullptr);
+-	MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:lq];
++	// IOSurface clients register their own listener on the event returned by Metal.
++	if (listenerClass != [MTLSharedEventListener class])
++		ev = [(id<RgfxMetalSharedEventInternals>)ev IOSurfaceSharedEvent];
++	id listener = [[listenerClass alloc] initWithDispatchQueue:lq];
++	CHECK(listener != nil);
+ 	dispatch_semaphore_t fired = dispatch_semaphore_create(0);
+ 	__block uint64_t notified = 0;
+ 	__block bool onItsQueue = false;
+@@ -24159,7 +24163,9 @@ int main(int argc, char **argv)
+ 		test_queue_carries_allocated_offsets();
+ 		test_reply_reader_completion();
+ 		test_reply_reader_reflection();
+-		test_reply_reader_event();
++		test_reply_reader_event([MTLSharedEventListener class]);
++		if (Class listener = NSClassFromString(@"IOSurfaceSharedEventListener"))
++			test_reply_reader_event(listener);
+ 		test_command_buffer_event_ops();
+ 		test_message_reserve();
+ 		test_parallel_sub_encoders_start_from_defaults();

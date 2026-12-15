@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 11 Dec 2026 16:57:14 +0800
+Subject: [PATCH] A single-sample R32Float colour that cannot blend adds through an ordered attachment read
+
+Adapted from tiann/iDroid 4bab87218827e9e350e56895a2470362c061c0e1
+gpu/patches/metal2vulkan/0018-A-single-sample-R32Float-colour-that-cannot-blend-ad.patch
+---
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 7d1e8d159ae78577c3c1b7a35f725c517530a988..2a11b56079ee0186712d011d386d8f27ff64ea76 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2466;
+ /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
+ /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
+ /// bumps it says what changed; this comment keeps no history.
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 628;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 629;
+
+ /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
+ /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
+diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+index 1f91c755588ea32ed5f14439012d472d72f215b7..e795f9253feadcb8184c550622257ffed90105a8 100644
+--- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
++++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+@@ -1120,3 +1120,68 @@ fn two_plane_multiplies_keep_their_spare_lane_and_the_alpha_equation() {
+         }
+     }
+ }
++
++#[test]
++fn ordered_r32_add_reads_the_input_only_without_native_blend() {
++    use crate::device::{Device, VkExtension, VkFeature};
++    let Some(bc) = fixture() else { return };
++    let mut desc = crate::pipeline::testing::description("lavapipe").unwrap();
++    desc.features
++        .remove(&VkFeature::AttachmentFeedbackLoopLayout);
++    desc.extensions
++        .insert(VkExtension::ExtRasterizationOrderAttachmentAccess);
++    let r = pipeline_of(PixelFormat::R32Float, ColorWriteMask::RED, true);
++    for (native, ordered) in [(false, false), (false, true), (true, false), (true, true)] {
++        if ordered {
++            desc.features
++                .insert(VkFeature::RasterizationOrderColorAttachmentAccess);
++        } else {
++            desc.features
++                .remove(&VkFeature::RasterizationOrderColorAttachmentAccess);
++        }
++        let flags = &mut desc
++            .formats
++            .formats
++            .get_mut(&vk::Format::R32_SFLOAT)
++            .unwrap()
++            .optimal_tiling;
++        let bit = vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND.as_raw();
++        *flags = vk::FormatFeatureFlags2::from_raw(if native {
++            flags.as_raw() | bit
++        } else {
++            flags.as_raw() & !bit
++        });
++        let dev = Device::from_queries(desc.clone()).unwrap();
++        let p = dev.profile();
++        let v = compile(&bc, "rt6_fill_vertex", p).unwrap();
++        let mut inputs = fragment_inputs(&r, p);
++        if ordered && !native {
++            assert!(matches!(
++                compile_with(&bc, "rt6_fill_rgba32float", p, &inputs),
++                Err(Error::NeedsInput(RuntimeInput::OrderedColorInput))
++            ));
++        }
++        inputs.input_attachments =
++            crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, p);
++        let f = compile_with(&bc, "rt6_fill_rgba32float", p, &inputs).unwrap();
++        let linked = link(&[&v, &f], &render(&r), p);
++        if !native && !ordered {
++            assert!(f.interface.in_place_colors.is_empty());
++            assert!(matches!(linked, Err(Error::Unsupported(_))));
++            continue;
++        }
++        let linked = linked.unwrap();
++        let color = linked.graphics.as_ref().unwrap().color_attachments[0].unwrap();
++        assert_eq!(color.format, vk::Format::R32_SFLOAT);
++        assert_eq!(color.blend.is_some(), native);
++        assert_eq!(
++            f.requirements
++                .features
++                .contains(&VkFeature::RasterizationOrderColorAttachmentAccess),
++            !native
++        );
++        assert_eq!(!f.interface.in_place_colors.is_empty(), !native);
++        let words = relocate(&f, &linked.table).unwrap();
++        check_words_valid(&words, &f.requirements, p).unwrap();
++    }
++}

@@ -1,0 +1,55 @@
+From: OneiOS maintainers <oneios@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH] bundle: preserve in-place IOSurface writes when completion beats naming
+
+Reims may take completion and close access naming before finish returns.
+Retirement alone cannot tell the native host which surfaces need a download.
+Publish the missed writes once before retirement, only for successful in-place
+work. Do not advance scheduled events or name failed or unposted work.
+
+---
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -1735,7 +1735,7 @@
+ @interface RgfxCmdBuffer () <RgfxTurnBuffer>
+ - (void)rgfxHostDone:(const RgfxCbComplete *)msg;
+ - (void)rgfxDeliverCompletion:(const RgfxCbComplete *)msg;
+-- (void)rgfxWriteBackAndRetire:(uint64_t)seqno;
++- (void)rgfxWriteBackAndRetire:(uint64_t)seqno completed:(bool)completed;
+ - (void)rgfxWriteBackCopies;
+ - (void)rgfxReachScheduled;
+ - (void)rgfxReachSubmitted;
+@@ -2990,8 +2990,9 @@
+ 		} else {
+ 			_writtenBack = dispatch_semaphore_create(0);
+ 			RgfxCmdBuffer *strongSelf = self;
++			const bool completed = msg->status == RGFX_CB_OK;
+ 			dispatch_async([_queue rgfxWriteBackQueue], ^{
+-				[strongSelf rgfxWriteBackAndRetire:seqno];
++				[strongSelf rgfxWriteBackAndRetire:seqno completed:completed];
+ 			});
+ 		}
+ 	}
+@@ -3029,7 +3030,7 @@
+ // held buffer whose CB_SCHEDULED did not come, named at its delivery's rgfxReachScheduled; one
+ // whose post's naming is still to come) are named to no one: a naming already under way holds
+ // `_namedLock`, which this waits for.
+-- (void)rgfxWriteBackAndRetire:(uint64_t)seqno
++- (void)rgfxWriteBackAndRetire:(uint64_t)seqno completed:(bool)completed
+ {
+ 	// Its accesses named from here would reach the kext after its retire: none are.
+ 	{
+@@ -3040,6 +3041,12 @@
+ 		_namedRegion = nullptr;
++		// A fast completion can close naming before the posting thread acquires _namedLock.
++		// For in-place surfaces the host still needs the dirty mark to download the GPU
++		// result at the next CPU lock. Keep the posting thread behind this publication.
++		// Use the completion record: the posting thread may not have stored _seqno yet.
++		if (completed && _writesInPlace && !_writesNamed.load(std::memory_order_acquire))
++			rgfxIOSurfaceWritesPosted(_surfaceWritesRegion, _surfaceWrites, [_queue rgfxObjId], seqno);
+ 		_namedGone = true;
+ 	}
+ 	[self rgfxWriteBackCopies];
+ 	rgfxIOSurfaceRetire(_surfaceWritesRegion, [_queue rgfxObjId], seqno);
+ 	_surfaceWritesRegion = nullptr;

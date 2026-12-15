@@ -1,0 +1,435 @@
+# OneiOS rt patch 0074: a metallib parsed without hashing its bitcode (`Library::parse_trusted`), and parsed again
+# with what a first parse gave (`Library::parse_known`).
+#
+# rt's parse of a metallib reads every byte twice: it verifies each function's HASH (the SHA-256 of its
+# bitcode) and computes the content hash of the whole file beside it (on a thread of its own from 1 MiB),
+# then copies the bytes. hang1 (2026-12-13, S25 Ultra, Instagram's story camera) had 39 library makes,
+# 8.1 s, at the first story start of a process (36-78 ms each on the main thread, up to 548 ms on others),
+# 14 again after a relaunch (`native-metal: slow library make`). `Library::parse_trusted` takes each
+# function's HASH as its content hash, as Metal does (it does not check it, mtlb.rs's module docs), and
+# the library's content hash (a compile key's identity of a dynamic library, nothing else) is the SHA-256
+# of the length, the bytes outside the bitcode section and the functions' hashes: no bitcode is read at
+# the make. A Core Image kernel library's functions are hashed as before (their HASH is no SHA-256).
+# Measured on the laptop (Ryzen, release, the guest's camera metallibs): NRFV4 6.3 MB 7.7 -> 4.8 ms,
+# CMImaging 2.8 MB 4.1 -> 2.7 ms, NRFV2 2.2 MB 4.0 -> 2.0 ms, the small ones 4-6x faster; what is left is
+# the copy. `Library::quick_key`, `function_hashes` and `parse_known` (a parse again with kept hashes)
+# stay for a consumer that keeps them; the bridge uses `parse_trusted` (abi/shader.rs, nmb_library_new).
+# Tests: tests/library_known.rs (`M2V_LIBRARY_BENCH=DIR` times each metallib under DIR).
+diff --git a/crates/metal2vulkan/src/library/function.rs b/crates/metal2vulkan/src/library/function.rs
+index a0c3321..fce263a 100644
+--- a/crates/metal2vulkan/src/library/function.rs
++++ b/crates/metal2vulkan/src/library/function.rs
+@@ -169,6 +169,80 @@ impl Library {
+         })
+     }
+ 
++    /// A metallib parsed again with what a parse of the same bytes gave before (OneiOS rt 0074):
++    /// its content hash (`CONTENT_HASH`, [`Library::content_hash`]) and its functions' hashes in table
++    /// order (`HASHES`, [`Library::function_hashes`]). No byte of its bitcode is hashed: the library
++    /// equals that parse's. `None` where the bytes are no metallib (parse them with [`Library::parse`]).
++    pub fn parse_known(
++        bytes: &[u8],
++        content_hash: Hash256,
++        hashes: &[Hash256],
++    ) -> Option<Result<Library, Error>> {
++        crate::pipeline::compile::guarded(|| match container::parse_metallib_known(bytes, hashes) {
++            Some(Ok(Container::Metallib(ml))) => from_metallib(&ml, Some(content_hash)).map(Some),
++            Some(Ok(Container::Module(_))) | None => Ok(None),
++            Some(Err(e)) => Err(Error::from(e)),
++        })
++        .transpose()
++    }
++
++    /// [`Library::parse`] with each function's `HASH` taken as its content hash, not verified
++    /// against its bitcode (OneiOS rt 0074; Metal does not check it either), and the content hash
++    /// ([`Library::content_hash`]) the SHA-256 of the length, the bytes outside the bitcode section
++    /// and each function's hash, not of every byte: no bitcode is read. A Core Image kernel library's
++    /// functions are hashed as by `parse`. Anything but a metallib is parsed as by `parse`.
++    pub fn parse_trusted(bytes: &[u8]) -> Result<Library, Error> {
++        crate::pipeline::compile::guarded(|| match container::parse_metallib_trusted(bytes) {
++            Some(Ok(Container::Metallib(ml))) => {
++                let whole = trusted_content_hash(&ml);
++                from_metallib(&ml, Some(whole))
++            }
++            Some(Ok(Container::Module(_))) | None => Library::parse(bytes),
++            Some(Err(e)) => Err(e.into()),
++        })
++    }
++
++    /// A key of a metallib's bytes that reads few of them (OneiOS rt 0074), for a consumer that keeps
++    /// what [`Library::parse`] gave ([`Library::content_hash`], [`Library::function_hashes`]) to
++    /// parse the same bytes again with [`Library::parse_known`]: the SHA-256 of the length, the bytes
++    /// before a plain metallib's bitcode section (its header, function list and metadata, each
++    /// function's `HASH` among them; at most 8 MiB) and 32 bytes of every 64 KiB after them. `None`
++    /// below 64 KiB (a parse costs little there) and for anything but a plain executable or dynamic
++    /// metallib (a Core Image kernel library's `HASH` is not its bitcode's SHA-256).
++    pub fn quick_key(bytes: &[u8]) -> Option<Hash256> {
++        use sha2::{Digest, Sha256};
++        const STRIDE: usize = 64 << 10;
++        if bytes.len() < STRIDE {
++            return None;
++        }
++        // A plain metallib whose `HASH`es are its functions' SHA-256 (executable 0, dynamic 2): a Core Image kernel
++        // library's (1) are not, and a universal file's header is not its slice's.
++        if !bytes.starts_with(b"MTLB") || !matches!(bytes.get(10), Some(0 | 2)) {
++            return None;
++        }
++        let head = bytes
++            .get(72..80)
++            .and_then(|b| <[u8; 8]>::try_from(b).ok())
++            .map(|b| usize::try_from(u64::from_le_bytes(b)).unwrap_or(usize::MAX))
++            .unwrap_or(usize::MAX)
++            .clamp(88, 8 << 20)
++            .min(bytes.len());
++        let mut hash = Sha256::new();
++        hash.update((bytes.len() as u64).to_le_bytes());
++        hash.update(&bytes[..head]);
++        let mut at = head;
++        while at < bytes.len() {
++            hash.update(&bytes[at..(at + 32).min(bytes.len())]);
++            at += STRIDE;
++        }
++        Some(hash.finalize().into())
++    }
++
++    /// Each function's content hash, in table order (what [`Library::parse_known`] takes).
++    pub fn function_hashes(&self) -> Vec<Hash256> {
++        self.0.functions.iter().map(|f| f.air_hash).collect()
++    }
++
+     /// The container bytes the library was parsed from: of a universal file, its AIR slice.
+     pub fn bytes(&self) -> &[u8] {
+         &self.0.bytes
+@@ -409,6 +483,33 @@ fn from_metallib(ml: &container::Metallib<'_>, whole: Option<Hash256>) -> Result
+     })))
+ }
+ 
++/// A trusted parse's content hash ([`Library::parse_trusted`]): the SHA-256 of the length, the
++/// bytes before and after the bitcode section (the whole file where its range is not in it) and
++/// each function's hash.
++fn trusted_content_hash(ml: &container::Metallib<'_>) -> Hash256 {
++    use sha2::{Digest, Sha256};
++    let bytes = ml.bytes;
++    let section = ml.header.bitcode;
++    let range = usize::try_from(section.offset)
++        .ok()
++        .zip(usize::try_from(section.offset.saturating_add(section.size)).ok())
++        .filter(|(s, e)| s <= e && *e <= bytes.len());
++    let mut hash = Sha256::new();
++    hash.update(b"oneios-trusted-1");
++    hash.update((bytes.len() as u64).to_le_bytes());
++    match range {
++        Some((s, e)) => {
++            hash.update(&bytes[..s]);
++            hash.update(&bytes[e..]);
++        }
++        None => hash.update(bytes),
++    }
++    for f in &ml.functions {
++        hash.update(f.hash);
++    }
++    hash.finalize().into()
++}
++
+ fn from_module(bytes: &[u8], hash: Hash256) -> Result<Library, Error> {
+     let mut m = Meter::new(&Budget::standard());
+     let decoded = crate::air::decode(bytes, &mut m)?;
+diff --git a/crates/metal2vulkan/src/tests/library_known.rs b/crates/metal2vulkan/src/tests/library_known.rs
+new file mode 100644
+index 0000000..06826af
+--- /dev/null
++++ b/crates/metal2vulkan/src/tests/library_known.rs
+@@ -0,0 +1,171 @@
++//! OneiOS rt 0074: a metallib parsed again with what its first parse gave (its content hash and its
++//! functions' hashes, `Library::parse_known`) is the same library, with no bitcode hashed; hashes
++//! of another count are ignored (the parse verifies them as before), and a damaged function's
++//! `HASH` is still refused by the plain parse that comes first. No GPU is used.
++
++use metal2vulkan_devtools::metallib::{metallib, universal, wrap, MtlbFunction, UniversalHeader};
++
++use crate::library::Library;
++
++fn library_of(count: usize, size: usize) -> Vec<u8> {
++    let names: Vec<String> = (0..count).map(|i| format!("kernel_{i:04}")).collect();
++    let functions: Vec<MtlbFunction<'_>> = (names.iter().enumerate())
++        .map(|(i, name)| {
++            let mut stream = b"BC\xc0\xde".to_vec();
++            stream.extend((0..size).map(|at| (at ^ i) as u8));
++            MtlbFunction {
++                name,
++                type_code: 2,
++                bitcode: wrap(&stream),
++                constants: Vec::new(),
++                public: Vec::new(),
++                tags: Vec::new(),
++            }
++        })
++        .collect();
++    metallib(&functions)
++}
++
++fn same(a: &Library, b: &Library) {
++    assert_eq!(a.content_hash(), b.content_hash());
++    assert_eq!(a.function_hashes(), b.function_hashes());
++    assert_eq!(a.bytes(), b.bytes());
++    let names = |l: &Library| {
++        l.functions()
++            .map(|f| f.name.to_string())
++            .collect::<Vec<_>>()
++    };
++    assert_eq!(names(a), names(b));
++}
++
++#[test]
++fn a_metallib_parsed_with_its_known_hashes_is_the_same_library() {
++    let bytes = library_of(12, 4 << 10);
++    let first = Library::parse(&bytes).expect("parses");
++    let again = Library::parse_known(&bytes, *first.content_hash(), &first.function_hashes())
++        .expect("a metallib")
++        .expect("parses with the known hashes");
++    same(&first, &again);
++    let wrapped = universal(UniversalHeader::MachO, &[(0x0100_0017, &bytes)]);
++    let slice = Library::parse(&wrapped).expect("the universal file parses");
++    let again = Library::parse_known(&wrapped, *slice.content_hash(), &slice.function_hashes())
++        .expect("a metallib")
++        .expect("parses");
++    same(&slice, &again);
++}
++
++#[test]
++fn known_hashes_of_another_count_are_verified_as_before() {
++    let bytes = library_of(4, 1 << 10);
++    let first = Library::parse(&bytes).expect("parses");
++    let mut hashes = first.function_hashes();
++    hashes.pop();
++    let again = Library::parse_known(&bytes, *first.content_hash(), &hashes)
++        .expect("a metallib")
++        .expect("parses");
++    assert_eq!(again.function_hashes(), first.function_hashes());
++    assert!(
++        Library::parse_known(b"BC\xc0\xde", [0; 32], &[]).is_none(),
++        "bare bitcode is not a metallib"
++    );
++}
++
++#[test]
++fn the_quick_key_follows_the_header_and_samples() {
++    let bytes = library_of(12, 16 << 10);
++    let key = Library::quick_key(&bytes).expect("a large library has a key");
++    assert_eq!(Library::quick_key(&bytes), Some(key));
++    // a function's bitcode changed: its HASH in the function list changes the key
++    let mut changed = bytes.clone();
++    let last = changed.len() - 100;
++    changed[last] ^= 1;
++    assert!(
++        Library::parse(&changed).is_err(),
++        "a changed bitcode no longer matches its HASH"
++    );
++    assert!(Library::quick_key(&library_of(12, 16 << 10 | 1)) != Some(key));
++    assert_eq!(Library::quick_key(&bytes[..1000]), None);
++}
++
++#[test]
++fn no_quick_key_for_a_core_image_or_universal_library() {
++    let bytes = library_of(12, 16 << 10);
++    let mut core_image = bytes.clone();
++    core_image[10] = 1;
++    assert_eq!(Library::quick_key(&core_image), None);
++    let wrapped = universal(UniversalHeader::MachO, &[(0x0100_0017, &bytes)]);
++    assert_eq!(Library::quick_key(&wrapped), None);
++}
++
++/// `M2V_LIBRARY_BENCH=DIR`: each `*.metallib` under DIR parsed (`parse`, `parse_trusted`), its
++/// time printed. Nothing without the variable.
++#[test]
++fn library_parse_bench() {
++    let Some(dir) = std::env::var_os("M2V_LIBRARY_BENCH") else {
++        return;
++    };
++    let mut files = Vec::new();
++    let mut dirs = vec![std::path::PathBuf::from(dir)];
++    while let Some(d) = dirs.pop() {
++        for e in std::fs::read_dir(&d).unwrap().flatten() {
++            let p = e.path();
++            if p.is_dir() {
++                dirs.push(p);
++            } else if p.extension().is_some_and(|x| x == "metallib") {
++                files.push(p);
++            }
++        }
++    }
++    files.sort();
++    for p in files {
++        let bytes = std::fs::read(&p).unwrap();
++        let t = std::time::Instant::now();
++        let full = Library::parse(&bytes);
++        let full_us = t.elapsed().as_micros();
++        let t = std::time::Instant::now();
++        let trusted = Library::parse_trusted(&bytes);
++        let trusted_us = t.elapsed().as_micros();
++        if let (Ok(a), Ok(b)) = (&full, &trusted) {
++            assert_eq!(a.function_hashes(), b.function_hashes(), "{}", p.display());
++        }
++        println!(
++            "bench {:>9} B parse {:>6} us trusted {:>6} us {} {}",
++            bytes.len(),
++            full_us,
++            trusted_us,
++            full.is_ok(),
++            p.display()
++        );
++    }
++}
++
++#[test]
++fn a_trusted_parse_keeps_the_files_hashes_and_reads_no_bitcode() {
++    let bytes = library_of(12, 16 << 10);
++    let parsed = Library::parse(&bytes).expect("parse");
++    let trusted = Library::parse_trusted(&bytes).expect("trusted parse");
++    assert_eq!(parsed.function_hashes(), trusted.function_hashes());
++    assert_eq!(parsed.bytes(), trusted.bytes());
++    assert_eq!(
++        Library::parse_trusted(&bytes).unwrap().content_hash(),
++        trusted.content_hash()
++    );
++    // a changed bitcode byte: refused by the verifying parse, taken by the trusted one (Metal's rule),
++    // its content hash the same (the file's hashes say the same functions)
++    let mut changed = bytes.clone();
++    let last = changed.len() - 100;
++    changed[last] ^= 1;
++    assert!(Library::parse(&changed).is_err());
++    let taken = Library::parse_trusted(&changed).expect("trusted parse of a changed bitcode");
++    assert_eq!(taken.function_hashes(), parsed.function_hashes());
++    // a changed name: another content hash
++    let other = library_of(11, 16 << 10);
++    assert_ne!(
++        Library::parse_trusted(&other).unwrap().content_hash(),
++        trusted.content_hash()
++    );
++    // a universal file's slice, as `parse` takes it
++    let wrapped = universal(UniversalHeader::MachO, &[(0x0100_0017, &bytes)]);
++    let slice = Library::parse_trusted(&wrapped).expect("universal");
++    assert_eq!(slice.function_hashes(), parsed.function_hashes());
++}
+diff --git a/crates/metal2vulkan/src/tests/mod.rs b/crates/metal2vulkan/src/tests/mod.rs
+index 7c0d8b7..fa12301 100644
+--- a/crates/metal2vulkan/src/tests/mod.rs
++++ b/crates/metal2vulkan/src/tests/mod.rs
+@@ -221,6 +221,7 @@ mod golden_hashes;
+ mod ledger_resident;
+ mod library_entries_decode_once;
+ mod library_hash_beside;
++mod library_known;
+ mod module_version_1;
+ mod profile_fingerprint_derived;
+ mod public_fixtures_engine;
+diff --git a/crates/metal2vulkan-air/src/container/mod.rs b/crates/metal2vulkan-air/src/container/mod.rs
+index a63bde2..ef54499 100644
+--- a/crates/metal2vulkan-air/src/container/mod.rs
++++ b/crates/metal2vulkan-air/src/container/mod.rs
+@@ -208,6 +208,28 @@ pub fn parse(bytes: &[u8]) -> Result<Library<'_>, Error> {
+     }
+ }
+ 
++/// A metallib (or a universal file's AIR slice) as [`parse`] reads it, each function's content hash
++/// given in function-list order instead of computed (`KNOWN`: the hashes a parse of the same bytes
++/// gave before). Anything else is `None`: the caller parses it as usual.
++pub fn parse_metallib_known<'a>(
++    bytes: &'a [u8],
++    known: &[Hash256],
++) -> Option<Result<Library<'a>, Error>> {
++    if let Some(form) = bytes.get(..4).and_then(UniversalForm::of) {
++        return Some(
++            air_slice(bytes, form)
++                .and_then(|slice| mtlb::parse_known(slice, Some(known)))
++                .map(Library::Metallib),
++        );
++    }
++    match bytes.get(..4) {
++        Some(m) if m == MTLB_MAGIC => {
++            Some(mtlb::parse_known(bytes, Some(known)).map(Library::Metallib))
++        }
++        _ => None,
++    }
++}
++
+ /// Locate the bitcode stream of wrapped or raw bitcode.
+ pub fn bitcode_stream(bytes: &[u8]) -> Result<(Option<WrapperHeader>, &[u8]), Error> {
+     match bytes.get(..4) {
+@@ -363,3 +385,20 @@ pub fn sha256(bytes: &[u8]) -> Hash256 {
+ fn container_error(kind: ContainerError, offset: u64) -> Error {
+     InputError::new(InputErrorKind::Container(kind), Location::container(offset)).into()
+ }
++
++/// A metallib (or a universal file's AIR slice) as [`parse`] reads it, each function's `HASH`
++/// taken as its content hash, not verified against its bitcode (OneiOS rt 0074; Metal does not
++/// check it either, `mtlb`'s module docs). Anything else is `None`: the caller parses it as usual.
++pub fn parse_metallib_trusted(bytes: &[u8]) -> Option<Result<Library<'_>, Error>> {
++    if let Some(form) = bytes.get(..4).and_then(UniversalForm::of) {
++        return Some(
++            air_slice(bytes, form)
++                .and_then(mtlb::parse_trusted)
++                .map(Library::Metallib),
++        );
++    }
++    match bytes.get(..4) {
++        Some(m) if m == MTLB_MAGIC => Some(mtlb::parse_trusted(bytes).map(Library::Metallib)),
++        _ => None,
++    }
++}
+diff --git a/crates/metal2vulkan-air/src/container/mtlb.rs b/crates/metal2vulkan-air/src/container/mtlb.rs
+index 8dcd850..672fb3b 100644
+--- a/crates/metal2vulkan-air/src/container/mtlb.rs
++++ b/crates/metal2vulkan-air/src/container/mtlb.rs
+@@ -256,6 +256,31 @@ impl Fields<'_> {
+ }
+ 
+ pub(super) fn parse(bytes: &[u8]) -> Result<Metallib<'_>, Error> {
++    parse_known(bytes, None)
++}
++
++/// [`parse`], with each function's content hash given in function-list order (`KNOWN`, from a
++/// parse of the same bytes before, which verified or computed them): no bitcode is hashed. A count
++/// that is not the function list's is ignored (the hashes are computed and verified as by [`parse`]).
++pub(super) fn parse_known<'a>(
++    bytes: &'a [u8],
++    known: Option<&[Hash256]>,
++) -> Result<Metallib<'a>, Error> {
++    parse_with(bytes, known, false)
++}
++
++/// [`parse`], each function's `HASH` taken as its content hash, not verified against its bitcode
++/// (`TRUST`; OneiOS rt 0074): Metal does not check it either (the module docs). A Core Image kernel
++/// library's functions take the computed digest as by [`parse`] (their `HASH` is not one).
++pub(super) fn parse_trusted(bytes: &[u8]) -> Result<Metallib<'_>, Error> {
++    parse_with(bytes, None, true)
++}
++
++fn parse_with<'a>(
++    bytes: &'a [u8],
++    known: Option<&[Hash256]>,
++    trust: bool,
++) -> Result<Metallib<'a>, Error> {
+     let have = bytes.len() as u64;
+     let Some(head) = bytes.get(..HEADER_LEN) else {
+         return Err(container_error(
+@@ -416,11 +441,19 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Metallib<'_>, Error> {
+             }
+         }
+     }
++    let known = known.filter(|k| k.len() == parsed.len());
+     let mut hashed: Option<(u64, u64, Hash256)> = None;
+     for &(start, len, entry, i) in &ranges {
+         let p = parsed
+             .get_mut(i)
+             .ok_or_else(|| container_error(ContainerError::BadOffset, entry))?;
++        if let Some(digest) = known.and_then(|k| k.get(i)) {
++            p.function.hash = *digest;
++            continue;
++        }
++        if trust && verified {
++            continue;
++        }
+         let digest = match hashed {
+             Some((s, l, digest)) if s == start && l == len => digest,
+             _ => {

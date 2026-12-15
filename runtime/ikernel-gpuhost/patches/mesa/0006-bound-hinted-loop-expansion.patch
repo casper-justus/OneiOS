@@ -1,0 +1,41 @@
+From: OneiOS <oneios@localhost>
+Subject: [PATCH] nir: keep large hinted loops rolled during Turnip compilation
+
+Metal loop hints survive translation to SPIR-V. A hint short-circuits
+both Mesa's trip-count and instruction-cost checks. Nested loops can then
+multiply temporary stores before alias analysis. Retain normal small-loop
+hints, but keep the original loop for expensive expansions. Compute the
+cost in 64 bits for the ordinary heuristic as well.
+
+--- a/src/compiler/nir/nir_opt_loop_unroll.c
++++ b/src/compiler/nir/nir_opt_loop_unroll.c
+@@ -898,8 +898,18 @@
+ static bool
+ check_unrolling_restrictions(nir_shader *shader, nir_loop *loop)
+ {
+-   if (loop->control == nir_loop_control_unroll)
+-      return true;
++   if (loop->control == nir_loop_control_unroll) {
++      const nir_loop_info *info = loop->info;
++      const unsigned trips = info->max_trip_count ?
++                             info->max_trip_count : info->guessed_trip_count;
++      /* A SPIR-V Unroll hint is advisory. Do not clone a large body
++       * merely because it carries the hint. Retain the normal backend
++       * rules below for loops requiring indirect lowering.
++       */
++      if (trips && trips <= 64 &&
++          (uint64_t)info->instr_cost * trips <= 2048)
++         return true;
++   }
+ 
+    if (loop->control == nir_loop_control_dont_unroll)
+       return false;
+@@ -922,7 +932,7 @@
+       return true;
+ 
+    unsigned cost_limit = max_iter * LOOP_UNROLL_LIMIT;
+-   unsigned cost = li->instr_cost * trip_count;
++   uint64_t cost = (uint64_t)li->instr_cost * trip_count;
+ 
+    if (cost <= cost_limit && trip_count <= max_iter)
+       return true;

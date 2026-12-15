@@ -221,3 +221,51 @@ OUTPUT=$(mode_check takeover)
 no_drm_default
 cleanup
 echo 'takeover preflight test: pass (DRM profile requires matching runtime and card, respects overrides)'
+
+# A hosted image on its own passed the old native check. Exercise the same
+# read-only decision as the app without ever invoking a real phone session.
+new_fixture 350 300
+mkdir -p "$stage/runtime/bin" "$FIXTURE/dev/dri"
+touch "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq"
+cat > "$FIXTURE/bin/xnuhost" <<'HOST_INFO'
+#!/bin/sh
+echo 'host-info: device=galaxy-s25-ultra takeover=yes (matched)'
+HOST_INFO
+chmod 700 "$FIXTURE/bin/xnuhost"
+touch "$stage/runtime/bin/ikernel"
+chmod 700 "$stage/runtime/bin/ikernel"
+cat > "$stage/runtime/bin/oneios-tool" <<'NATIVE_CHECK'
+#!/bin/sh
+[ "$*" = "phone ikernel prepare-v54 --local $ONEIOS_TEST_ROOT/data/local/tmp/oneios --check" ] || exit 1
+[ ! -f "$ONEIOS_TEST_ROOT/native-warning" ] || echo 'WARNING: linker: diagnostic from linker64' >&2
+cat "$ONEIOS_TEST_ROOT/native-result"
+test ! -f "$ONEIOS_TEST_ROOT/invalid-root"
+NATIVE_CHECK
+chmod 700 "$stage/runtime/bin/oneios-tool"
+echo 'iKernel root needs preparation before takeover (local image)' > "$FIXTURE/native-result"
+OUTPUT=$(ONEIOS_ENGINE=ikernel mode_check takeover)
+contains 'iKernel root needs preparation'
+contains 'MODE OK takeover'
+echo 'iKernel root ready' > "$FIXTURE/native-result"
+OUTPUT=$(ONEIOS_ENGINE=ikernel mode_check takeover)
+contains 'MODE OK takeover'
+touch "$FIXTURE/native-warning"
+OUTPUT=$(ONEIOS_ENGINE=ikernel mode_check takeover) || fail 'linker warning hid ready status'
+contains 'MODE OK takeover'
+printf '%s\n' 'iKernel root needs preparation before takeover (local image)' 'unexpected second line' > "$FIXTURE/native-result"
+if OUTPUT=$(ONEIOS_ENGINE=ikernel mode_check takeover); then fail 'ambiguous preparation response passed'; fi
+contains 'PREFLIGHT REFUSED: iKernel root check returned an unexpected result'
+echo 'dyld cache missing' > "$FIXTURE/native-result"
+touch "$FIXTURE/invalid-root"
+if OUTPUT=$(ONEIOS_ENGINE=ikernel mode_check takeover); then fail 'incomplete root passed'; fi
+contains 'PREFLIGHT REFUSED: dyld cache missing'
+printf '%s\n' 'oneios-tool phone ikernel: incomplete root' 'dyld cache missing' 'Keep existing data' > "$FIXTURE/native-result"
+if OUTPUT=$(ONEIOS_ENGINE=ikernel mode_check takeover); then fail 'multiline failure passed'; fi
+contains 'PREFLIGHT REFUSED: oneios-tool phone ikernel: incomplete root dyld cache missing Keep existing data'
+: > "$FIXTURE/native-result"
+if OUTPUT=$(ONEIOS_ENGINE=ikernel mode_check takeover); then fail 'missing status passed'; fi
+contains 'PREFLIGHT REFUSED: iKernel root check failed (oneios-tool exit 1)'
+OUTPUT=$(ONEIOS_ENGINE=xnu mode_check hosted)
+contains 'MODE OK hosted'
+cleanup
+echo 'native preflight test: pass (first install, prepared, incomplete, hosted)'

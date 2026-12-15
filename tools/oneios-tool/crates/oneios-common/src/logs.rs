@@ -44,6 +44,15 @@ pub fn treble_alt_rel(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The logs of `phone ikernel` (iDroid's ikernel beside One UI, below the stage's `ikernel/`): the id, its path, what it
+/// is. Not in [`FILES`]: they are not a session's, and `phone log --list` lists the session's.
+pub const IKERNEL_FILES: [(&str, &str, &str); 4] = [
+    ("ikernel", "ikernel/logs/boot.log", "phone ikernel boot: ikernel and launchd"),
+    ("ikernel-run", "ikernel/logs/run.log", "the last phone ikernel run (the Rust port)"),
+    ("ikernel-run-ref", "ikernel/logs/run-ref.log", "the last phone ikernel run --ref (the C++ reference)"),
+    ("ikernel-prepare", "ikernel/logs/prepare-root.log", "phone ikernel prepare-root: the download and fwprep install"),
+];
+
 /// Named previous-boot / Treble logs accepted explicitly under `logs/`.
 pub const EXTRA_TREBLE_LOGS: [&str; 8] = [
     "logs/xnuhost.log",
@@ -64,6 +73,9 @@ pub fn rel_path_of(name: &str) -> Result<String> {
         other => other,
     };
     if let Some((_, path, _)) = FILES.iter().find(|(n, _, _)| *n == name) {
+        return Ok(path.to_string());
+    }
+    if let Some((_, path, _)) = IKERNEL_FILES.iter().find(|(n, _, _)| *n == name) {
         return Ok(path.to_string());
     }
     if EXTRA_TREBLE_LOGS.contains(&name) {

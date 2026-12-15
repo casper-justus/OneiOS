@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Subject: [PATCH] Use probed Metal declarations in the iOS SDK shim
+
+The macOS SDK maximum version does not describe an iPhoneOS SDK. Let
+the OneiOS builder select each missing declaration from a compiler
+probe so a newer SDK can supply the native enum or property. Keep the
+version check used by the upstream macOS Makefile.
+
+---
+diff --git a/guest/bundle/src/RgfxSdkCompat.h b/guest/bundle/src/RgfxSdkCompat.h
+--- a/guest/bundle/src/RgfxSdkCompat.h
++++ b/guest/bundle/src/RgfxSdkCompat.h
+@@ -12,18 +12,31 @@
+ #import <Metal/Metal.h>
+ #include <Availability.h>
+ 
+-#if __MAC_OS_X_VERSION_MAX_ALLOWED < 270000
++#if !defined(RGFX_IOS_SDK_PROBED) && __MAC_OS_X_VERSION_MAX_ALLOWED < 270000
++#define RGFX_NEEDS_TENSOR_PLANE_TYPE
++#define RGFX_NEEDS_FORWARD_PROGRESS_TYPE
++#define RGFX_NEEDS_FORWARD_PROGRESS_PROPERTY
++#define RGFX_NEEDS_TEXTURE_VIEW_MIN_LOD
++#endif
++
++#ifdef RGFX_NEEDS_TENSOR_PLANE_TYPE
+ typedef NSInteger MTLTensorPlaneType;
++#endif
++#ifdef RGFX_NEEDS_FORWARD_PROGRESS_TYPE
+ typedef NSInteger MTLForwardProgressUsage;
++#endif
+ @class MTLTensorBufferAttachments;
+ 
++#ifdef RGFX_NEEDS_FORWARD_PROGRESS_PROPERTY
+ @interface MTLComputePipelineDescriptor (RgfxSdkCompat)
+ @property(nonatomic) MTLForwardProgressUsage forwardProgressUsage;
+ @end
++#endif
+ 
++#ifdef RGFX_NEEDS_TEXTURE_VIEW_MIN_LOD
+ @interface MTLTextureViewDescriptor (RgfxSdkCompat)
+ @property(nonatomic) float minLOD;
+ @end
+ #endif
+ 
+ #endif // RGFX_SDK_COMPAT_H_

@@ -67,7 +67,21 @@ fn owner_phone_no_sim_no_wifi() {
         "RTNETLINK answers: Network is unreachable\n",
     );
     assert_eq!(s.uplink, None);
-    assert_eq!(s.cell_uplink(), CellUplink::None { reason: "no SIM (no card and no enabled eSIM profile)".into() });
+    assert_eq!(s.cell_uplink(), CellUplink::None { reason: "no SIM reported present".into() });
+}
+
+#[test]
+fn euicc_state_alone_cannot_establish_profile_counts() {
+    for text in ["Active modem count=2\nEuicc enabled=true", "Active subscriptions:\n", "All subscriptions:\n"] {
+        let s = Snapshot::parse("", "", text, "");
+        assert!(!s.subs.known());
+        assert!(!s.summary().contains("subscriptions 0 active"));
+        assert!(s.subs.esim_counts().contains("counts unknown"));
+    }
+    let empty = Snapshot::parse("", "", "Euicc enabled=unknown\nActive subscriptions:\nAll subscriptions:\n", "");
+    assert_eq!(empty.subs.euicc_enabled, None);
+    assert!(empty.subs.known());
+    assert!(empty.subs.esim_counts().contains("0 active eSIM / 0 stored"));
 }
 
 #[test]
@@ -140,6 +154,29 @@ fn no_identifier_is_kept() {
             assert!(!all.contains(secret), "{prefix}: {secret} in {all}");
         }
     }
+}
+
+#[test]
+fn modem_route_does_not_imply_a_particular_data_sim() {
+    let route = fixture("esim-data.route");
+    let unconfirmed = CellUplink::ModemRoute { dev: "rmnet_data2".into() };
+    for props in [
+        fixture("s24u-nosim.getprop").as_str(),
+        "",
+        "[gsm.sim.state]: [ABSENT,PIN_REQUIRED]",
+        "[gsm.sim.state]: [READY,LOADED]",
+    ] {
+        let s = Snapshot::parse_session(props, &route);
+        assert_eq!(s.cell_uplink(), unconfirmed);
+        assert!(s.summary().contains("wifi=cell: modem route (rmnet_data2), data SIM unconfirmed"));
+    }
+    let slot2 = "Phone Id=1\n mDataConnectionState=2\n";
+    let both = format!("Phone Id=0\n mDataConnectionState=2\n{slot2}");
+    assert_eq!(Snapshot::parse("", &both, "", &route).cell_uplink(), unconfirmed);
+    assert_eq!(
+        Snapshot::parse("", slot2, "", &route).cell_uplink(),
+        CellUplink::MobileData { dev: "rmnet_data2".into(), slot: 1, rat: None }
+    );
 }
 
 #[test]

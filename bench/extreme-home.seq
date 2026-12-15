@@ -1,0 +1,23 @@
+# EXTREME: home pages, Spotlight, Control Center, Notification Center, App Library, all as fast as the finger can
+# go (30-60 ms between gestures, 60-90 ms flicks); 6 passes of about 1.6 s, then App Library flick bursts
+repeat 6
+swipe 90 50 10 50 60 5; wait 30     # next page
+swipe 90 50 10 50 60 5; wait 30     # App Library
+swipe 10 50 90 50 60 5; wait 30
+swipe 10 50 90 50 60 5; wait 30     # page 1
+swipe 50 40 50 65 70 5; wait 120    # Spotlight
+swipe 50 99.5 50 60 80 5; wait 40
+swipe 92 0.5 92 45 80 5; wait 120   # Control Center
+swipe 50 99.5 50 60 80 5; wait 40
+swipe 30 0.5 30 60 80 5; wait 120   # Notification Center
+swipe 50 99.5 50 60 80 5; wait 40
+end
+swipe 90 50 10 50 60 5; wait 30
+swipe 90 50 10 50 60 5; wait 450    # App Library, left to settle: its flicks must reach the list, not the page snap
+repeat 8
+swipe 50 80 50 25 70 5; wait 30     # App Library list flicked down
+end
+repeat 8
+swipe 50 25 50 80 70 5; wait 30
+end
+swipe 50 99.5 50 60 80 5            # home

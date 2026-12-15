@@ -1,0 +1,532 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 14 Dec 2026 10:00:00 +0530
+Subject: [PATCH] Share ordered stage reflection and classify compute cache entries once
+
+Apply the portable ideas of Switch e492265, f3ff871 and 9d6b215 to
+the pinned translator and runtime. Keep reflection with the existing
+device-scoped specialization, outside the LRU mutex. Retire evicted
+graphs after unlocking. Keep the compiler's validation and budget path
+intact. Classify a variant file from one snapshot and carry its original
+request digest through a miss instead of rebuilding keys and rereading.
+
+---
+ .../metal2vulkan/src/pipeline/compile/tests.rs     |   2 +
+ .../crates/metal2vulkan/src/pipeline/compile.rs    |  61 ++++++++--
+ crates/metal2vulkan-runtime/src/cache.rs  |  46 +++++---
+ .../crates/metal2vulkan-runtime/src/pipeline.rs    | 127 ++++++++++++---------
+ .../crates/metal2vulkan-runtime/src/tests/cache.rs |  18 +++
+ 5 files changed, 173 insertions(+), 81 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+index 4ecd12ab2323497a320a0df175e89021e6577280..95069fe0eb0bdcd24e7e12f926785a7a04a0c2e1 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -1165,6 +1165,8 @@ fn a_compile_from_a_creations_entries_is_the_plain_compile() {
+         );
+     }
+     assert_eq!(fresh.counts().0, 1);
++    let kept = fresh.kept.lock().unwrap();
++    assert!(kept.entries[0].specialized.before.answers.get().is_some());
+ }
+
+ /// One entry set given to the keys of pipeline states that differ only in their own fields
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index 999dbf66971dc7b02fabbed6277817cabda304d2..2c75feb3e9a38cf477e48dbb371651ae77b6df15 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -1073,8 +1073,9 @@ impl StageEntries {
+         let mut kept = lock();
+         // Another caller may have decoded the same module meanwhile: the bytes decide the decode,
+         // so its decode is this one and the two share what is kept.
+-        if let Some((theirs, _)) = kept.decode(air_hash) {
+-            return Ok(air::Decoded::clone(&theirs));
++        if kept.decode(air_hash).is_some() {
++            // We already cloned the same AIR outside the lock.
++            return Ok(mine);
+         }
+         kept.decodes_read += 1;
+         kept.decode_bytes = kept.decode_bytes.saturating_add(spent.held());
+@@ -1083,7 +1084,9 @@ impl StageEntries {
+             spent,
+             decoded,
+         });
+-        kept.evict();
++        let retired = kept.evict();
++        drop(kept);
++        drop(retired);
+         Ok(mine)
+     }
+
+@@ -1119,7 +1122,9 @@ impl StageEntries {
+             returns_value,
+             spent,
+         });
+-        kept.evict();
++        let retired = kept.evict();
++        drop(kept);
++        drop(retired);
+         Ok(returns_value)
+     }
+
+@@ -1178,7 +1183,9 @@ impl StageEntries {
+             specialized: Arc::clone(&specialized),
+             ordered: None,
+         });
+-        kept.evict();
++        let retired = kept.evict();
++        drop(kept);
++        drop(retired);
+         Ok(specialized)
+     }
+
+@@ -1216,7 +1223,9 @@ impl StageEntries {
+             return Ok(theirs);
+         }
+         kept.keep_ordered(&air_hash, fd, depth, open_cl, (spent, Arc::clone(&ordered)));
+-        kept.evict();
++        let retired = kept.evict();
++        drop(kept);
++        drop(retired);
+         Ok(ordered)
+     }
+
+@@ -1338,7 +1347,9 @@ impl Kept {
+     /// Drop the least recently used entries, answers and decodes until the bounds hold, never the
+     /// last one of any: a bound below one would make the object useless to the creation that is
+     /// asking now.
+-    fn evict(&mut self) {
++    fn evict(&mut self) -> Kept {
++        // Free potentially large AIR graphs after releasing the shared cache mutex.
++        let mut retired = Kept::default();
+         while self.entries.len() > 1
+             && (self.entries.len() > KEPT_ENTRIES || self.bytes > KEPT_ENTRY_BYTES)
+         {
+@@ -1347,16 +1358,19 @@ impl Kept {
+             self.bytes = self
+                 .bytes
+                 .saturating_sub(gone.spent.held().saturating_add(ordered));
++            retired.entries.push(gone);
+         }
+         while self.answers.len() > KEPT_ENTRIES.max(1) {
+-            self.answers.remove(0);
++            retired.answers.push(self.answers.remove(0));
+         }
+         while self.decodes.len() > 1
+             && (self.decodes.len() > KEPT_DECODES || self.decode_bytes > KEPT_DECODE_BYTES)
+         {
+             let gone = self.decodes.remove(0);
+             self.decode_bytes = self.decode_bytes.saturating_sub(gone.spent.held());
++            retired.decodes.push(gone);
+         }
++        retired
+     }
+ }
+
+@@ -2726,7 +2740,7 @@ struct Specialized {
+     air_hash: Hash256,
+     entry: String,
+     spec: air::Entry,
+-    before: reflection::UnspecializedReads,
++    before: Arc<StageReads>,
+ }
+
+ /// Decode, cross-check a metallib function's container tags, and specialize: the AIR hash, the
+@@ -2762,7 +2776,10 @@ fn specialize_unweighed(r: &Request<'_>, m: &mut Meter) -> Result<Specialized, E
+         air_hash: r.air_hash,
+         entry: req.entry,
+         spec,
+-        before,
++        before: Arc::new(StageReads {
++            reads: before,
++            answers: std::sync::OnceLock::new(),
++        }),
+     })
+ }
+
+@@ -3052,7 +3069,7 @@ fn lower_bounded<K>(
+     let KeptAnswers {
+         reflection,
+         slot_writes,
+-    } = kept_reflection(spec, &ordered.before)?;
++    } = ordered.before.answers_for(spec)?;
+     // Decoded AIR is not needed past emission: the compile's hold on it goes (a creation's object
+     // keeps its own).
+     drop(ordered);
+@@ -3325,11 +3342,33 @@ fn kept_reflection(
+ }
+
+ /// What [`kept_reflection`] keeps of one compiled entry for its artifact.
++#[derive(Clone)]
+ struct KeptAnswers {
+     reflection: Option<reflection::StageReflection>,
+     slot_writes: Vec<reflection::SlotWrite>,
+ }
+
++// Only ordered entries query this cell. Specialization already distinguishes the full
++// descriptor, call depth and OpenCL mode. Neither the lowering inputs nor the plan
++// participate in reflection. Keep failures retryable and compute outside the LRU lock.
++struct StageReads {
++    reads: reflection::UnspecializedReads,
++    answers: std::sync::OnceLock<KeptAnswers>,
++}
++
++impl StageReads {
++    fn answers_for(self: &Arc<Self>, spec: &air::Entry) -> Result<KeptAnswers, Error> {
++        if let Some(answer) = self.answers.get() {
++            return Ok(answer.clone());
++        }
++        let answer = kept_reflection(spec, &self.reads)?;
++        if Arc::strong_count(self) > 1 {
++            let _ = self.answers.set(answer.clone());
++        }
++        Ok(answer)
++    }
++}
++
+ fn census(plan: &Plan) -> StrategyCensus {
+     let mut c = StrategyCensus::default();
+     for (name, (uses, words)) in plan.census() {
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 84c6f498ed0f73e668aec273bda12c366dd546f2..edd8b9443729bd5bfefdf1d892e189871eae88ef 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -436,12 +436,14 @@ impl Store {
+
+     /// Whether the directory holds `bytes` as `file`, reading it only where its length is
+     /// theirs; a file that differs stays.
++    #[cfg(test)]
+     pub(crate) fn holds(self: &Arc<Self>, file: &str, bytes: &[u8]) -> bool {
+         self.holds_one(file, &[((), bytes)]).is_some()
+     }
+
+     /// Which of `markers` the directory holds as `file`, by the tag beside it: one lookup of the
+     /// file, read only where its length is a marker's; a file that differs stays.
++    #[cfg(test)]
+     pub(crate) fn holds_one<T: Copy>(
+         self: &Arc<Self>,
+         file: &str,
+@@ -1379,6 +1381,12 @@ unsafe fn data_size(device: &ash::Device, cache: vk::PipelineCache) -> u64 {
+     }
+ }
+
++pub(crate) enum Variant<T> {
++    Lowered(T),
++    Refused(VariantRefusal),
++    Observed,
++}
++
+ impl Caches {
+     /// A device's caches, in `dir` where there is one, the lowerings at most `cap` bytes; its
+     /// removal thread counts in `counters`' thread gauge.
+@@ -1590,14 +1598,29 @@ impl Caches {
+         key: &[u8],
+         decode: impl FnOnce(&[u8]) -> Option<T>,
+     ) -> Option<T> {
++        match self.variant(key, decode)? {
++            Variant::Lowered(value) => Some(value),
++            _ => None,
++        }
++    }
++
++    // A marker and a lowering occupy the same file. Classify one snapshot, preserving
++    // recognized markers while letting Store discard malformed lowerings.
++    pub(crate) fn variant<T>(
++        &self,
++        key: &[u8],
++        decode: impl FnOnce(&[u8]) -> Option<T>,
++    ) -> Option<Variant<T>> {
+         let file = Caches::translation_file(key);
+-        let refusal = |bytes: &[u8]| REFUSALS.iter().any(|&(_, marker)| marker == bytes);
+-        let kept = self.store.as_ref()?.get(&file, |bytes| match bytes {
+-            OBSERVES => Some(None),
+-            marker if refusal(marker) => Some(None),
+-            lowering => decode(lowering).map(Some),
+-        });
+-        kept.flatten()
++        self.store.as_ref()?.get(&file, |bytes| {
++            if bytes == OBSERVES {
++                return Some(Variant::Observed);
++            }
++            if let Some(&(why, _)) = REFUSALS.iter().find(|&&(_, marker)| marker == bytes) {
++                return Some(Variant::Refused(why));
++            }
++            decode(bytes).map(Variant::Lowered)
++        })
+     }
+
+     /// The next lowering, refusal or record waiting for the reaper to write it; none while a test
+@@ -1626,6 +1649,7 @@ impl Caches {
+     /// Why the translator refused the lowering of key digest `key` on a device before, where it
+     /// did: one lookup of its translation file, read only where its length is a marker's
+     /// ([`REFUSALS`]).
++    #[cfg(test)]
+     pub(crate) fn refused(&self, key: &[u8]) -> Option<VariantRefusal> {
+         let store = self.store.as_ref()?;
+         store.holds_one(&Caches::translation_file(key), &REFUSALS)
+@@ -1637,14 +1661,6 @@ impl Caches {
+         self.store.as_ref()
+     }
+
+-    /// Whether the translator answered on a device before that the kernel whose
+-    /// partial-threadgroups variant has key digest `key` observes its threadgroup partition.
+-    pub(crate) fn observed(&self, key: &[u8]) -> bool {
+-        self.store
+-            .as_ref()
+-            .is_some_and(|store| store.holds(&Caches::translation_file(key), OBSERVES))
+-    }
+-
+     /// On the reaper, first: makes the device's `VkPipelineCache` empty, which creations waiting
+     /// for a cache take at once; then, where the device has a blob that checks, whose data begins
+     /// with the header the device's driver writes and that the driver takes, makes a cache from
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 13239a96132576cfa54564882b834f1997646b78..d911dcf1041bf22fcdaf7698c4bcab6505d79790 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1371,34 +1371,40 @@ impl Compiled {
+                 // (emulated simdgroups, a vote word its workgroup memory cannot hold) is kept like
+                 // a lowering, and so is its answer that the kernel observes it, which a device on
+                 // the directory then reads in place of asking.
+-                let variant_key = *translator.function_compile_key(function, &inputs).digest();
+-                let variant = if let Some(why) = core.caches.refused(&variant_key) {
+-                    core.counters.count(Metric::TranslationsLoaded);
+-                    Found::Refused(why)
+-                } else if let Some(kept) = kept(&core, function, &inputs) {
+-                    Found::Lowered(kept)
+-                } else if core.caches.observed(&variant_key) {
+-                    Found::Unlowered
+-                } else {
+-                    let observes = translating(&core, TranslatorCall::Kernel, || {
+-                        translator.kernel_observes_partition(function, &inputs, &budget, entries)
+-                    })
+-                    .map_err(Error::translation);
+-                    core.note_entries();
+-                    if observes? {
+-                        cache::keep_observer(&core, &variant_key);
+-                        Found::Unlowered
+-                    } else {
+-                        match lower(&inputs) {
+-                            Ok(variant) => Found::Lowered(variant),
+-                            Err(TranslationError::Unsupported(refused))
+-                                if refused.feature == Feature::PartialThreadgroups =>
+-                            {
+-                                let why = VariantRefusal::of(&refused);
+-                                cache::keep_refusal(&core, &variant_key, why);
+-                                Found::Refused(why)
++                let key = translator.function_compile_key(function, &inputs);
++                let variant_key = *key.digest();
++                let variant = match cached_variant(&core, &key) {
++                    Some(hit) => hit,
++                    None => {
++                        let observes = translating(&core, of, || {
++                            translator
++                                .kernel_observes_partition(function, &inputs, &budget, entries)
++                        })
++                        .map_err(Error::translation);
++                        core.note_entries();
++                        if observes? {
++                            cache::keep_observer(&core, &variant_key);
++                            Found::Checked(variant_key)
++                        } else {
++                            match lower_miss(
++                                &core,
++                                function,
++                                &inputs,
++                                &budget,
++                                entries,
++                                &variant_key,
++                                of,
++                            ) {
++                                Ok(variant) => Found::Lowered(variant),
++                                Err(TranslationError::Unsupported(refused))
++                                    if refused.feature == Feature::PartialThreadgroups =>
++                                {
++                                    let why = VariantRefusal::of(&refused);
++                                    cache::keep_refusal(&core, &variant_key, why);
++                                    Found::Refused(why)
++                                }
++                                Err(error) => return Err(Error::translation(error)),
+                             }
+-                            Err(error) => return Err(Error::translation(error)),
+                         }
+                     }
+                 };
+@@ -1488,7 +1494,6 @@ impl Compiled {
+                     descriptor,
+                     function,
+                     &plain.kernel_variant(KernelVariant::EmulatedSimdgroups),
+-                    Found::Unlowered,
+                     &whole.interface,
+                 )
+             });
+@@ -1643,15 +1648,9 @@ fn grid_tiles(pipeline: &ComputePipeline) -> bool {
+         .any(|dependency| dependency.fact == RuntimeFact::GridTiles)
+ }
+
+-/// The lowering of the kernel `function` under `inputs` a device kept in the cache directory under
+-/// its key, which covers everything that changes the output, counted as read.
+-fn kept(
+-    core: &Core,
+-    function: &FunctionDescriptor,
+-    inputs: &LoweringInputs,
+-) -> Option<CompiledFunction> {
+-    let key = core.translator.function_compile_key(function, inputs);
+-    let kept = loaded(core, key.digest());
++/// The cached lowering under the supplied key, counted as read.
++fn kept(core: &Core, key: &Hash256) -> Option<CompiledFunction> {
++    let kept = loaded(core, key);
+     if kept.is_some() {
+         core.counters.count(Metric::TranslationsLoaded);
+     }
+@@ -1660,19 +1659,29 @@ fn kept(
+
+ /// What a state's make first finds of a kernel's variant.
+ enum Found {
++    // The variant lookup already established that no lowering exists.
++    Checked(Hash256),
+     /// Lowered, or read from the cache directory.
+     Lowered(CompiledFunction),
+     /// The translator refused it, at this make or on a device on the cache directory before.
+     Refused(VariantRefusal),
+-    /// Not lowered yet: the emulated-SIMD-group variant, which is lowered once the content's
+-    /// module is, or an observing kernel's partial-threadgroups one, lowered before the plain
+-    /// module its state keeps beside it.
+-    Unlowered,
++}
++
++fn cached_variant(core: &Core, key: &FunctionCompileKey) -> Option<Found> {
++    let hit = core.caches.variant(key.digest(), |bytes| {
++        CompiledFunction::from_bytes_for_key(bytes, key, &core.translator).ok()
++    })?;
++    let found = match hit {
++        cache::Variant::Observed => return Some(Found::Checked(*key.digest())),
++        cache::Variant::Lowered(function) => Found::Lowered(function),
++        cache::Variant::Refused(why) => Found::Refused(why),
++    };
++    core.counters.count(Metric::TranslationsLoaded);
++    Some(found)
+ }
+
+ /// The variant of the kernel `function` under `inputs` (the emulated-SIMD-group or the
+-/// partial-threadgroups one), at its state's make: `found` where the make already lowered or read
+-/// it, else the lowering a device kept in the cache directory, or one made now and kept; the
++/// partial-threadgroups one), at its state's make: the lowering a device kept in the cache directory, or one made now and kept; the
+ /// translator's refusal is kept too. `whole` is the content's module, which a state numbers its
+ /// samplers from.
+ fn lower_variant(
+@@ -1680,10 +1689,11 @@ fn lower_variant(
+     descriptor: &ComputePipelineDescriptor,
+     function: &FunctionDescriptor,
+     inputs: &LoweringInputs,
+-    found: Found,
+     whole: &Interface,
+ ) -> Lowered {
+     let required = descriptor.required_threads_per_threadgroup;
++    let key = core.translator.function_compile_key(function, inputs);
++    let found = cached_variant(core, &key).unwrap_or(Found::Checked(*key.digest()));
+     match link_variant(core, descriptor, function, inputs, found) {
+         Ok((_, pipeline)) => beside(core, made_variant(core, pipeline, required), whole),
+         Err(lowered) => lowered,
+@@ -1704,18 +1714,14 @@ fn link_variant(
+     let compiled = match found {
+         Found::Lowered(compiled) => compiled,
+         Found::Refused(why) => return Err(Lowered::Refused(why)),
+-        Found::Unlowered => {
+-            let key = *translator.function_compile_key(function, inputs).digest();
+-            if let Some(why) = core.caches.refused(&key) {
+-                core.counters.count(Metric::TranslationsLoaded);
+-                return Err(Lowered::Refused(why));
+-            }
+-            match lower(
++        Found::Checked(key) => {
++            match lower_miss(
+                 core,
+                 function,
+                 inputs,
+                 &budget,
+                 &core.entries,
++                &key,
+                 TranslatorCall::Kernel,
+             ) {
+                 Ok(compiled) => compiled,
+@@ -1794,18 +1800,30 @@ pub(crate) fn lower(
+     entries: &StageEntries,
+     of: TranslatorCall,
+ ) -> Result<CompiledFunction, TranslationError> {
+-    if let Some(kept) = kept(core, function, inputs) {
++    let key = core.translator.function_compile_key(function, inputs);
++    if let Some(kept) = kept(core, key.digest()) {
+         return Ok(kept);
+     }
++    lower_miss(core, function, inputs, budget, entries, key.digest(), of)
++}
++
++fn lower_miss(
++    core: &Core,
++    function: &FunctionDescriptor,
++    inputs: &LoweringInputs,
++    budget: &Budget,
++    entries: &StageEntries,
++    key: &Hash256,
++    of: TranslatorCall,
++) -> Result<CompiledFunction, TranslationError> {
+     let translator = &core.translator;
+-    let key = translator.function_compile_key(function, inputs);
+     core.counters.count(Metric::Translations);
+     let lowered = translating(core, of, || {
+         translator.compile_function_from_entries(function, inputs, budget, entries)
+     });
+     core.note_entries();
+     let lowered = lowered?;
+-    cache::keep_translation(core, key.digest(), lowered.to_bytes());
++    cache::keep_translation(core, key, lowered.to_bytes());
+     Ok(lowered)
+ }
+
+@@ -2954,7 +2972,6 @@ impl Compiled {
+                 descriptor,
+                 function,
+                 &lazy.inputs,
+-                Found::Unlowered,
+                 &self.whole.interface,
+             );
+             if dispatch {
+diff --git a/crates/metal2vulkan-runtime/src/tests/cache.rs b/crates/metal2vulkan-runtime/src/tests/cache.rs
+index 340101bb06909d2c886f5811441377519192ddb3..6f984ea5999447e9bf397b5df56997336c1a58bd 100644
+--- a/crates/metal2vulkan-runtime/src/tests/cache.rs
++++ b/crates/metal2vulkan-runtime/src/tests/cache.rs
+@@ -775,6 +775,9 @@ fn a_variant_refusal_is_read_back_in_one_lookup_of_its_file() {
+         let before = opens();
+         assert_eq!(caches.refused(&key), Some(why));
+         assert_eq!(opens() - before, 1, "{why:?}");
++        let hit = caches.variant::<()>(&key, |_| panic!("marker decoded"));
++        assert!(matches!(hit, Some(crate::cache::Variant::Refused(r)) if r == why));
++        assert_eq!(opens() - before, 2);
+     }
+     let before = opens();
+     assert_eq!(caches.refused(&[0xee; 32]), None);
+@@ -783,9 +786,24 @@ fn a_variant_refusal_is_read_back_in_one_lookup_of_its_file() {
+         "{} opens for a missing file",
+         opens() - before
+     );
++    let key = [0xab; 32];
++    let before = opens();
++    assert!(caches.variant(&key, |_| Some(())).is_none());
++    assert_eq!(opens() - before, 2);
++    assert!(writer.put(&Caches::translation_file(&key), crate::cache::OBSERVES));
++    assert!(matches!(
++        caches.variant::<()>(&key, |_| panic!("observer decoded")),
++        Some(crate::cache::Variant::Observed)
++    ));
++    assert_eq!(opens() - before, 3);
+     let lowering = vec![0x5a; REFUSALS[0].1.len()];
+     assert!(writer.put(&Caches::translation_file(&[0xdd; 32]), &lowering));
+     assert_eq!(caches.refused(&[0xdd; 32]), None);
++    let before = opens();
++    assert!(
++        matches!(caches.variant(&[0xdd;32], |bytes| Some(bytes.to_vec())), Some(crate::cache::Variant::Lowered(data)) if data == lowering)
++    );
++    assert_eq!(opens() - before, 1);
+ }
+
+ #[test]

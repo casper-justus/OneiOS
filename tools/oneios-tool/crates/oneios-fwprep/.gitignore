@@ -1,0 +1,3 @@
+# The crate's own workspace while it stands alone (README.md "Building"): its lock and its build.
+/Cargo.lock
+/target

@@ -14,6 +14,8 @@
 
 mod clocks;
 mod load;
+mod procs;
+pub use procs::{Kind, Proc, Procs};
 mod session;
 #[cfg(test)]
 mod tests;
@@ -338,9 +340,25 @@ pub fn level_name(level: u32) -> &'static str {
 }
 
 impl State {
-    /// Whether `now` is worth a message after `self` was sent: a new level or cap at once, otherwise after REPORT_MS.
+    /// Guest enclosure warning for a device with separate surface and cell sensors.
+    /// A junction-only excursion still signals heavy load. If either independent
+    /// reading is missing, fall back to the full safety level. Scheduling, hardware
+    /// protections and the host log always use the original decision.
+    pub fn enclosure_level(&self) -> u32 {
+        if self.level == TRAPPING && self.reason == BY_SOC && self.raw.skin != UNKNOWN && self.raw.battery != UNKNOWN {
+            HEAVY
+        } else {
+            self.level
+        }
+    }
+
+    /// Report a case or battery warning even when a hotter junction already
+    /// raised the aggregate level and the emergency cap did not change.
     pub fn changed(&self, now: &State, ms_since_sent: u32) -> bool {
-        self.level != now.level || self.cap != now.cap || ms_since_sent >= REPORT_MS
+        self.level != now.level
+            || self.cap != now.cap
+            || self.enclosure_level() != now.enclosure_level()
+            || ms_since_sent >= REPORT_MS
     }
 }
 
@@ -402,11 +420,14 @@ impl Group {
         // (and hides real spikes).
         if kind.starts_with("cpu-hw-trip-") {
             None
-        } else if kind.starts_with("cpu-") || kind.starts_with("cpuss-") {
+        } else if kind.starts_with("cpu-")
+            || kind.starts_with("cpuss-")
+            || crate::hw::treble::is_exynos_cpu_cluster(kind)
+        {
             Some(Group::Cpu)
         } else if kind.starts_with("gpuss-") {
             Some(Group::Gpu)
-        } else if kind == "ddr" {
+        } else if kind == "ddr" || kind.eq_ignore_ascii_case("MIF") {
             Some(Group::Ddr)
         } else if kind == "xo-therm" {
             Some(Group::Xo)
@@ -475,8 +496,8 @@ fn median(mut v: Vec<i32>) -> i32 {
 }
 
 impl Sensors {
-    /// Finds the zones of interest under root/sys/class/thermal (cpu-*, cpuss-*, gpuss-*, ddr, xo-therm). None when no
-    /// sensor of any kind can be read (no zone, no thermistor, no battery temperature).
+    /// Finds the zones of interest under root/sys/class/thermal (see Group::of). None when no sensor of any kind
+    /// can be read (no zone, no thermistor, no battery temperature).
     pub fn find(root: &str) -> Option<Sensors> {
         let dir = format!("{root}/sys/class/thermal");
         let (mut passive, mut hot, mut zones) = (Vec::new(), Vec::new(), Vec::new());

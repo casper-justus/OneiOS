@@ -2113,6 +2113,25 @@ fn the_log_bundle_collects_redacts_and_packs() {
 }
 
 #[test]
+fn challenged_log_bundle_keeps_the_full_log() {
+    let b = Box::new("tracker-log-bundle");
+    b.put("stage/session/xnuhost.log", b"[    1.000] versions: runtime v0.1.81\n");
+    b.put("stage/session/ioslog.log", "active log line\n".repeat(1024).as_bytes());
+    let mut s = Serve::start(&b, &[]);
+    let ok = s.ask(json!({
+        "id": "tracker", "cmd": "log-bundle", "max_bytes": 16384,
+        "challenge_nonce": "test-nonce", "challenge_sig": "test-signature",
+        "challenge_expires": "2030-01-01T00:00:00Z", "challenge_difficulty": 0
+    }));
+    assert_eq!(ok["ev"], "ok", "{ok}");
+    assert!(ok["reductions"].is_null(), "{ok}");
+    assert_eq!(ok["files"][1]["bytes"], "active log line\n".len() * 1024, "{ok}");
+    assert_eq!(ok["attestation"]["bundle_sha256"], ok["sha256"], "{ok}");
+    assert!(ok["bytes"].as_u64().unwrap() <= 16384, "{ok}");
+    s.end(true);
+}
+
+#[test]
 fn the_runtime_check_refuses_a_file_of_apples() {
     let b = Box::new("package");
     b.put("stage/runtime/bin/xnuhost", b"\x7fELF not really");
@@ -2506,8 +2525,10 @@ fn make_image_takes_the_apps_request_with_the_released_runtimes_profiles() {
         "{last}"
     );
     assert!(
-        text.contains("holds 3 iOS profiles") && text.contains("ios-16.5-a56.toml"),
-        "the A56's 20F66 profile is one: {last}"
+        text.contains("holds 4 iOS profiles")
+            && text.contains("ios-16.5-a56.toml")
+            && text.contains("ios-27.2.1-iPhone19-4.toml"),
+        "the A56 20F66 and iPhone Duo 24B91034 profiles are included: {last}"
     );
     assert!(!text.contains("host-") && !text.contains("ios-27.0.1-a56"), "only IPSW profiles are named: {last}");
     // the A56's request names its profile (the fork's A56 path): past the profile, to the kernel's inputs, as above
@@ -2520,7 +2541,9 @@ fn make_image_takes_the_apps_request_with_the_released_runtimes_profiles() {
     assert!(last["text"].as_str().unwrap().contains("the kernel's inputs are missing"), "as for iPhone18,2's: {last}");
     nothing_left(&b, "the A56's request");
     // host profiles and reference-only ones alone are no iOS profile
-    for name in ["ios-27.0.1-iPhone99-1.toml", "ios-27.0.1-iPhone99-2.toml", "ios-16.5-a56.toml"] {
+    for name in
+        ["ios-27.0.1-iPhone99-1.toml", "ios-27.0.1-iPhone99-2.toml", "ios-16.5-a56.toml", "ios-27.2.1-iPhone19-4.toml"]
+    {
         std::fs::remove_file(b.stage(&format!("runtime/lib/profiles/{name}"))).unwrap();
     }
     assert!(names.iter().any(|n| n.contains("a56")), "the A56 profiles stay: {names:?}");
@@ -2887,4 +2910,67 @@ fn log_summary_and_plain_error_fields() {
     let (status, rest, _) = s.end(true);
     assert_eq!(status, 0);
     clean_bye(&rest, "eof");
+}
+
+#[test]
+fn telemetry_sessions_attest_the_selected_engine_and_version_without_log_text() {
+    let b = Box::new("telemetry-sessions");
+    fn fixture(version: &str, engine: &str, frames: u32) -> String {
+        format!(
+            "[0.000] xnuhost I versions: runtime {version} (git test-only), engine {engine}\n\
+             [30.000] xnuhost I display: 30 s: flushes {frames}\n\
+             [31.000] xnuhost E display: failed at user@example.net\n"
+        )
+    }
+    let latest = fixture("0.1.81", "ikernel", 3300);
+    let first = fixture("0.1.75", "xnu", 2400) + &"retained log padding\n".repeat(4000);
+    b.put("stage/session/xnuhost.log", latest.as_bytes());
+    b.put("stage/logs/xnuhost-999999999.log", first.as_bytes());
+    b.put("stage/logs/xnuhost-1000000000.log", latest.as_bytes());
+    std::os::unix::fs::symlink(b.stage("session/xnuhost.log"), b.stage("logs/xnuhost-1000000001.log")).unwrap();
+    let mut s = Serve::start(&b, &[]);
+    let list = s.ask(json!({"id": "list", "cmd": "telemetry-sessions"}));
+    let sessions = list["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 3, "{list}");
+    assert_eq!(sessions[0]["id"], "session");
+    assert_eq!(sessions[0]["runtime_engine"], "ikernel");
+    assert_eq!(sessions[1]["id"], "logs/xnuhost-1000000000.log");
+    assert_eq!(sessions[1]["fingerprint"], sessions[0]["fingerprint"]);
+    assert_eq!(sessions[2]["runtime_version"], "0.1.75");
+    assert_eq!(sessions[2]["runtime_engine"], "xnu");
+    let mut request = json!({
+        "id": "perf", "cmd": "report-attest", "performance_only": true,
+        "session_id": sessions[2]["id"], "session_fingerprint": sessions[2]["fingerprint"],
+        "challenge_nonce": "test-nonce", "challenge_sig": "test-signature",
+        "challenge_expires": "2030-01-01T00:00:00Z", "challenge_difficulty": 0,
+    });
+    let selected = s.ask(request.clone());
+    assert_eq!(selected["ev"], "ok", "{selected}");
+    assert_eq!(selected["metrics"]["runtime_version"], "0.1.75");
+    assert_eq!(selected["metrics"]["runtime_engine"], "xnu");
+    assert_eq!(selected["metrics"]["fps"]["avg"], 80.0);
+    assert!(!selected.to_string().contains("example.net"));
+    use sha2::Digest as _;
+    let hash = format!("{:x}", sha2::Sha256::digest(selected["metrics_json"].as_str().unwrap().as_bytes()));
+    assert_eq!(selected["attestation"]["metrics_sha256"], hash);
+    assert_eq!(selected["fingerprint"], sessions[2]["fingerprint"]);
+
+    request["id"] = json!("stale");
+    request["session_fingerprint"] = json!("stale");
+    assert_eq!(s.ask(request.clone())["code"], "session-changed");
+
+    request["id"] = json!("escape");
+    request["session_id"] = json!("logs/../session/xnuhost.log");
+    assert_eq!(s.ask(request.clone())["code"], "not-found");
+
+    request["id"] = json!("private");
+    request.as_object_mut().unwrap().remove("session_id");
+    request.as_object_mut().unwrap().remove("session_fingerprint");
+    request["performance_only"] = json!(false);
+    request["include_metrics"] = json!(false);
+    let private = s.ask(request);
+    assert_eq!(private["ev"], "ok", "{private}");
+    assert!(private.get("metrics").is_none());
+    assert_eq!(private["attestation"]["metrics_sha256"], "");
+    s.end(true);
 }

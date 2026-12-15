@@ -1,0 +1,412 @@
+From 05075e573f869dab1e528f5f21f45d7d8905ad71 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 23:25:10 +0530
+Subject: [PATCH] OneiOS: protect active pass attachments from mid-pass and
+ inter-pass over-copy (rt 0029)
+
+Port OneiOS's proven over-copy protection (rt 0029 + deferred overs_after_direct) onto
+metal2vulkan a8ff25327:
+
+1. Defer overs_after for direct pass attachments and resolves from begin() to end() so
+   active render targets are not marked buffer_stale while the pass is still open.
+2. Add Overs::before_skipping() and Building::overs_owed_skipping() and skip active
+   open-pass attachment/resolve/plane/YCbCr images in draw_reaches before mutating
+   Overs tracking state, preventing mid-pass over::record() overwrites from UNDEFINED.
+3. Clear image_stale = false in Overs::mark_texture_written() and never set image_stale
+   in Overs::after(..., unbound = true) on textures with buffer_stale == true, fixing
+   inter-pass overwrites of finished frames in the same command buffer.
+---
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 1637b8d..c52329b 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -2650,6 +2653,22 @@ impl Building {
+         self.last().overs.before(reached, unbound)
+     }
+ 
++    /// As [`overs_owed`](Self::overs_owed), skipping images in `skip_images` (active render-pass
++    /// attachments) before mutating `Overs` tracking state.
++    pub(crate) fn overs_owed_skipping<'a>(
++        &mut self,
++        reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
++        unbound: bool,
++        skip_images: &[vk::Image],
++    ) -> over::Copies {
++        if !self.copies_over() {
++            return over::Copies::default();
++        }
++        self.last()
++            .overs
++            .before_skipping(reached, unbound, skip_images)
++    }
++
+     /// Whether a texture over a buffer in an image of its own that the current segment used has
+     /// its image ahead of its buffer ([`Overs::ahead`]): while none has, a command's reads of
+     /// buffers owe no copy.
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index 3d3e835..e6d60d0 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -262,6 +262,19 @@ impl Overs {
+         &mut self,
+         reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
+         unbound: bool,
++    ) -> Copies {
++        self.before_skipping(reached, unbound, &[])
++    }
++
++    /// As [`before`](Self::before), skipping every image in `skip_images` (active render-pass
++    /// attachments held in dynamic rendering's `t.layout`, not `copy.home`) *before* mutating
++    /// `buffer_stale`, `image_stale`, `ahead`, or `backed`: a skipped image keeps its exact
++    /// tracking state until the pass ends instead of falsely recording a copy-back that never ran.
++    pub(crate) fn before_skipping<'a>(
++        &mut self,
++        reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
++        unbound: bool,
++        skip_images: &[vk::Image],
+     ) -> Copies {
+         let mut copies = Copies::default();
+         for (reached, _) in reached {
+@@ -271,7 +284,7 @@ impl Overs {
+                     [(Some(texture), whole), (texture.plane_texture(), whole)].map(
+                         |(plane, whole)| {
+                             let plane = plane?;
+-                            match self.uses(plane, whole, &mut copies) {
++                            match self.uses(plane, whole, &mut copies, skip_images) {
+                                 true => None,
+                                 false => plane.in_place_span(),
+                             }
+@@ -283,13 +296,16 @@ impl Overs {
+             for span in spans.into_iter().flatten() {
+                 if self.ahead > 0 {
+                     self.backs(&mut copies.back, |used| {
+-                        unbound || used.copy.memory.meets(span)
++                        !skip_images.contains(&used.copy.image)
++                            && (unbound || used.copy.memory.meets(span))
+                     });
+                 }
+             }
+         }
+         if unbound && self.ahead > 0 {
+-            self.backs(&mut copies.back, |_| true);
++            self.backs(&mut copies.back, |used| {
++                !skip_images.contains(&used.copy.image)
++            });
+         }
+         copies
+     }
+@@ -301,10 +317,23 @@ impl Overs {
+     /// false for any other texture. Where the command writes its image `whole` before reading it,
+     /// no copy in: the image is up to date once written, and a first use leans on no leading
+     /// copy.
+-    fn uses(&mut self, texture: &Arc<TextureInner>, whole: bool, copies: &mut Copies) -> bool {
++    fn uses(
++        &mut self,
++        texture: &Arc<TextureInner>,
++        whole: bool,
++        copies: &mut Copies,
++        skip_images: &[vk::Image],
++    ) -> bool {
+         if !texture.copied_shared() {
+             return false;
+         }
++        if !skip_images.is_empty()
++            && texture
++                .copied_over()
++                .is_some_and(|(_, copy)| skip_images.contains(&copy.image))
++        {
++            return true;
++        }
+         let id = texture.id();
+         let found = self.used.iter().rposition(|used| used.texture == id);
+         if self.ahead > 0 {
+@@ -318,7 +347,9 @@ impl Overs {
+             // The other image goes back to the memory, which the copy in reads: this texture's
+             // image is stale since that write (`after`), or takes its first copy in after it.
+             self.backs(&mut copies.back, |used| {
+-                used.texture != id && used.copy.memory.meets(memory)
++                used.texture != id
++                    && !skip_images.contains(&used.copy.image)
++                    && used.copy.memory.meets(memory)
+             });
+         }
+         if let Some(at) = found {
+@@ -384,19 +415,7 @@ impl Overs {
+                 Reached::Texture(texture) | Reached::Whole(texture) => {
+                     let id = texture.id();
+                     if texture.copied_shared() {
+-                        if let Some(at) = self.used.iter().rposition(|used| used.texture == id) {
+-                            let memory = self.used[at].copy.memory;
+-                            if !self.used[at].buffer_stale {
+-                                self.used[at].buffer_stale = true;
+-                                self.ahead += 1;
+-                            }
+-                            // The other images over these bytes hold them no longer.
+-                            for used in &mut self.used {
+-                                if used.texture != id && used.copy.memory.meets(memory) {
+-                                    used.image_stale = true;
+-                                }
+-                            }
+-                        }
++                        self.mark_texture_written(id);
+                         continue;
+                     }
+                     // A texture of an image of its own writes no buffer.
+@@ -419,7 +438,29 @@ impl Overs {
+         if unbound {
+             self.unbound = true;
+             for used in &mut self.used {
+-                used.image_stale = true;
++                if !used.buffer_stale {
++                    used.image_stale = true;
++                }
++            }
++        }
++    }
++
++    /// Marks `copied_shared` texture `id` as written: its image is now ahead of its buffer
++    /// (`buffer_stale = true`) and authoritative (`image_stale = false`, clearing any staleness
++    /// set by an earlier `writes_unbound` draw while its render pass was still open), while any
++    /// other texture aliasing the same bytes becomes `image_stale`.
++    fn mark_texture_written(&mut self, id: u32) {
++        if let Some(at) = self.used.iter().rposition(|used| used.texture == id) {
++            let memory = self.used[at].copy.memory;
++            if !self.used[at].buffer_stale {
++                self.used[at].buffer_stale = true;
++                self.ahead += 1;
++            }
++            self.used[at].image_stale = false;
++            for used in &mut self.used {
++                if used.texture != id && used.copy.memory.meets(memory) {
++                    used.image_stale = true;
++                }
+             }
+         }
+     }
+@@ -1094,3 +1135,128 @@ impl ManagedOvers {
+         Some(copy)
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::counters::{OverCause, OverCopyKind};
++    use crate::texture::CopyUnit;
++    use ash::vk::Handle as _;
++    use metal2vulkan::metal::{PixelFormat, TextureUsage};
++
++    fn dummy_copy(image: u64, block: u64, start: u64, end: u64) -> OverCopy {
++        OverCopy {
++            image: vk::Image::from_raw(image),
++            home: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
++            into_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
++            back_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
++            aspects: vk::ImageAspectFlags::COLOR,
++            buffer: vk::Buffer::from_raw(block),
++            region: vk::BufferImageCopy::default(),
++            unit: CopyUnit {
++                aspect: vk::ImageAspectFlags::COLOR,
++                bytes: 4,
++                block: [1, 1],
++            },
++            range: (start, end),
++            memory: Span {
++                block: BlockId(block),
++                start,
++                end,
++            },
++            bytes: end - start,
++            shared: true,
++            class: None,
++            imported: true,
++            on_events: false,
++            kind: OverCopyKind {
++                cause: OverCause::HostMemory,
++                pixel_format: PixelFormat::BGRA8Unorm,
++                width: 1440,
++                bytes_per_row: 5760,
++                height: 3120,
++                usage: TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ,
++            },
++        }
++    }
++
++    #[test]
++    fn writing_a_copied_texture_clears_image_stale_set_by_prior_unbound_draw() {
++        let mut overs = Overs::default();
++        let target = dummy_copy(1, 10, 0, 1024);
++        let alias = dummy_copy(2, 10, 0, 1024);
++        let other = dummy_copy(3, 20, 0, 1024);
++        overs.used.push(Used {
++            texture: 1,
++            copy: target,
++            leans: true,
++            image_stale: false,
++            buffer_stale: false,
++        });
++        overs.used.push(Used {
++            texture: 2,
++            copy: alias,
++            leans: true,
++            image_stale: false,
++            buffer_stale: false,
++        });
++        overs.used.push(Used {
++            texture: 3,
++            copy: other,
++            leans: true,
++            image_stale: false,
++            buffer_stale: false,
++        });
++        // An in-pass `writes_unbound` draw marks all non-buffer_stale images stale.
++        overs.after([], true);
++        assert!(overs.used.iter().all(|u| u.image_stale));
++        // Pass end marks the render target written: its image is now authoritative (`image_stale`
++        // cleared, `buffer_stale` set), while the alias and other stay `image_stale`.
++        overs.mark_texture_written(1);
++        assert!(overs.used[0].buffer_stale && !overs.used[0].image_stale);
++        assert!(!overs.used[1].buffer_stale && overs.used[1].image_stale);
++        assert!(!overs.used[2].buffer_stale && overs.used[2].image_stale);
++        // Another `writes_unbound` does not set `image_stale` on a texture already ahead of its
++        // buffer (`buffer_stale == true`).
++        overs.after([], true);
++        assert!(overs.used[0].buffer_stale && !overs.used[0].image_stale);
++        // At segment end, the render target is copied back cleanly.
++        let back = overs.end();
++        assert_eq!(back.len(), 1);
++        assert_eq!(back[0].image, target.image);
++    }
++
++    #[test]
++    fn before_skipping_preserves_active_attachment_state_while_copying_others() {
++        let mut overs = Overs::default();
++        let active = dummy_copy(1, 10, 0, 1024);
++        let other = dummy_copy(2, 20, 0, 1024);
++        overs.used.push(Used {
++            texture: 1,
++            copy: active,
++            leans: true,
++            image_stale: false,
++            buffer_stale: true,
++        });
++        overs.used.push(Used {
++            texture: 2,
++            copy: other,
++            leans: true,
++            image_stale: false,
++            buffer_stale: true,
++        });
++        overs.ahead = 2;
++        let copies = overs.before_skipping([], true, &[active.image]);
++        assert_eq!(copies.back.len(), 1);
++        assert_eq!(copies.back[0].image, other.image);
++        assert!(copies.into.is_empty());
++        assert!(overs.used[0].buffer_stale);
++        assert!(!overs.used[1].buffer_stale);
++        assert_eq!(overs.ahead, 1);
++        assert!(!overs.backed.iter().any(|&(_, id)| id == 1));
++        assert!(overs.backed.iter().any(|&(_, id)| id == 2));
++        let end_back = overs.end();
++        assert_eq!(end_back.len(), 1);
++        assert_eq!(end_back[0].image, active.image);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index cb2ac2e..b1e96f5 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1337,14 +1337,7 @@ fn begin(
+             .chain(resolves().map(|r| Reached::Texture(TextureObject::object(&r.texture))))
+             .map(|reached| (reached, Access::ReadWrite))
+     };
+-    // Mark attachments and resolves written here. The store draws mark the two-plane
+-    // RGB targets written as the pass ends (`RenderCommandEncoder::end`).
+-    let overs_after = || {
+-        (pass.targets().filter(|t| t.ycbcr.is_none()))
+-            .map(|t| reached(t, pass.reach))
+-            .chain(resolves().map(|r| Reached::Texture(TextureObject::object(&r.texture))))
+-            .map(|reached| (reached, Access::ReadWrite))
+-    };
++    // Mark direct attachments and resolves after rendering, so draws cannot copy them back mid-pass.
+     // Each attachment's texture, and its view, which the texture evicts only once no command
+     // buffer keeps it. A stencil target that `targets` skips shares the depth target's view.
+     for t in pass.targets() {
+@@ -1430,5 +1423,4 @@ fn begin(
+     if host_reads {
+         building.wrote_host();
+     }
+-    building.overs_after(overs_after(), false);
+     building.count(Metric::Passes);
+@@ -5900,6 +5897,37 @@ impl RenderCommandEncoder {
+         let copies = match overs {
+             false => over::Copies::default(),
+             true => {
++                // Active attachments/resolves of this open render pass are owned by rendering in
++                // `t.layout` (not `copy.home`) and hold the live in-flight rendered pixels. Never
++                // run `over::record` (`vkCmdCopyBufferToImage` from `UNDEFINED` or `copy.home`
++                // transitions) on them mid-pass; `end()` marks them `buffer_stale` and transitions
++                // them back to `copy.home` once rendering ends.
++                let mut active_textures = Vec::new();
++                let mut active_images = Vec::new();
++                for target in self.pass.targets() {
++                    let obj = TextureObject::object(&target.texture);
++                    active_textures.push(obj.id());
++                    active_images.push(target.attachment.image);
++                    if let Some(plane) = obj.plane_texture() {
++                        active_textures.push(plane.id());
++                        if let Some((_, copy)) = plane.copied_over() {
++                            active_images.push(copy.image);
++                        }
++                    }
++                    if let Some(y) = &target.ycbcr {
++                        if let Some(floats) = &y.floats {
++                            active_textures.push(TextureObject::object(floats).id());
++                        }
++                        active_textures.push(TextureObject::object(&y.chroma).id());
++                        active_images.extend(y.planes.iter().map(|plane| plane.image));
++                    }
++                }
++                if self.pass.resolving {
++                    for resolve in self.pass.resolves() {
++                        active_textures.push(TextureObject::object(&resolve.texture).id());
++                        active_images.push(resolve.attachment.image);
++                    }
++                }
+                 // The buffers it reads owe copies back only where it reaches memory outside its
+                 // resources or such an image is ahead of its buffer.
+                 let unbound = draws.reads_unbound || draws.writes_unbound || commands;
+@@ -5907,8 +5935,15 @@ impl RenderCommandEncoder {
+                 let vertex = (vertex_reads.clone())
+                     .filter(|_| buffers)
+                     .map(|buffer| (Reached::Buffer(buffer.span()), Access::Read));
+-                let reached = slots(draws, tables, &self.declared.each, buffers, false);
+-                building.overs_owed(reached.chain(vertex), unbound)
++                let reached = slots(draws, tables, &self.declared.each, buffers, false).filter(
++                    |(reached, _)| match reached {
++                        Reached::Texture(texture) | Reached::Whole(texture) => {
++                            !active_textures.contains(&texture.id())
++                        }
++                        Reached::Buffer(_) => true,
++                    },
++                );
++                building.overs_owed_skipping(reached.chain(vertex), unbound, &active_images)
+             }
+         };
+         let mut backs = Vec::new();
+@@ -6491,6 +6525,15 @@ impl RenderCommandEncoder {
+             trace.end(device, self.command);
+         }
+         self.copy_results(&mut building);
++        // The store draws below mark two-plane RGB targets after they finish.
++        let resolves = (self.pass.resolving.then(|| self.pass.resolves()))
++            .into_iter()
++            .flatten();
++        let pass_overs = (self.pass.targets().filter(|t| t.ycbcr.is_none()))
++            .map(|t| reached(t, self.pass.reach))
++            .chain(resolves.map(|r| Reached::Texture(TextureObject::object(&r.texture))))
++            .map(|reached| (reached, Access::ReadWrite));
++        building.overs_after(pass_overs, false);
+         if self.pass.resolving {
+             for _ in self.pass.resolves() {
+                 building.count(Metric::Resolves);

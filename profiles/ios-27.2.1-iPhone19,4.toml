@@ -1,0 +1,184 @@
+# OneiOS build profile (EXPERIMENTAL — NOT BOOTED ON HARDWARE YET):
+# iOS 27.2.1 (24B91034) for iPhone19,4 (iPhone Duo, V68AP, T8160).
+#
+# Target IPSW for book-style foldables (Galaxy Z Fold5 / Fold6 / Fold7 — docs/foldables.md).
+# Clamshell foldables (Galaxy Z Flip5 / Flip6 / Flip7) continue to use profiles/ios-27.2.1-iPhone18,2.toml.
+#
+# Status: EXPERIMENTAL — NOT BOOTED ON HARDWARE YET.
+#   Galaxy Z Fold5 / Fold6 / Fold7 testers: please report what boots, renders, or fails via GitHub issues or the
+#   iOSOnAnd tracker (https://hackios.appaiproxy.com) so V68AP bring-up can be completed cleanly.
+#
+# What oneios-tool build fetch takes from Apple's restore file and what oneios-tool build image makes of it.
+# Every pin below was read on 2026-12-13 from Apple's own data, without downloading the restore file (the AEA
+# images' sha256 and plain_sha256 are not pinned yet until a first full fetch + aea-decrypt):
+#   - the IPSW's URL, size and SHA-256: https://api.ipsw.me/v4/device/iPhone19,4?type=ipsw
+#   - member names, sizes and CRC-32: the IPSW's ZIP directory (oneios-tool remotezip ls URL)
+#   - component -> member, and sha384: BuildManifest.plist, identity "Customer Erase Install (IPSW)" of v68ap
+#     (oneios-tool remotezip cat URL BuildManifest.plist).
+# Format of this file: docs/image-format.md, "Profile".
+schema = 1
+
+[os]
+name = "ios-27.2.1-24B91034-iPhone19,4"
+version = "27.2.1"
+build = "24B91034"
+device = "iPhone19,4"
+board = "v68ap"
+platform = "t8160"
+chip_id = 0x8160
+board_id = 0x0E
+arch = "arm64e"
+
+[ipsw]
+url = "https://updates.cdn-apple.com/2026FallFCS/a553d457-a2b6-4b9d-86f9-2f9d67631fd6/iPhone19,4_27.2.1_24B91034_Restore.ipsw"
+size = 13445557143
+# of the whole file (ipsw.me). The fetch never has the whole file, so it cannot check this one; it checks the members.
+sha256 = "fd1fa0b2634c5cf8db44a7578890ce4bddd3852ca03bb99d4ebe6b2c36382645"
+metadata = "https://api.ipsw.me/v4/device/iPhone19,4?type=ipsw"
+variant = "Customer Erase Install (IPSW)"
+# free space the fetch wants in inputs/: both AEA files (11.13 GiB) next to their decrypted images (~17-18 GiB)
+need_gib = 34
+
+# --- members: 13 of the IPSW's 188, 11.16 GiB of its 12.81 GiB uncompressed (12.52 GiB archive) -------------
+
+[[member]]
+role = "os"
+component = "OS"
+path = "141-28898-100.dmg.aea"
+size = 9529458688
+crc32 = "d98ad303"
+aea = true
+buildmanifest_digest = "fbe2e6628f3b0c14a4140bcfd48fa46670982cd48e1eccf08fbd5a30169ef4dc5e6c49cc5c6ce3d20a4f51434a2af576"
+
+[[member]]
+role = "systemos"
+component = "Cryptex1,SystemOS"
+path = "141-28400-104.dmg.aea"
+size = 2415919104
+crc32 = "a6896398"
+aea = true
+buildmanifest_digest = "6fc5ebd71f408cea6767a52b6a55330ca75579a0e4d3a3ffaf959fe44517c4d0b666a183817e5c857be177fe18f90b35"
+
+[[member]]
+role = "app"
+component = "Cryptex1,AppOS"
+path = "141-28395-112.dmg"
+size = 16777216
+crc32 = "5b5fe9b8"
+sha384 = "ceba1d90ad8a433e269417e61ef2b7313b3df90f8c46495b9e897e5d2562bfcf7d878f4e957de1e99fac2ce5bfd9587d"
+
+[[member]]
+role = "trust-static"
+component = "StaticTrustCache"
+path = "Firmware/141-28898-100.dmg.aea.trustcache"
+size = 94129
+crc32 = "06b95e48"
+sha384 = "fdb37e9c41fd235af6b624cfe67cacba886a62776202509b6720077db5efae53e130f6a994613e7dabbc22750a987c52"
+
+[[member]]
+role = "trust-system"
+component = "Cryptex1,SystemTrustCache"
+path = "Firmware/141-28400-104.dmg.aea.trustcache"
+size = 3191
+crc32 = "73fa1290"
+sha384 = "c5c531c99372b2e84b0470f17fa3cced59e5642549dee0586babca3f98b4bec04c0bb1defa3d16088319ca9a2568e69f"
+
+[[member]]
+role = "trust-app"
+component = "Cryptex1,AppTrustCache"
+path = "Firmware/141-28395-112.dmg.trustcache"
+size = 863
+crc32 = "8655d589"
+sha384 = "b88570af9ad473d6c79c8ea5790a84503fedd213fe9b8b2dfd8a273ced16b7e6af41c7fa8c05d6f8e5f83efb212d2c39"
+
+[[member]]
+role = "roothash-os"
+component = "SystemVolume"
+path = "Firmware/141-28898-100.dmg.aea.root_hash"
+size = 229
+crc32 = "798ea834"
+sha384 = "51a218f6dffbbd2130170b11306059cc9bd8c0102f1337bc017a322b2fc1d71a559bfc1ba994f037c578e5919c2d921f"
+
+[[member]]
+role = "roothash-system"
+component = "Cryptex1,SystemVolume"
+path = "Firmware/141-28400-104.dmg.aea.root_hash"
+size = 229
+crc32 = "8d1ac1f9"
+sha384 = "55c4b3a14fe55bbef55b01ab638e91c5b899e8fdac4389327275207377c6e678fdaa82994f67cd30c49db518628ed804"
+
+[[member]]
+role = "roothash-app"
+component = "Cryptex1,AppVolume"
+path = "Firmware/141-28395-112.dmg.root_hash"
+size = 229
+crc32 = "1dafaf43"
+sha384 = "e3a31ede1b5fdbb0926a736bbf51e45869f925f57ac839fecb3192a8d5ba5c9c8194eee786baa64e8fb74e3945bc11a9"
+
+# Build inputs for the kernel and the booter. They stay in inputs/ and are not part of the image set.
+[[member]]
+role = "kernelcache"
+component = "KernelCache"
+path = "kernelcache.release.v6x-pandia"
+size = 24016072
+crc32 = "07a3fe6e"
+sha384 = "136af221c13938f9963a7bbc21dc074d829cd40c7cad75fd4685f3d215a4bbbc6811ca029e25c02436428467dd8ac719"
+
+[[member]]
+role = "devicetree"
+component = "DeviceTree"
+path = "Firmware/all_flash/DeviceTree.v68ap.im4p"
+size = 74522
+crc32 = "03f53612"
+sha384 = "3994b59eb77ebd0a871b0b5950c059288ba41240cb4a0047654548787d5ebc92f7ae4d423eea7f06075cb572aff17a52"
+
+[[member]]
+role = "buildmanifest"
+path = "BuildManifest.plist"
+size = 879262
+crc32 = "a2e0005f"
+sha256 = "dc6f3fc663521934f853cc74c87a6f2b3dae795737e4c4111300bdfa5d9a058d"
+
+[[member]]
+role = "restore"
+path = "Restore.plist"
+size = 1095
+crc32 = "218a4e16"
+sha256 = "4b62dc8a9788e5f41dca8921858515ad621548d920951e8adebd8ec6bad64b7a"
+
+# --- the image set (out/image/24B91034/) --------------------------------------------------------------------
+
+[image]
+format = 1
+id = "ios-27.2.1-24B91034-iPhone19-4"
+# where the OneOS fork unpacks the set on the phone (oneos/interface.md, section 3)
+stage = "/data/local/tmp/oneios/image"
+archive = "OneiOS_iOS27.2.1_24B91034_iPhone19-4.tar.zst"
+# bytes per entry of an image's hash list (NAME.hashes)
+chunk = 1048576
+seed = "data.seed"
+# the kernel collection the kernel build makes (out/kernel/24B91034/kernel.kc); it holds Apple's kexts, so it
+# travels in the image set and not in the runtime package
+kernel = "kernel.kc"
+
+[image.files]
+os = "os.img"
+systemos = "systemos.img"
+app = "app.img"
+trust-static = "trust/static.trustcache"
+trust-system = "trust/system.trustcache"
+trust-app = "trust/app.trustcache"
+roothash-os = "trust/os.root_hash"
+roothash-system = "trust/system.root_hash"
+roothash-app = "trust/app.root_hash"
+
+[data]
+# The Data volume the guest makes from the seed on its first start. The kernel mounts Data by this UUID.
+volume_uuid = "E0C5E87F-BD02-4735-817F-72B7FBA827BF"
+volume_name = "Data"
+# size of the sparse Data store the runtime creates beside the image, in GiB
+store_gib = 16
+# the folder of the OS volume the seed starts from
+source = "private/var"
+# time of every seed file the build adds or rewrites: the build's release time (2026-11-09T18:27:51Z)
+epoch = 1794248871

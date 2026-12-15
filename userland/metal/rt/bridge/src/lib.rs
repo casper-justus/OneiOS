@@ -10,3 +10,4 @@ pub mod census;
 pub mod driver;
 pub mod indices;
 pub mod selftest;
+pub mod stat;

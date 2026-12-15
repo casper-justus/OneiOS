@@ -13,7 +13,7 @@
 //! value run, so no double redaction):
 //! 1. whole-token patterns, most specific first: UDID (40 hex, and the `8hex-16hex` form udid-version 2 gives), MAC
 //!    (`:`, `-` or no separator), email, public IPv4, E.164 phone number, then the digit runs (IMEI 15, IMEISV 16,
-//!    ICCID 19 or 20 — each Luhn-checked through `oneios-switches`' `luhn_digit`);
+//!    or ICCID 19 or 20). Also cover the tracker scanner's hex and digit boundaries and its full 16-digit check.
 //! 2. the context pass: a value that follows a known identity key on the same line, even when no pattern matched
 //!    (this is what catches serials and MLBs, whose format alone says nothing).
 //!
@@ -199,24 +199,10 @@ fn push_hex_tokens(line: &str, out: &mut Vec<Cand>) {
     let b = line.as_bytes();
     for (s, e) in hex_runs(b) {
         let bounded = (s == 0 || !is_word(b[s - 1])) && (e == b.len() || !is_word(b[e]));
-        if !bounded {
-            continue;
-        }
         let kind = match e - s {
+            // The tracker's 40-hex check is hex-bounded, not word-bounded.
             40 => Kind::Udid,
-            12 => Kind::Mac,
-            15 | 16 | 19 | 20 if b[s..e].iter().all(u8::is_ascii_digit) => {
-                let digits: Vec<u8> = b[s..e].iter().map(|c| c - b'0').collect();
-                // An IMEISV keeps only its first 15 digits as the token's key: the same IMEI, one token.
-                let norm_len = if e - s == 16 { 15 } else { e - s };
-                let luhn_ok = luhn_check(&digits[..norm_len - 1]) == digits[norm_len - 1];
-                if !luhn_ok {
-                    continue;
-                }
-                let norm = line[s..s + norm_len].to_owned();
-                out.push(Cand { start: s, end: e, kind: if e - s >= 19 { Kind::Iccid } else { Kind::Imei }, norm });
-                continue;
-            }
+            12 if bounded => Kind::Mac,
             _ => continue,
         };
         out.push(Cand { start: s, end: e, kind, norm: line[s..e].to_ascii_uppercase() });
@@ -236,6 +222,48 @@ fn push_hex_tokens(line: &str, out: &mut Vec<Cand>) {
         } else {
             i += 1;
         }
+    }
+}
+
+fn push_digit_runs(line: &str, out: &mut Vec<Cand>) {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        let len = i - start;
+        if !matches!(len, 15 | 16 | 19 | 20) {
+            continue;
+        }
+        let iccid = len >= 19;
+        if iccid && ((start != 0 && is_word(b[start - 1])) || (i != b.len() && is_word(b[i]))) {
+            continue;
+        }
+        let mut digits = [0; 20];
+        for (dst, src) in digits.iter_mut().zip(&b[start..i]) {
+            *dst = *src - b'0';
+        }
+        let valid = |n: usize| luhn_check(&digits[..n - 1]) == digits[n - 1];
+        // Preserve IMEI/IMEISV cross-references, but use the entire value for a full-length-only match.
+        let norm_len = if len == 16 && valid(15) {
+            15
+        } else if valid(len) {
+            len
+        } else {
+            continue;
+        };
+        out.push(Cand {
+            start,
+            end: i,
+            kind: if iccid { Kind::Iccid } else { Kind::Imei },
+            norm: line[start..start + norm_len].to_owned(),
+        });
     }
 }
 
@@ -394,6 +422,7 @@ fn push_phones(line: &str, out: &mut Vec<Cand>) {
 fn candidates(line: &str) -> Vec<Cand> {
     let mut out = Vec::new();
     push_hex_tokens(line, &mut out);
+    push_digit_runs(line, &mut out);
     push_macs(line, &mut out);
     push_emails(line, &mut out);
     push_ips(line, &mut out);
@@ -526,16 +555,18 @@ fn apply(line: &str, cands: Vec<Cand>, ids: &mut Ids, counts: &mut Counts) -> St
 
 /// A whole text redacted, line by line; `lines` counts the lines that changed.
 fn redact_text(text: &str, ids: &mut Ids, counts: &mut Counts, lines: &mut usize) -> String {
-    text.split('\n')
-        .map(|line| {
-            let red = redact_line(line, ids, counts);
-            if red != line {
-                *lines += 1;
-            }
-            red
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::with_capacity(text.len());
+    for (n, line) in text.split('\n').enumerate() {
+        if n != 0 {
+            out.push('\n');
+        }
+        let red = redact_line(line, ids, counts);
+        if red != line {
+            *lines += 1;
+        }
+        out.push_str(&red);
+    }
+    out
 }
 
 /// The `--check` rescan: the lines (1-based) and kinds that a text still carries. A throwaway id map — only

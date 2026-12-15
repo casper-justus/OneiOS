@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Wed, 9 Dec 2026 09:19:45 +0800
+Subject: [PATCH] Android: a driver's pipeline compile that faults fails the pipeline alone
+
+Adapted from tiann/iDroid 4bab87218827e9e350e56895a2470362c061c0e1
+gpu/patches/metal2vulkan/0001-Android-a-driver-s-pipeline-compile-that-faults-fail.patch
+---
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 16a41988472285ea4b5b4623adf1e30cb8b73e3c..352bfe89b07160dc08b3e467f37ff9fe6b41911d 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -28,6 +28,7 @@ mod depth_stencil;
+ mod device;
+ mod dgc;
+ mod driver_bugs;
++mod driver_guard;
+ mod encoder;
+ mod error;
+ mod event;
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index c01a6607b17fd8ade2a0c4ba25e483e47cff2a50..4e60307d59611d68adcae2f3c8a74bad36b2df54 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1846,10 +1846,23 @@ pub(crate) fn created_through_cache(
+ ) -> Result<vk::Pipeline, Error> {
+     let creation = cache::creation(core);
+     let began = host_time();
+-    let made = create(creation.handle());
++    // A driver whose compiler faults over the shader (Android's run in this process) fails the
++    // one pipeline, not the process.
++    let handle = creation.handle();
++    let made = crate::driver_guard::guarded(|| create(handle));
+     core.counters
+         .pipeline_creation(host_time().saturating_sub(began));
+     drop(creation);
++    let made = match made {
++        Ok(made) => made,
++        Err(signal) => {
++            eprintln!("metal2vulkan: the driver ended {call} with signal {signal}: the pipeline is not made");
++            return Err(Error::Vulkan {
++                call,
++                result: vk::Result::ERROR_UNKNOWN,
++            });
++        }
++    };
+     Ok(made.map_err(|(_, result)| Error::Vulkan { call, result })?[0])
+ }
+
+--
+OneiOS

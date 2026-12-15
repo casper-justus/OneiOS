@@ -1,0 +1,377 @@
+# The device's bound counts what the GPU has not ended, not what the completion thread has not
+# seen (OneiOS, docs/gpu.md "zm159").
+# 0063's bound counted a submission as in flight until the completion thread saw it complete,
+# and that thread sees nothing while it runs a handler. 0064 then held a host's wait
+# (`waitUntilScheduled`, `waitUntilCompleted`) to the bound. zm159, the Camera, with both: one
+# photograph of four presses, then 66 guest frames a 10 s and no GPU wait at all
+# ("GB h 2 lift 0 past 0", "GD 0:69 1:12", "GW ... wc 209 ws 234"): two command buffers held,
+# and the whole process waiting. A handler on the completion thread that waits for a thread
+# which itself waits for a held command buffer to be scheduled never returns: the place the
+# command buffer waits for frees only once the completion thread sees a completion. Before 0064
+# the wait sent the command buffer at once and the handler returned.
+#
+# The bound now counts by the GPU's own progress: the fence-waiter thread (rt 0054,
+# `DeviceOptions::fence_waiter`), which waits on the GPU alone and runs no handler, records
+# each progress value it saw reached (`Done::reached`) and wakes the submit thread where the
+# bound holds work for it (`Work::reached`, `Work::wake_reached`); the submissions past that
+# value are the ones in flight (`WorkState::reached`, `yield_marks`, `stalled`). So what the
+# bound holds, a waited command buffer included, goes as soon as the GPU ends a submission,
+# whatever the completion thread is in, and is held no longer than the submissions in flight
+# run. Without the fence-waiter thread the count is the completion thread's, as in 0063, and
+# a host's wait sends its group at once, as before 0064.
+#
+# Tests (tests/command.rs, a device), in place of 0064's
+# `every_device_holds_a_host_wait_to_the_bound`, which asserted the stall:
+# `every_device_sends_a_host_wait_as_the_gpu_frees_a_place_of_the_bound` (a completed handler
+# parked, the waited command buffer scheduled within the bound) and
+# `every_device_sends_a_host_wait_at_once_under_the_bound_without_a_fence_waiter`.
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index 2d3ec82..dd9a28b 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -58,6 +58,11 @@ pub(crate) struct Done {
+     /// The highest progress value the completion thread has seen reached, or, at a loss, that
+     /// the lost device's idle wait covered.
+     completed: AtomicU64,
++    /// OneiOS (rt patch 0065): the highest progress value a wait of the fence-waiter thread saw
++    /// reached; 0 without that thread ([`Done::reached`]).
++    reached: AtomicU64,
++    /// OneiOS (rt patch 0065): the fence-waiter thread runs ([`Done::fenced`]).
++    fenced: std::sync::atomic::AtomicBool,
+     /// For the device tests: the step of its round the completion thread last entered
+     /// ([`Done::enter`], [`Done::stall`]).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -209,6 +214,8 @@ impl Done {
+             progress,
+             wake,
+             completed: AtomicU64::new(0),
++            reached: AtomicU64::new(0),
++            fenced: std::sync::atomic::AtomicBool::new(false),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             step: Mutex::new("none yet".to_owned()),
+         })
+@@ -237,6 +244,19 @@ impl Done {
+         self.completed.load(Ordering::SeqCst)
+     }
+ 
++    /// OneiOS (rt patch 0065): the highest progress value the GPU is known to have reached: the
++    /// completion thread's ([`completed`](Self::completed)) or, where it is ahead, the
++    /// fence-waiter thread's, which waits on the GPU alone and runs no handler.
++    pub(crate) fn reached(&self) -> u64 {
++        self.completed().max(self.reached.load(Ordering::SeqCst))
++    }
++
++    /// OneiOS (rt patch 0065): whether the fence-waiter thread runs
++    /// ([`DeviceOptions::fence_waiter`](crate::DeviceOptions::fence_waiter)).
++    pub(crate) fn fenced(&self) -> bool {
++        self.fenced.load(Ordering::Relaxed)
++    }
++
+     /// For the device tests: the completion thread enters `step` of its round, which a timed-out
+     /// wait names ([`Done::stall`]) where the thread is not in a wait of its own.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -649,6 +669,7 @@ pub(crate) fn run(core: Arc<Core>) {
+         .flatten();
+     if fence.is_some() {
+         core.done.lock().fenced = true;
++        core.done.fenced.store(true, Ordering::Relaxed);
+     }
+     rounds(Arc::clone(&core));
+     if let Some(handle) = fence {
+@@ -693,6 +714,12 @@ fn fence(core: Arc<Core>) {
+             .values(&values);
+         // SAFETY: the progress semaphore is the device's, live while the core is.
+         let result = unsafe { device.wait_semaphores(&wait, nanos(LOSS_POLL)) };
++        // OneiOS (rt patch 0065): the submit thread's bound counts by this value; told with no
++        // lock of the completion side held.
++        if result.is_ok() {
++            done.reached.fetch_max(value, Ordering::SeqCst);
++            core.work.reached(value);
++        }
+         state = done.lock();
+         match result {
+             Ok(()) => {
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index f0f775b..3bf453a 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -236,6 +236,11 @@ pub(crate) struct Work {
+     /// for a completion that reaches it ([`Work::completed`]); 0 while the thread passes, so any
+     /// completion then wakes it again, and `u64::MAX` while no queue holds.
+     wake_at: AtomicU64,
++    /// OneiOS (rt patch 0065): the progress value the GPU's reaching of which leaves a place
++    /// for what the device's bound holds (`DeviceOptions::in_flight_bound`): the oldest
++    /// submission it has not ended. 0 during a pass and where a place is free already;
++    /// `u64::MAX` while the bound holds nothing ([`Work::reached`]).
++    wake_reached: AtomicU64,
+     /// Bytes of textures and blocks released while an upload held them, since the last
+     /// submission that left no upload unsent: they count against [`UPLOAD_BYTES`]. A texture's
+     /// release adds without the work lock, which its drop may run under.
+@@ -268,6 +273,13 @@ pub(crate) struct WorkState {
+     next_place: u64,
+     /// The progress value of the last submission.
+     progress: u64,
++    /// OneiOS (rt patch 0065): the highest progress value the GPU is known to have reached, as
++    /// the submit thread last read it (`Done::reached`): the device's bound counts the
++    /// submissions past it as in flight.
++    reached: u64,
++    /// OneiOS (rt patch 0065): the fence-waiter thread runs (`Done::fenced`), so `reached`
++    /// moves as the GPU's work ends, whatever the completion thread is in.
++    fenced: bool,
+     /// OneiOS (rt patch 0063): where the last submission's share of the device's `VkQueue`
+     /// began, in the nanoseconds of expected GPU run its queues' shares are counted in
+     /// (`QueueInner::served`, [`capped`]).
+@@ -717,6 +729,8 @@ impl Work {
+                 next_seq: 0,
+                 next_place: 0,
+                 progress: 0,
++                reached: 0,
++                fenced: false,
+                 served: 0,
+                 carried: VecDeque::new(),
+                 uploaded: 0,
+@@ -742,6 +756,7 @@ impl Work {
+             changed: Condvar::new(),
+             spans: Condvar::new(),
+             wake_at: AtomicU64::new(u64::MAX),
++            wake_reached: AtomicU64::new(u64::MAX),
+             released: AtomicU64::new(0),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             counting: AtomicBool::new(false),
+@@ -878,6 +893,15 @@ impl Work {
+         }
+     }
+ 
++    /// OneiOS (rt patch 0065): the fence-waiter thread saw the GPU reach `value`
++    /// (`Done::reached`): where the device's bound holds work for it, the submit thread looks
++    /// again. The completion thread need not have seen it.
++    pub(crate) fn reached(&self, value: u64) {
++        if value >= self.wake_reached.load(Ordering::SeqCst) {
++            self.poke();
++        }
++    }
++
+     /// The host is to wait for `cb`: where it is committed and not yet submitted, the group it is
+     /// in goes at once, or, where it is not yet staged, the group held ahead of it and the one it
+     /// joins. Nothing for a command buffer submitted, ended or not committed. It takes the lock
+@@ -1969,9 +1993,16 @@ impl WorkState {
+         let Some(bound) = (self.fifos.first()).and_then(|fifo| fifo.queue.in_flight_bound) else {
+             return;
+         };
+-        let depth: usize = self.fifos.iter().map(|fifo| fifo.in_flight.len()).sum();
++        // OneiOS (rt patch 0065): in flight is what the GPU has not ended (`WorkState::reached`),
++        // not what the completion thread has not seen: a place frees as the work ends, whatever
++        // that thread is in.
++        let reached = self.reached;
++        let depth = (self.fifos.iter())
++            .flat_map(|fifo| fifo.in_flight.iter())
++            .filter(|&&(value, _)| value > reached)
++            .count();
+         let served = self.served;
+-        let ready: Vec<Option<(u64, u64)>> = (self.fifos.iter())
++        let ready: Vec<Option<(u64, u64, bool)>> = (self.fifos.iter())
+             .map(|fifo| {
+                 let run = match &fifo.group {
+                     Some(group) => group.run,
+@@ -1988,11 +2019,22 @@ impl WorkState {
+                     None => (fifo.entries.front())
+                         .is_some_and(|entry| fifo.send_through >= entry.place),
+                 };
+-                (waited || fifo.own_room(run)).then_some((share, first))
++                (waited || fifo.own_room(run)).then_some((share, first, waited))
+             })
+             .collect();
+-        for (fifo, capped) in (self.fifos.iter_mut()).zip(capped(&ready, depth, bound as usize)) {
+-            fifo.capped = capped;
++        let places: Vec<Option<(u64, u64)>> = (ready.iter())
++            .map(|ready| ready.map(|(share, first, _)| (share, first)))
++            .collect();
++        // OneiOS (rt patch 0065): a host's wait is held to the bound only where the fence-waiter
++        // thread tells the GPU's own progress (`WorkState::fenced`); without it a place frees
++        // only as the completion thread sees a completion, which a handler that waits for the
++        // waiting thread would hold up for good, so the wait sends its group at once, as before
++        // 0064.
++        let fenced = self.fenced;
++        let capped = capped(&places, depth, bound as usize);
++        for ((fifo, capped), ready) in (self.fifos.iter_mut()).zip(capped).zip(&ready) {
++            let waited = ready.is_some_and(|(_, _, waited)| waited);
++            fifo.capped = capped && (fenced || !waited);
+         }
+     }
+ 
+@@ -2000,7 +2042,10 @@ impl WorkState {
+     /// bound left no place: the places went to queues that then sent nothing. No completion
+     /// comes to send it, so it goes now ([`uncap`](Self::uncap)).
+     fn stalled(&self) -> bool {
+-        self.fifos.iter().all(|fifo| fifo.in_flight.is_empty())
++        let reached = self.reached;
++        (self.fifos.iter())
++            .flat_map(|fifo| fifo.in_flight.iter())
++            .all(|&(value, _)| value <= reached)
+             && (self.fifos.iter()).any(|fifo| {
+                 fifo.capped
+                     && (fifo.group.is_some()
+@@ -2704,7 +2749,14 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+     // Marked before the completed value is read: a completion the read misses sees the mark and
+     // wakes the thread.
+     work.wake_at.store(0, Ordering::SeqCst);
++    // OneiOS (rt patch 0065): and before the GPU's reached value is read, where the device has
++    // a bound.
++    if core.in_flight_bound.is_some() {
++        work.wake_reached.store(0, Ordering::SeqCst);
++    }
+     state.settle(core.done.completed());
++    state.reached = core.done.reached();
++    state.fenced = core.done.fenced();
+     state.yield_marks();
+     let mut joined: Vec<Joined> = Vec::new();
+     let mut ended: Vec<Ended> = Vec::new();
+@@ -2767,6 +2819,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+         );
+         sent = true;
+         state = work.lock();
++        state.reached = core.done.reached();
+         // OneiOS (rt patch 0062): a queue whose first commit came while the lock was dropped is
+         // marked before its group is looked at.
+         state.yield_marks();
+@@ -2813,6 +2866,24 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+         .min()
+         .unwrap_or(u64::MAX);
+     work.wake_at.store(wake_at, Ordering::SeqCst);
++    // OneiOS (rt patch 0065): what the bound holds goes once the GPU reaches the oldest
++    // submission it has not ended, as the fence-waiter thread reports it (`Work::reached`).
++    if core.in_flight_bound.is_some() {
++        let held = (state.fifos.iter())
++            .any(|fifo| fifo.capped && (fifo.group.is_some() || holds(fifo)));
++        let reached = state.reached;
++        let next = (state.fifos.iter())
++            .flat_map(|fifo| fifo.in_flight.iter())
++            .map(|&(value, _)| value)
++            .filter(|&value| value > reached)
++            .min();
++        let at = match (held, next) {
++            (true, Some(value)) => value,
++            (true, None) => 0,
++            (false, _) => u64::MAX,
++        };
++        work.wake_reached.store(at, Ordering::SeqCst);
++    }
+     if !joined.is_empty() || !ended.is_empty() {
+         drop(state);
+         scheduled(&mut joined);
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index 8e06466..644b722 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -2633,23 +2633,24 @@ pub(crate) mod on_device {
+         });
+     }
+ 
+-    /// OneiOS (rt patch 0064). A host wait does not send a command buffer past the device's
+-    /// bound: with `DeviceOptions::in_flight_bound` of 1 and a completed handler parked (no
+-    /// completion is seen), A1 goes, B1 of another queue is held, and stays held when the host
+-    /// is to wait for it (`CommandBuffer::send`, as `waitUntilCompleted` begins), where without
+-    /// the bound it went at once. Once the round ends it goes, nothing having gone past the
+-    /// bound, and both complete with their writes.
+-    #[test]
+-    fn every_device_holds_a_host_wait_to_the_bound() {
+-        let options = || DeviceOptions {
++    /// OneiOS (rt patches 0064 and 0065). A host wait under the device's bound
++    /// (`DeviceOptions::in_flight_bound` of 1), with a completed handler parked, so the
++    /// completion thread sees no completion: A1 goes; B1 of another queue is committed and the
++    /// host is to wait for it (`CommandBuffer::send`, as `waitUntilScheduled` begins). It is
++    /// scheduled while the handler is still parked, either way, since a handler may itself wait
++    /// for the thread that waits for B1: with the fence-waiter thread (`fenced`) once the GPU
++    /// ends A1, within the bound (nothing sent past it); without that thread at once, past the
++    /// bound's count of what the completion thread has not seen, as before the bound.
++    fn a_host_wait_under_the_bound(test: &str, fenced: bool) {
++        let options = move || DeviceOptions {
+             in_flight_bound: Some(1),
++            fence_waiter: fenced,
+             ..DeviceOptions::default()
+         };
+-        each_device_with("command_bound_wait", options, |name, _, device| {
++        each_device_with(test, options, |name, _, device| {
+             let mut arena = Arena::new(&device);
+             let (buffer, b_buffer) = (arena.buffer(), arena.buffer());
+-            let (a, b, parked_queue, other) =
+-                (queue(&device), queue(&device), queue(&device), queue(&device));
++            let (a, b, parked_queue) = (queue(&device), queue(&device), queue(&device));
+             let park = Arc::new(std::sync::Barrier::new(2));
+             let round = parked_queue.command_buffer().expect("a command buffer");
+             (round.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
+@@ -2665,39 +2666,35 @@ pub(crate) mod on_device {
+             let before = device.counters().metrics();
+             let work = &device.core().work;
+             let first = queue_fill(&a, &buffer, 1);
+-            within(name, || work.in_flight(first.queue()).0 == 1);
++            within(name, || first.status() != CommandBufferStatus::Committed);
+             let waited = queue_fill(&b, &b_buffer, 9);
+             waited.send();
+-            let looked = other.command_buffer().expect("a command buffer");
+-            looked.commit().expect("a commit");
+-            within(name, || looked.status() != CommandBufferStatus::Committed);
++            within(name, || waited.status() != CommandBufferStatus::Committed);
+             let now = device.counters().metrics();
+             assert_eq!(
+                 (
++                    work.in_flight(first.queue()).0,
+                     work.in_flight(waited.queue()),
+                     now.submissions - before.submissions,
++                    now.bound_lifted - before.bound_lifted,
+                 ),
+-                ((0, true), 1),
+-                "{name}: B1 held though the host waits for it"
++                (1, (1, false), 2, 0),
++                "{name}: B1 scheduled while the handler is parked, A1 not seen complete"
+             );
++            if fenced {
++                assert_eq!(
++                    now.sent_past_bound, before.sent_past_bound,
++                    "{name}: within the bound"
++                );
++            }
+             release.now();
+             for command_buffer in [&first, &waited, &round] {
+                 finished(name, command_buffer);
+             }
+             assert_eq!((word(&buffer), word(&b_buffer)), (1, 9), "{name}");
+-            let after = device.counters().metrics();
+-            assert_eq!(
+-                (
+-                    after.sent_past_bound - before.sent_past_bound,
+-                    after.bound_lifted - before.bound_lifted,
+-                ),
+-                (0, 0),
+-                "{name}"
+-            );
+             drop((
+                 first,
+                 waited,
+-                looked,
+                 round,
+                 buffer,
+                 b_buffer,
+@@ -2705,12 +2702,21 @@ pub(crate) mod on_device {
+                 a,
+                 b,
+                 parked_queue,
+-                other,
+                 device,
+             ));
+         });
+     }
+ 
++    #[test]
++    fn every_device_sends_a_host_wait_as_the_gpu_frees_a_place_of_the_bound() {
++        a_host_wait_under_the_bound("command_bound_wait_fenced", true);
++    }
++
++    #[test]
++    fn every_device_sends_a_host_wait_at_once_under_the_bound_without_a_fence_waiter() {
++        a_host_wait_under_the_bound("command_bound_wait", false);
++    }
++
+     /// So does one whose signal is in a later segment: each of A1 to A5 waits after its work for
+     /// a value another event already holds, which ends its first segment (`encodeWaitForEvent`
+     /// splits a segment with commands), then signals; A3 to A5 wait for room whole.

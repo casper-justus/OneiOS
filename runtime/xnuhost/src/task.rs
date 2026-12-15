@@ -453,6 +453,24 @@ pub fn refresh_after_ack(event: u32, reload: impl FnOnce() -> u32) -> u32 {
     }
 }
 
+#[cfg(any(xh_machine, test))]
+fn same_task_generation(used: bool, current: u64, expected: u64) -> bool {
+    used && current == expected
+}
+
+// The publisher sets the exit predicate and notifies while holding the same mutex the waiter
+// releases atomically as it goes to sleep. The predicate includes identity, not just the dead bit.
+#[cfg(any(xh_machine, test))]
+fn wait_for_exit<'a, T>(
+    event: &std::sync::Condvar,
+    held: std::sync::MutexGuard<'a, T>,
+    deadline: std::time::Instant,
+    alive: impl FnMut(&mut T) -> bool,
+) -> std::sync::MutexGuard<'a, T> {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    event.wait_timeout_while(held, left, alive).unwrap_or_else(|e| e.into_inner()).0
+}
+
 pub use machine::*;
 
 #[cfg(all(xh_machine, not(test)))]
@@ -513,6 +531,9 @@ mod machine {
         killing: AtomicBool,
         pid: AtomicI32,
         exit_status: AtomicU32,
+        /// Identity of this task-table slot, read and advanced under TABLES.
+        generation: AtomicU64,
+        exited: Condvar,
         service_slot: AtomicU32,
         /// one order batch or one release's maps at a time
         lock: Mutex<Placed>,
@@ -554,6 +575,8 @@ mod machine {
                 killing: AtomicBool::new(false),
                 pid: AtomicI32::new(0),
                 exit_status: AtomicU32::new(0),
+                generation: AtomicU64::new(0),
+                exited: Condvar::new(),
                 service_slot: AtomicU32::new(0),
                 lock: Mutex::new(Placed { vcpu: 0, epoch: 0, mask: 0 }),
                 qlock: Mutex::new(Queue { pending: [ZERO_OP; PENDING_MAX], nunmaps: 0 }),
@@ -958,6 +981,7 @@ mod machine {
                     if t.zombie.load(Relaxed) {
                         task_release(&mut tb, t);
                     }
+                    t.exited.notify_all();
                 }
             }
         }
@@ -1934,6 +1958,7 @@ mod machine {
             return Err(if tb.reply_ready { tb.reply_pid as i64 } else { neg(libc::ETIMEDOUT) });
         }
         t.pid.store(tb.reply_pid, Relaxed);
+        t.generation.fetch_add(1, Relaxed);
         t.used.store(true, Release);
         tb.counts.made += 1;
         tb.counts.live += 1;
@@ -1958,49 +1983,55 @@ mod machine {
     }
 
     pub fn destroy(handle: u64) -> i64 {
+        let mut tb = tables();
         let Some(t) = task_of(handle) else { return neg(libc::ESRCH) };
-        // One read of the pid for every use below (kill_task: never 0 or below).
         let pid = t.pid();
         if pid <= 0 {
             loge!("tasks: destroy of handle {} with no process (pid {}): nothing killed", handle, pid);
             return neg(libc::ESRCH);
         }
-        {
-            let mut tb = tables();
-            t.killing.store(true, Relaxed);
+        let generation = t.generation.load(Relaxed);
+        let same_task = || same_task_generation(t.used.load(Relaxed), t.generation.load(Relaxed), generation);
+        // One destroy sends the kill and owns cleanup. An overlapping destroy can wait for
+        // the same factory report but cannot reap or signal a replacement in this slot.
+        let owner = !t.killing.swap(true, Relaxed);
+        if owner {
             tb.counts.ended += 1;
         }
         if !t.dead() {
-            send(SOCK.load(Relaxed), &Message { kind: M_KILL, pid, slot: 0, status: 0 });
-            // At once; the factory's report (the reader marks it dead) is what is waited for.
-            kill_task(pid, |p| {
-                // SAFETY: a signal to the task's process (p > 0).
-                unsafe { libc::kill(p, libc::SIGKILL) };
-            });
-            // By the clock: a sleep returns early whenever a signal arrives, and the vCPU threads get them all the time.
-            let began = Instant::now();
-            while !t.dead() && began.elapsed() < Duration::from_secs(20) {
-                std::thread::sleep(Duration::from_millis(2));
+            let began;
+            if owner {
+                drop(tb);
+                send(SOCK.load(Relaxed), &Message { kind: M_KILL, pid, slot: 0, status: 0 });
+                // At once; only the factory's report permits reusing the task's pages.
+                kill_task(pid, |p| {
+                    // SAFETY: a signal to the task's process (p > 0).
+                    unsafe { libc::kill(p, libc::SIGKILL) };
+                });
+                began = Instant::now();
+                tb = tables();
+            } else {
+                began = Instant::now();
             }
-            // A lasting line for a slow death (fix-widget-kill-loop): the vCPU waits here, and iOS's own exit
-            // watchdogs (WidgetKit's "Extension process termination watchdogged pid (N) after Ns" gives an extension
-            // 5 s) count it.
+            tb = wait_for_exit(&t.exited, tb, began + Duration::from_secs(20), |_| same_task() && !t.dead());
+            // Preserve the slow-death diagnostic: iOS's own watchdogs count this vCPU's wait too.
             let waited_ms = began.elapsed().as_millis();
-            if waited_ms >= 250 {
+            if owner && waited_ms >= 250 {
                 logi!(
                     "tasks: pid {} took {} ms to die (the kill to the factory's report; its vCPU waited)",
-                    t.pid(),
+                    pid,
                     waited_ms
                 );
             }
         }
-        let mut tb = tables();
-        if t.dead() {
-            task_release(&mut tb, t);
-        } else {
-            // Never seen so far. The slots stay taken until the factory reports the exit (reader_main).
-            loge!("tasks: pid {} did not die in 20 s: its slots are kept until it does", t.pid());
-            t.zombie.store(true, Relaxed);
+        if owner && same_task() {
+            if t.dead() {
+                task_release(&mut tb, t);
+            } else {
+                // The slots stay taken until the factory reports the exit (reader_main).
+                loge!("tasks: pid {} did not die in 20 s: its slots are kept until it does", pid);
+                t.zombie.store(true, Relaxed);
+            }
         }
         0
     }
@@ -2851,6 +2882,87 @@ mod machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod exit_wait {
+        use super::*;
+        use std::sync::{mpsc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        #[derive(Default)]
+        struct Slot {
+            used: bool,
+            generation: u64,
+            dead: bool,
+        }
+
+        impl Slot {
+            fn live(&self, expected: u64) -> bool {
+                same_task_generation(self.used, self.generation, expected) && !self.dead
+            }
+        }
+
+        #[test]
+        fn exit_report_before_wait_is_not_lost() {
+            let slot = Mutex::new(Slot { used: true, generation: 1, dead: true });
+            let event = Condvar::new();
+            // The reader reported death before the destroyer could acquire the table.
+            event.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let held = wait_for_exit(&event, slot.lock().unwrap(), deadline, |s| s.live(1));
+            assert!(held.dead && held.used);
+            assert!(Instant::now() < deadline, "a report before the wait must not time out");
+        }
+
+        #[test]
+        fn wait_releases_table_and_wakes_both_overlapping_destroyers_on_reuse() {
+            let slot = Mutex::new(Slot { used: true, generation: 1, dead: false });
+            let event = Condvar::new();
+            std::thread::scope(|scope| {
+                let (ready, waiting) = mpsc::channel();
+                let mut waiters = Vec::new();
+                for _ in 0..2 {
+                    let ready = ready.clone();
+                    let (slot, event) = (&slot, &event);
+                    waiters.push(scope.spawn(move || {
+                        let mut ready = Some(ready);
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        let held = wait_for_exit(event, slot.lock().unwrap(), deadline, |s| {
+                            if let Some(ready) = ready.take() {
+                                ready.send(()).unwrap();
+                            }
+                            s.live(1)
+                        });
+                        assert!(Instant::now() < deadline, "the report should wake this waiter");
+                        assert!(!same_task_generation(held.used, held.generation, 1));
+                        assert!(held.live(2), "a stale destroy must not reap the replacement");
+                    }));
+                }
+                for _ in 0..2 {
+                    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                // Each waiter first checked generation 1 alive under this mutex. Simulate
+                // exit and a reused table slot before either waiter reacquires it.
+                {
+                    let mut held = slot.lock().unwrap();
+                    *held = Slot { used: true, generation: 2, dead: false };
+                    event.notify_all();
+                }
+                for waiter in waiters {
+                    waiter.join().unwrap();
+                }
+            });
+        }
+
+        #[test]
+        fn timeout_leaves_live_slot_for_reader_to_reap() {
+            let slot = Mutex::new(Slot { used: true, generation: 1, dead: false });
+            let event = Condvar::new();
+            let deadline = Instant::now() + Duration::from_millis(20);
+            let held = wait_for_exit(&event, slot.lock().unwrap(), deadline, |s| s.live(1));
+            assert!(Instant::now() >= deadline);
+            assert!(held.live(1));
+        }
+    }
 
     /// A small interpreter for the classic BPF the filter uses: loads of seccomp_data words, jumps, returns.
     fn bpf_run(f: &[XsFilterInsn], nr: u32, ip: u64, args: &[u64; 6], arch: u32) -> u32 {

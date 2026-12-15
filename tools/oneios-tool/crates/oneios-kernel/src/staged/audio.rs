@@ -289,7 +289,10 @@ pub const AUDIO: &[(&str, &str)] = &[
     (concat!("    case 2:                                                // SetControlValue: no controls are published\n",
              "        return kIOReturnBadArgument;\n"),
      concat!("    case 2: {                                              // SetControlValue: the speaker's volume (OneiOS)\n",
-             "        if (!device->speakerEngine() || a->scalarInputCount < 2 || a->scalarInput[0] != OneiosVolumeID) return kIOReturnBadArgument;\n",
+             "        if (!device->speakerEngine() || a->scalarInputCount < 2 || a->scalarInput[0] != OneiosVolumeID) {\n",
+             "            droidvm_audio_bad_selectors = droidvm_audio_bad_selectors + 1;   // OneiOS (fix-audio-volume-set): refused, and COUNTED\n",
+             "            return kIOReturnBadArgument;\n",
+             "        }\n",
              "        const uint32_t v = device->oneiosSetVolume(a->scalarInput[1], this);\n",
              "        if (a->scalarOutputCount >= 1) { a->scalarOutput[0] = v; a->scalarOutputCount = 1; }\n",
              "        return kIOReturnSuccess;\n",
@@ -678,10 +681,19 @@ pub const AUDIO: &[(&str, &str)] = &[
              "            return kIOReturnSuccess;\n",
              "        }\n")),
     ("    case 6: case 12:                                       // SetStreamActive, SetClientDescription\n",
-     concat!("    case 8: {                                              // SetMultiControlValue: the Mic's data sources (OneiOS)\n",
+     concat!("    case 8: {                                              // SetMultiControlValue: the speaker's volume or the Mic's data sources (OneiOS)\n",
              "        const uint32_t *in = static_cast<const uint32_t *>(a->structureInput);\n",
-             "        if (!device->isInput || !in || a->structureInputSize < 4 || a->structureInputSize % 4 || in[0] != OneiosMicSourceID)\n",
-             "            return kIOReturnBadArgument;\n",
+             "        if (!in || a->structureInputSize < 4 || a->structureInputSize % 4) return kIOReturnBadArgument;\n",
+             "        if (!device->isInput) {   // OneiOS (fix-audio-volume-set): the Speaker's volume in the list form too\n",
+             "            if (!device->speakerEngine() || in[0] != OneiosVolumeID || a->structureInputSize < 8) return kIOReturnBadArgument;\n",
+             "            const uint32_t v = device->oneiosSetVolume(in[1], this);\n",
+             "            if (a->structureOutput && a->structureOutputSize >= sizeof(uint32_t)) {\n",
+             "                static_cast<uint32_t *>(a->structureOutput)[0] = v;\n",
+             "                a->structureOutputSize = 4;\n",
+             "            }\n",
+             "            return kIOReturnSuccess;\n",
+             "        }\n",
+             "        if (in[0] != OneiosMicSourceID) return kIOReturnBadArgument;\n",
              "        const uint32_t n = device->oneiosSetMicSources(in + 1, a->structureInputSize / 4 - 1, this);\n",
              "        if (uint32_t *out = static_cast<uint32_t *>(a->structureOutput)) {\n",
              "            const uint32_t room = a->structureOutputSize / 4, k = n < room ? n : room;\n",
@@ -855,6 +867,39 @@ mod tests {
         ));
         assert!(staged.contains("uint32_t oneiosGain(uint32_t v) { return v <= oneios_speaker_zero_step ? 0 : (oneios_audio_curve ? oneios_volume_gain_sheng[v] : oneios_volume_gain[v]); }"));
         assert!(staged.contains("oneios_speaker_gain == 0 ? \"silent, -\" : down ? \"-\" : \"\""));
+    }
+
+    /// fix-audio-volume-set (2026-12-12): the SM-S948B / 24B156 session had no `DroidVMAudio: speaker volume` line at
+    /// all while the S24 Ultra's log has one at every change, so iOS's `vlme` writes never reached oneiosSetVolume there.
+    /// Our handler took the volume in one call form only (SetControlValue: control ID and value in scalarInput) and
+    /// refused every other silently, while the Mic's 'dsrc' already took two; now the Speaker's volume takes both, and a
+    /// refusal is counted (`droidvm_audio_bad_selectors`, which OneiOSAudio.c's 30 s line prints as `selectors
+    /// (N refused, last S)`), so the next boot names the selector that came instead of leaving a blank.
+    #[test]
+    fn the_speakers_volume_takes_both_call_forms_and_a_refusal_is_counted() {
+        let synthetic = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kernelgen/golden/synthetic/audio.in"),
+        )
+        .unwrap();
+        let staged = crate::build_oneios_audio::staged_text(synthetic).unwrap();
+        for needle in [
+            // the single-value form (the one 24A446's HAL uses): control ID and value in scalarInput, the value out
+            "const uint32_t v = device->oneiosSetVolume(a->scalarInput[1], this);",
+            // its refusal is counted, not silent
+            "droidvm_audio_bad_selectors = droidvm_audio_bad_selectors + 1;   // OneiOS (fix-audio-volume-set): refused, and COUNTED",
+            // the list form (SetMultiControlValue): control ID and value in structureInput, both words present
+            "if (!device->isInput) {   // OneiOS (fix-audio-volume-set): the Speaker's volume in the list form too",
+            "const uint32_t v = device->oneiosSetVolume(in[1], this);",
+            "in[0] != OneiosVolumeID || a->structureInputSize < 8",
+            // the Mic's data sources keep both of their own paths
+            "if (in[0] != OneiosMicSourceID) return kIOReturnBadArgument;",
+            "const uint32_t n = device->oneiosSetMicSources(in + 1, a->structureInputSize / 4 - 1, this);",
+        ] {
+            assert!(staged.contains(needle), "missing staged volume-set fragment: {needle}");
+        }
+        // The gain still lands on the only path to the transport, once, and after it nothing else touches the samples.
+        assert_eq!(staged.matches("oneiosVolume(at, PeriodFrames * ch);").count(), 1);
+        assert_eq!(staged.matches("droidvm_snd_play(at, PeriodFrames);").count(), 1);
     }
 
     #[test]

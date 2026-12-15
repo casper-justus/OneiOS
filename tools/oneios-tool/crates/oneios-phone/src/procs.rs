@@ -14,6 +14,9 @@
 //! No smaps or smaps_rollup: that read walks a process's page tables under its mmap lock, which would stall the iOS
 //! tasks' maps and unmaps in a session. The cost on the phone is three `ps`, one `cat`, one `grep` and one `getprop`.
 
+//! --threads PID uses a separate two-sample top read. Optional --sample uses
+//! a short-lived private simpleperf file for that native guest only.
+
 use crate::adb::{Adb, STAGE};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -93,6 +96,8 @@ pub struct Proc {
     pub comm: String,
     pub kernel: bool,
     pub threads: u64,
+    /// Kernel start ticks disambiguate a PID reused between snapshots.
+    pub start_ticks: Option<u64>,
     /// utime + stime + cutime + cstime at each snapshot: the process and the children it waited for
     pub ticks: [Option<u64>; 2],
     pub uid: Option<u32>,
@@ -197,6 +202,11 @@ pub fn parse(out: &str) -> Capture {
                     }
                 } else if let Some((pid, comm, rest)) = parse_stat(line) {
                     let p = c.procs.entry(pid).or_default();
+                    let start = rest[19].parse::<u64>().ok();
+                    if snap == 1 && (start.is_none() || p.start_ticks != start) {
+                        p.ticks[0] = None;
+                    }
+                    p.start_ticks = start;
                     p.pid = pid;
                     p.comm = comm;
                     p.ppid = rest[1].parse().unwrap_or(0);
@@ -715,6 +725,59 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
     text
 }
 
+fn thread_script(pid: std::num::NonZeroU32, seconds: u64, top: usize, sample: bool) -> Result<String> {
+    if !(1..=if sample { 10 } else { 600 }).contains(&seconds) || top > 512 {
+        bail!("choose 1–600 seconds (1–10 for --sample) and at most 512 threads");
+    }
+    let mut script = format!(
+        r#"set -e
+p={pid}
+birth() {{
+    IFS= read -r entry < /proc/$p/stat || return 1
+    set -- ${{entry##*) }}
+    [ -n "${{20}}" ] && echo "${{20}}"
+}}
+start=$(birth)
+"#
+    );
+    if sample {
+        script += &format!(
+            r#"[ /proc/$p/exe -ef {STAGE}/runtime/bin/ikernel ] || exit 2
+umask 077
+d=$(mktemp -d {STAGE}/thread-sample.XXXXXXXX)
+trap 'rm -f "$d/cpu.data"; rmdir "$d"' EXIT
+simpleperf record -e cpu-clock:u -p "$p" --call-graph fp -f 99 --duration {seconds} -o "$d/cpu.data"
+simpleperf report -g --max-stack 16 --percent-limit 0.8 --sort dso,symbol -i "$d/cpu.data"
+"#
+        );
+    } else {
+        let limit = if top == 0 { 24 } else { top };
+        script += &format!("top -b -H -p \"$p\" -o TID,PID,%CPU,S,NAME -s 3 -m {limit} -d {seconds} -n 2\n");
+    }
+    script += "[ \"$(birth)\" = \"$start\" ]\n";
+    Ok(script)
+}
+
+fn interval_table(out: &str) -> Result<&str> {
+    let mut headers =
+        out.match_indices("TID ").filter(|(idx, _)| out[..*idx].rsplit('\n').next().unwrap_or("").trim().is_empty());
+    let _ = headers.next().context("missing initial top sample")?;
+    let (start, _) = headers.next().context("missing interval top sample")?;
+    let table = &out[start..];
+    if table.lines().nth(1).is_none_or(|s| s.trim().is_empty()) {
+        bail!("no live threads in the interval");
+    }
+    Ok(table)
+}
+
+pub fn threads(adb: &Adb, pid: std::num::NonZeroU32, seconds: u64, top: usize, sample: bool) -> Result<()> {
+    let script = thread_script(pid, seconds, top, sample)?;
+    adb.need_root()?;
+    let report = adb.root_ok(&script, "sampling busy threads, check PID and guest lifetime")?;
+    print!("{}", if sample { &report } else { interval_table(&report)? });
+    Ok(())
+}
+
 /// `phone procs`.
 pub fn procs(adb: Option<&Adb>, o: &Options) -> Result<()> {
     let out = match (&o.from, adb) {
@@ -741,6 +804,33 @@ pub fn procs(adb: Option<&Adb>, o: &Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pids_are_matched_by_birth_not_thread_count_or_name() {
+        let first = stat(143, "sh )", 3, 0, 110, 0, 1);
+        let later = stat(143, "sh )", 3, 0, 7, 0, 1).replace(" 100 123456", " 103 123456");
+        let data = parse(&format!("@snap 1\n{first}@snap 2\n{later}@end\n"));
+        assert_eq!(data.procs[&143].ticks, [None, Some(7)]);
+        let same = parse(&format!("@snap 1\n{first}@snap 2\n{first}@end\n"));
+        assert_eq!(same.procs[&143].ticks, [Some(110), Some(110)]);
+    }
+
+    #[test]
+    fn thread_interval_requires_two_samples_and_one_lifetime() {
+        let pid = std::num::NonZeroU32::new(143).unwrap();
+        let script = thread_script(pid, 2, 3, false).unwrap();
+        assert!(script.contains("-m 3 -d 2 -n 2"));
+        assert!(script.contains("entry##*) ") && script.contains("start=$(birth)"));
+        assert!(!script.contains("simpleperf"));
+        let sample = thread_script(pid, 1, 0, true).unwrap();
+        assert!(sample.contains("-ef ") && sample.contains("umask 077") && sample.contains("trap 'rm"));
+        assert!(thread_script(pid, 11, 0, true).is_err());
+        assert!(thread_script(pid, 0, 3, false).is_err());
+        let first = "top\n TID   PID[%CPU]S NAME\n 1 1 100 S main\n";
+        assert!(interval_table(first).is_err());
+        let second = "TID   PID[%CPU]S NAME\n 1 1 5 S main\n";
+        assert_eq!(interval_table(&format!("{first}\n {second}")).unwrap(), second);
+    }
 
     #[test]
     fn the_script_reads_named_files_only() {

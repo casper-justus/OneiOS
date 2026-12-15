@@ -197,7 +197,7 @@ fn wonder_vendor_data() {
             amsdu: true,
             ampdu: false,
             ch_hopping: true,
-            tx_status: true,
+            hbs_support: true,
             nss: 2,
             rate_adaptation: false,
         })

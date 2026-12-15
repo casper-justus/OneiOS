@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 09:34:29 +0530
+Subject: [PATCH] OneiOS: tell XR10 formats only to poster extensions, as the
+ hosted frontend
+
+backboardd on the ikernel runtime (Galaxy S24 Ultra, Adreno 750, iOS 27.2.1 24B156, Boot #5) chose
+two-plane XR10 render targets, then ended at 'Metal failed to build render pipeline':
+metal2vulkan refused fixed_frag_lph_cph with Translation-Format-TwoPlaneBlend at colour attachment 0.
+
+The bundle left supportsExtendedXR10Formats to the IOGPU base, which answers it from
+supportsFamily:Apple3 (-[_MTLDeviceFeatureQueries familySupportsExtendedXR10Formats] in the
+24B156 dyld cache), and the device answers Apple3 YES. On Turnip, which has
+VK_EXT_attachment_feedback_loop_layout, metal2vulkan never builds the own-inputs variant
+(render.rs: input_attachments = inputs && !feedback_loop), so plan_shader_blend has no input
+attachment to blend an uncovered two-plane blend through.
+
+OneiOS's hosted frontend, shipping on the same phone, answers this query NO to every process
+but poster extensions (NativeBridgeMetalFrontend.mm, installAnswers: a name holding 'Poster',
+PosterBoard excepted), since the display scans out 8-bit AB24 only. The device now answers the
+same: YES (the host's flag) for a poster extension, NO for backboardd and everyone else.
+tests/protocol_members.txt lists the member as implemented.
+---
+ guest/bundle/src/RgfxMetalDevice.mm     | 19 +++++++++++++++++++
+ guest/bundle/tests/protocol_members.txt |  2 +-
+ 2 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+index dbd520b..272c586 100644
+--- a/guest/bundle/src/RgfxMetalDevice.mm
++++ b/guest/bundle/src/RgfxMetalDevice.mm
+@@ -31,6 +31,7 @@
+ #include <mach/mach_vm.h>
+ #include <memory>
+ #include <mutex>
++#include <stdlib.h>
+ #include <time.h>
+ #include <vector>
+ 
+@@ -2240,6 +2241,24 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
+ 	return _caps.valid() && _caps.supportsPrimitiveType(static_cast<uint32_t>(primitiveType));
+ }
+ 
++// Extended-range 10-bit formats (XR10, `RGB10A8_2P_XR10` and its sRGB form) are told only to a
++// poster extension (a process whose name holds "Poster", PosterBoard excepted), as OneiOS's
++// hosted frontend answers on the same phones (NativeBridgeMetalFrontend.mm, installAnswers): the
++// display scans out 8-bit AB24 only. The IOGPU base answers it from supportsFamily:Apple3
++// (-[_MTLDeviceFeatureQueries familySupportsExtendedXR10Formats], iOS 27.2.1), which the device
++// answers YES, so backboardd chose two-plane XR10 targets whose uncovered blends rt cannot lower
++// where the device has VK_EXT_attachment_feedback_loop_layout (Turnip): `fixed_frag_lph_cph`
++// refused with TwoPlaneBlend, and QuartzCore ended backboardd (ikernel Boot #5). A poster keeps
++// it for its own surfaces, which backboardd samples.
++- (BOOL)supportsExtendedXR10Formats
++{
++	static const bool poster = [] {
++		const char *name = getprogname();
++		return name != nullptr && strstr(name, "Poster") != nullptr && strcmp(name, "PosterBoard") != 0;
++	}();
++	return poster && _caps.valid() && _caps.flag(kRgfxFlagSupportsExtendedXR10Formats);
++}
++
+ // --- MTLDeviceSPI feature queries ----------------------------------------------------------
+ // The IOGPU base answers each `supports*` query of MTLDeviceSPI from the IOGPU device info, which
+ // the kext gives all zero, so it answered NO to every one where the M3 Max, the AMD 5300M and the
+diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+index 26015f6..2d7370a 100644
+--- a/guest/bundle/tests/protocol_members.txt
++++ b/guest/bundle/tests/protocol_members.txt
+@@ -851,7 +851,7 @@ supportsExplicitVisibilityGroups base %base-spi
+ supportsExtendedIndirectRenderCommand base %base-spi
+ supportsExtendedSamplerLODBiasRange base %base-spi
+ supportsExtendedVertexFormats gap %spi-unverified
+-supportsExtendedXR10Formats base %base-spi
++supportsExtendedXR10Formats implemented
+ supportsExtendedYUVFormats base %base-spi
+ supportsFP32TessFactors base %base-spi
+ supportsFP8 base %base-spi
+-- 
+2.56.1
+

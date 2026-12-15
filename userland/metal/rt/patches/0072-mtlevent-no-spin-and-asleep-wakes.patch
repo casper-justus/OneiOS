@@ -1,0 +1,863 @@
+# OneiOS rt patch 0072: eliminate MTLEvent / listener-less MTLSharedEvent vkWaitSemaphores(ANY)
+# spin-polls and gate worker condvar wakes on asleep state.
+#
+# 1. Event watching (`event.rs`, `submit.rs`, `complete.rs`):
+#    - Track `shared: bool` on `EventInner` and `waiters: usize` on `EventState`, with
+#      `EventState::has_host_interest()` (`!listeners.is_empty() || waiters > 0`).
+#    - In `submit::stage()`, plain `MTLEvent`s never push to `pending` or enter `DoneState::watched`,
+#      and `MTLSharedEvent`s only enter `watched` when `has_host_interest()` is true. This keeps
+#      `complete::rounds()` on the `fenced = true` single-semaphore wait path instead of falling back
+#      to `vkWaitSemaphores(VK_SEMAPHORE_WAIT_ANY_BIT)` busy-polling.
+#    - When `notify_listener` or `wait_until_signaled_value` registers interest while GPU signals are
+#      already pending, enroll the event via `Done::watch()` (and handle already-lost devices cleanly).
+#    - Drop events from `watched` in `EventInner::observe()` as soon as `pending` empties OR
+#      `!has_host_interest()`.
+# 2. Asleep-gated wakes (`reaper.rs`, `submit.rs`, `complete.rs`, `command.rs`):
+#    - Track `asleep: bool` under `Reaper::state` and `WorkState`, setting it immediately before
+#      `condvar.wait*()` and clearing it on wakeup. Only call `notify_one()` (after dropping the
+#      mutex) when `asleep` was true, eliminating redundant `psynch_cvsignal` syscalls while workers
+#      are already awake draining.
+#    - In `Done::wake()`, only notify `fence_changed` for the lane that actually received new work
+#      (or both on `end_all`/`stop`/`lose`, and never on `fire`/`watch`/fence-waiter callbacks), and
+#      clear `fence_idle[lane]` immediately upon waking from `fence_changed.wait()`.
+# 3. Unit tests:
+#    - `event::tests::plain_mtlevent_never_enters_watched`
+#    - `event::tests::listenerless_shared_event_does_not_enter_watched_until_interest_exists`
+#    - `reaper::tests::asleep_gated_reaper_delivers_every_job_without_lost_wakes`
+#    - `event::tests::unwatched_shared_event_keeps_a_bounded_backlog`
+# 4. A shared event with no host listener or waiter is never watched, so nothing popped its pending
+#    values: one a frame for good (a leak, audit 2026-12-12). `record_gpu_signal` keeps the newest
+#    `UNWATCHED_PENDING` (64) of an unwatched event; one watched keeps them all, as before.
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -833,8 +833,7 @@
+         } else {
+             // One ended while enqueued retires behind its queue's work held or in flight.
+             work.commit(&self.inner, pending, ended);
+-            drop(work);
+-            core.work.wake();
++            core.work.wake_locked(work);
+         }
+         drop(core);
+         drop(last);
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -118,6 +118,17 @@
+     waits_for: Vec<u64>,
+ }
+ 
++/// Which fence-waiter threads a state change in [`Done`] may unblock.
++#[derive(Clone, Copy)]
++enum FenceWake {
++    /// None: `state.flight`, `state.lost`, and `state.fence_stop` did not change.
++    None,
++    /// Only the lane (`false`: first, `true`: fast) that received new work in flight.
++    Lane(bool),
++    /// Both lanes (loss, stop, or `end_all`).
++    All,
++}
++
+ /// Where the completion thread waits.
+ #[derive(Clone, Copy)]
+ enum Waiting {
+@@ -453,10 +464,21 @@
+     /// Wakes the completion thread where it waits. With `flight_only` (the change is only more
+     /// work in flight, on a lane whose semaphore the thread's wait on the GPU covers), a thread
+     /// that waits on the GPU is left to wait.
+-    fn wake(&self, state: &mut DoneState, device: &ash::Device, flight_only: bool) {
++    fn wake(
++        &self,
++        state: &mut DoneState,
++        device: &ash::Device,
++        flight_only: bool,
++        fence: FenceWake,
++    ) {
+         // rt 0054: more in flight, a loss or a stop is the fence-waiter thread's to see too
+-        // (rt 0068: each lane's).
+-        if state.fence_idle != [false; 2] {
++        // (rt 0068: each lane's). Only notify when a matching fence-waiter thread is asleep.
++        let wake_fence = match fence {
++            FenceWake::None => false,
++            FenceWake::Lane(fast) => state.fence_idle[usize::from(fast)],
++            FenceWake::All => state.fence_idle != [false; 2],
++        };
++        if wake_fence {
+             state.fence_idle = [false; 2];
+             self.fence_changed.notify_all();
+         }
+@@ -552,7 +574,7 @@
+             );
+         }
+         state.watched.extend(watch);
+-        self.wake(&mut state, &core.device, flight_only);
++        self.wake(&mut state, &core.device, flight_only, FenceWake::Lane(fast));
+     }
+ 
+     /// Command buffers that retire with no submission of their own, each with its error where
+@@ -594,14 +616,27 @@
+                 state.flight.insert(at, retiree);
+             }
+         }
+-        self.wake(&mut state, &core.device, false);
++        self.wake(&mut state, &core.device, false, FenceWake::All);
+     }
+ 
+     /// A host value of `event` may reach some of its listeners.
+     pub(crate) fn fire(&self, core: &Core, event: Arc<EventInner>) {
+         let mut state = self.lock();
+         state.fire.push(event);
+-        self.wake(&mut state, &core.device, false);
++        self.wake(&mut state, &core.device, false, FenceWake::None);
++    }
++
++    /// Enrolls a shared event with pending GPU signals into the completion thread's watch list
++    /// when a listener or host waiter registers interest after the signal was already submitted.
++    pub(crate) fn watch(&self, core: &Core, event: Arc<EventInner>) {
++        let mut state = self.lock();
++        if state.lost {
++            drop(state);
++            event.lose();
++            return;
++        }
++        state.watched.push(event);
++        self.wake(&mut state, &core.device, false, FenceWake::None);
+     }
+ 
+     /// Tells the completion thread to end once nothing is in flight. The submit thread tells it
+@@ -612,7 +647,7 @@
+     pub(crate) fn stop(&self, core: &Core) {
+         let mut state = self.lock();
+         state.stop = true;
+-        self.wake(&mut state, &core.device, false);
++        self.wake(&mut state, &core.device, false, FenceWake::All);
+     }
+ }
+ 
+@@ -623,7 +658,8 @@
+     core.work.lose(loss);
+     let mut state = core.done.lock();
+     state.lost = true;
+-    core.done.wake(&mut state, &core.device, false);
++    core.done
++        .wake(&mut state, &core.device, false, FenceWake::All);
+ }
+ 
+ impl Retiree {
+@@ -846,6 +882,7 @@
+                 .fence_changed
+                 .wait(state)
+                 .unwrap_or_else(PoisonError::into_inner);
++            state.fence_idle[lane] = false;
+             continue;
+         };
+         drop(state);
+@@ -871,18 +908,19 @@
+             Ok(()) => {
+                 seen = value;
+                 core.counters.count(Metric::FenceWaitsReached);
+-                done.wake(&mut state, device, false);
++                done.wake(&mut state, device, false, FenceWake::None);
+             }
+             Err(vk::Result::TIMEOUT) => {}
+             // A loss: the completion thread's own wait reports it, and it marks the state lost.
+             Err(_) => {
+-                done.wake(&mut state, device, false);
++                done.wake(&mut state, device, false, FenceWake::None);
+                 if !state.lost && !state.fence_stop {
+                     state.fence_idle[lane] = true;
+                     state = done
+                         .fence_changed
+                         .wait(state)
+                         .unwrap_or_else(PoisonError::into_inner);
++                    state.fence_idle[lane] = false;
+                 }
+             }
+         }
+--- a/crates/metal2vulkan-runtime/src/event.rs
++++ b/crates/metal2vulkan-runtime/src/event.rs
+@@ -38,6 +38,9 @@
+ /// The event itself: what command buffers and the completion thread hold.
+ pub(crate) struct EventInner {
+     pub(crate) semaphore: vk::Semaphore,
++    /// `true` for `MTLSharedEvent`, `false` for plain `MTLEvent` (which never has host listeners
++    /// or waiters and never enters the completion thread's watch list).
++    pub(crate) shared: bool,
+     core: Arc<Core>,
+     pub(crate) state: Mutex<EventState>,
+     /// Signalled whenever the value the host sees rises, and at a loss.
+@@ -59,24 +62,72 @@
+     observed: u64,
+     /// Values of submitted signals the completion thread has not yet seen, lowest first.
+     pub(crate) pending: VecDeque<u64>,
+-    /// In the completion thread's watch list: while signals are pending.
++    /// In the completion thread's watch list: while signals are pending and host interest exists.
+     pub(crate) watched: bool,
++    /// Active host threads blocked in [`SharedEvent::wait_until_signaled_value`].
++    waiters: usize,
+     listeners: Vec<(u64, Listener)>,
+     /// The device was lost while signals were pending: they never come.
+     lost: bool,
+ }
+ 
++impl EventState {
++    /// Whether any host listener or host waiter is currently interested in GPU signals on this
++    /// event. Plain `MTLEvent`s never have listeners or host waiters, so they never enter the
++    /// completion thread's watch list.
++    pub(crate) fn has_host_interest(&self) -> bool {
++        !self.listeners.is_empty() || self.waiters > 0
++    }
++
++    /// Records a newly submitted GPU signal of `value` if it rises above `submitted.max(floor)`.
++    /// Returns `(submitted_new, should_watch)`: `should_watch` is true only for a shared event
++    /// with active host interest that is not yet in the completion thread's watch list.
++    pub(crate) fn record_gpu_signal(&mut self, shared: bool, value: u64) -> (bool, bool) {
++        if value <= self.submitted.max(self.floor) {
++            return (false, false);
++        }
++        self.submitted = value;
++        if !shared {
++            return (true, false);
++        }
++        self.pending.push_back(value);
++        if !self.watched && self.has_host_interest() {
++            self.watched = true;
++            return (true, true);
++        }
++        // OneiOS: a shared event nobody on the host listens to or waits on is never watched, so
++        // nothing pops its pending values: one a frame for an IOSurface's or a cross-process
++        // event. Only the newest [`UNWATCHED_PENDING`] are kept; a listener or wait that comes
++        // later still enrolls (the front is then a value at or below the newest submitted one, and
++        // the completion thread reads the semaphore's counter whole at each of its wakes).
++        if !self.watched {
++            while self.pending.len() > UNWATCHED_PENDING {
++                self.pending.pop_front();
++            }
++        }
++        (true, false)
++    }
++}
++
++/// The most pending values an unwatched shared event keeps (rt patch 0072).
++pub(crate) const UNWATCHED_PENDING: usize = 64;
++
+ impl Device {
+     /// `newEvent`.
+     ///
+     /// Err: [`Error::Vulkan`] where the semaphore cannot be made.
+     pub fn new_event(&self) -> Result<Event, Error> {
++        self.new_event_inner(false)
++    }
++
++    fn new_event_inner(&self, shared: bool) -> Result<Event, Error> {
+         let core = self.core();
+         let semaphore = timeline(&core.device)?;
+         core.counters.rise(Gauge::Events);
+         Ok(Event {
+             inner: Arc::new(EventInner {
+                 semaphore,
++                shared,
+                 core: Arc::clone(core),
+                 state: Mutex::new(EventState {
+                     submitted: 0,
+@@ -84,6 +135,7 @@
+                     observed: 0,
+                     pending: VecDeque::new(),
+                     watched: false,
++                    waiters: 0,
+                     listeners: Vec::new(),
+                     lost: false,
+                 }),
+@@ -113,7 +165,7 @@
+     /// Err: [`Error::Vulkan`] where the semaphore cannot be made.
+     pub fn new_shared_event(&self) -> Result<SharedEvent, Error> {
+         Ok(SharedEvent {
+-            event: self.new_event()?,
++            event: self.new_event_inner(true)?,
+         })
+     }
+ }
+@@ -205,6 +257,16 @@
+         let inner = &self.event.inner;
+         let own = crate::device::on_completion_thread(&inner.core);
+         let deadline = Instant::now().checked_add(timeout);
++        struct WaiterGuard<'a>(&'a EventInner, bool);
++        impl Drop for WaiterGuard<'_> {
++            fn drop(&mut self) {
++                if self.1 {
++                    let mut state = lock(&self.0.state);
++                    state.waiters -= 1;
++                }
++            }
++        }
++        let mut guard = WaiterGuard(inner, false);
+         let mut state = lock(&inner.state);
+         loop {
+             match &inner.core.coherence {
+@@ -214,6 +276,10 @@
+                             .reached(Some(value))
+                             .is_ok_and(|reached| reached >= value)
+                     {
++                        if guard.1 {
++                            state.waiters -= 1;
++                            guard.1 = false;
++                        }
+                         return Ok(true);
+                     }
+                 }
+@@ -227,6 +293,10 @@
+                             .map(|reached| reached.max(state.observed)),
+                     };
+                     if let Some(signalled) = met {
++                        if guard.1 {
++                            state.waiters -= 1;
++                            guard.1 = false;
++                        }
+                         drop(state);
+                         inner.seen(coherence, signalled);
+                         return Ok(true);
+@@ -234,20 +304,51 @@
+                 }
+             }
+             if state.lost {
++                if guard.1 {
++                    state.waiters -= 1;
++                    guard.1 = false;
++                }
+                 return Ok(false);
+             }
+             if own {
++                if guard.1 {
++                    state.waiters -= 1;
++                    guard.1 = false;
++                }
+                 return Err(Error::Refused(crate::Refusal::WaitOnOwnThread));
+             }
+-            state = match deadline {
++            let left = match deadline {
++                None => None,
++                Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
++                    Some(left) => Some(left),
++                    None => {
++                        if guard.1 {
++                            state.waiters -= 1;
++                            guard.1 = false;
++                        }
++                        return Ok(false);
++                    }
++                },
++            };
++            if !guard.1 {
++                state.waiters += 1;
++                guard.1 = true;
++            }
++            // Enroll into the completion thread's watch list if GPU signals are still pending so
++            // it observes the signal and wakes `self.changed`.
++            if !state.watched && !state.pending.is_empty() {
++                state.watched = true;
++                drop(state);
++                inner.core.done.watch(&inner.core, Arc::clone(inner));
++                state = lock(&inner.state);
++                continue;
++            }
++            state = match left {
+                 None => inner
+                     .changed
+                     .wait(state)
+                     .unwrap_or_else(PoisonError::into_inner),
+-                Some(deadline) => {
+-                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+-                        return Ok(false);
+-                    };
++                Some(left) => {
+                     inner
+                         .changed
+                         .wait_timeout(state, left)
+@@ -275,13 +376,20 @@
+         if core.closed() {
+             return Err(Error::Quiesced);
+         }
+-        let reached = {
++        let (reached, enroll) = {
+             let mut state = lock(&inner.state);
+             state.listeners.push((value, Box::new(listener)));
+-            value <= state.observed.max(state.floor)
++            let reached = value <= state.observed.max(state.floor);
++            let enroll = !reached && !state.watched && !state.pending.is_empty() && !state.lost;
++            if enroll {
++                state.watched = true;
++            }
++            (reached, enroll)
+         };
+         if reached {
+             core.done.fire(core, Arc::clone(inner));
++        } else if enroll {
++            core.done.watch(core, Arc::clone(inner));
+         }
+         Ok(())
+     }
+@@ -380,7 +488,7 @@
+                 .extract_if(.., |(at, _)| *at <= value)
+                 .map(|(_, listener)| (listener, value)),
+         );
+-        if state.pending.is_empty() {
++        if state.pending.is_empty() || !state.has_host_interest() {
+             state.watched = false;
+         }
+         state.watched
+@@ -399,6 +507,11 @@
+     pub(crate) fn next_pending(&self) -> Option<u64> {
+         lock(&self.state).pending.front().copied()
+     }
++
++    /// The highest value of the semaphore a host wait has already confirmed.
++    pub(crate) fn confirmed_value(&self) -> u64 {
++        self.confirmed.load(Ordering::Relaxed)
++    }
+ }
+ 
+ impl Drop for EventInner {
+@@ -411,3 +524,89 @@
+             .give(Job::Free(Free::Semaphore(self.semaphore)));
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn empty_state() -> EventState {
++        EventState {
++            submitted: 0,
++            floor: 0,
++            observed: 0,
++            pending: VecDeque::new(),
++            watched: false,
++            waiters: 0,
++            listeners: Vec::new(),
++            lost: false,
++        }
++    }
++
++    #[test]
++    fn plain_mtlevent_never_enters_watched() {
++        let mut state = empty_state();
++        assert!(!state.has_host_interest());
++        assert_eq!(state.record_gpu_signal(false, 1), (true, false));
++        assert!(!state.watched);
++        assert!(state.pending.is_empty());
++        assert_eq!(state.submitted, 1);
++        // Non-rising signal is ignored.
++        assert_eq!(state.record_gpu_signal(false, 1), (false, false));
++        assert_eq!(state.record_gpu_signal(false, 5), (true, false));
++        assert!(!state.watched);
++        assert!(state.pending.is_empty());
++        assert_eq!(state.submitted, 5);
++    }
++
++    #[test]
++    fn unwatched_shared_event_keeps_a_bounded_backlog() {
++        let mut state = empty_state();
++        // A frame's signal each, for an hour at 120 Hz, with no host listener or waiter.
++        for value in 1..=432_000u64 {
++            assert_eq!(state.record_gpu_signal(true, value), (true, false));
++        }
++        assert!(!state.watched);
++        assert_eq!(state.pending.len(), UNWATCHED_PENDING);
++        assert_eq!(state.pending.back(), Some(&432_000));
++        assert_eq!(state.pending.front(), Some(&(432_000 - UNWATCHED_PENDING as u64 + 1)));
++        // Interest later: the next signal enrolls it, the backlog still bounded and in order.
++        state.waiters = 1;
++        assert_eq!(state.record_gpu_signal(true, 432_001), (true, true));
++        assert!(state.watched);
++        assert_eq!(state.pending.len(), UNWATCHED_PENDING + 1);
++        // Watched, nothing is dropped: the completion thread pops what it saw.
++        for value in 432_002..432_200u64 {
++            assert_eq!(state.record_gpu_signal(true, value), (true, false));
++        }
++        assert_eq!(state.pending.len(), UNWATCHED_PENDING + 1 + 198);
++    }
++
++    #[test]
++    fn listenerless_shared_event_does_not_enter_watched_until_interest_exists() {
++        let mut state = empty_state();
++        assert_eq!(state.record_gpu_signal(true, 1), (true, false));
++        assert!(!state.watched);
++        assert_eq!(state.pending, VecDeque::from([1]));
++
++        // Register a listener: host interest now exists, so a new signal (or late enrollment)
++        // watches the event.
++        state.listeners.push((2, Box::new(|_| {})));
++        assert!(state.has_host_interest());
++        assert_eq!(state.record_gpu_signal(true, 2), (true, true));
++        assert!(state.watched);
++        assert_eq!(state.pending, VecDeque::from([1, 2]));
++
++        // A further signal while already watched does not double-enroll.
++        assert_eq!(state.record_gpu_signal(true, 3), (true, false));
++        assert!(state.watched);
++
++        // With a host waiter and no listeners, host interest still holds.
++        state.listeners.clear();
++        state.watched = false;
++        assert!(!state.has_host_interest());
++        state.waiters = 1;
++        assert!(state.has_host_interest());
++        assert_eq!(state.record_gpu_signal(true, 4), (true, true));
++        assert!(state.watched);
++    }
++}
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -30,6 +30,9 @@
+ 
+ struct State {
+     jobs: VecDeque<Job>,
++    /// The reaper thread is asleep on [`Reaper::changed`]: only then does a change need
++    /// `notify_one`.
++    asleep: bool,
+     /// The reaper ends once the queue is empty.
+     stop: bool,
+ }
+@@ -111,16 +114,26 @@
+         Reaper {
+             state: Mutex::new(State {
+                 jobs: VecDeque::new(),
++                asleep: false,
+                 stop: false,
+             }),
+             changed: Condvar::new(),
+         }
+     }
+ 
++    fn wake_locked(&self, mut state: std::sync::MutexGuard<'_, State>) {
++        let wake = std::mem::replace(&mut state.asleep, false);
++        drop(state);
++        if wake {
++            self.changed.notify_one();
++        }
++    }
++
+     /// Queues a job. Once the reaper has ended, a free waits for the core's drop.
+     pub(crate) fn give(&self, job: Job) {
+-        lock(&self.state).jobs.push_back(job);
+-        self.changed.notify_one();
++        let mut state = lock(&self.state);
++        state.jobs.push_back(job);
++        self.wake_locked(state);
+     }
+ 
+     /// OneiOS (rt patch 0061): queues `jobs` in their order with one wake of the reaper. Nothing
+@@ -129,21 +142,23 @@
+         if jobs.is_empty() {
+             return;
+         }
+-        lock(&self.state).jobs.extend(jobs);
+-        self.changed.notify_one();
++        let mut state = lock(&self.state);
++        state.jobs.extend(jobs);
++        self.wake_locked(state);
+     }
+ 
+     /// Wakes the reaper: to see when to look at the pipeline cache, after the first creation since
+     /// its last look, or to write a lowering handed to it (`cache::keep_translation`).
+     pub(crate) fn poke(&self) {
+-        let _state = lock(&self.state);
+-        self.changed.notify_one();
++        let state = lock(&self.state);
++        self.wake_locked(state);
+     }
+ 
+     /// Tells the reaper to end once its queue is empty.
+     pub(crate) fn stop(&self) {
+-        lock(&self.state).stop = true;
+-        self.changed.notify_one();
++        let mut state = lock(&self.state);
++        state.stop = true;
++        self.wake_locked(state);
+     }
+ 
+     /// At the core's drop, the reaper having ended: frees what is left. No teardown is left: one
+@@ -355,11 +370,22 @@
+                 // lock, which this thread holds until it waits.
+                 state = match core.caches.look_in(host_time()) {
+                     Some(due) if due.is_zero() => break Next::Look,
+-                    Some(due) => match reaper.changed.wait_timeout(state, due) {
+-                        Ok((state, _)) => state,
+-                        Err(poisoned) => poisoned.into_inner().0,
+-                    },
+-                    None => (reaper.changed.wait(state)).unwrap_or_else(PoisonError::into_inner),
++                    Some(due) => {
++                        state.asleep = true;
++                        let mut state = match reaper.changed.wait_timeout(state, due) {
++                            Ok((state, _)) => state,
++                            Err(poisoned) => poisoned.into_inner().0,
++                        };
++                        state.asleep = false;
++                        state
++                    }
++                    None => {
++                        state.asleep = true;
++                        let mut state =
++                            (reaper.changed.wait(state)).unwrap_or_else(PoisonError::into_inner);
++                        state.asleep = false;
++                        state
++                    }
+                 };
+             }
+         };
+@@ -380,3 +406,68 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::thread;
++    use std::time::Duration;
++
++    #[test]
++    fn asleep_gated_reaper_delivers_every_job_without_lost_wakes() {
++        let reaper = Arc::new(Reaper::new());
++        let received = Arc::new(AtomicUsize::new(0));
++        let consumer_reaper = Arc::clone(&reaper);
++        let consumer_received = Arc::clone(&received);
++        let consumer = thread::spawn(move || {
++            let mut state = lock(&consumer_reaper.state);
++            loop {
++                if let Some(job) = state.jobs.pop_front() {
++                    drop(state);
++                    drop(job);
++                    consumer_received.fetch_add(1, Ordering::Relaxed);
++                    state = lock(&consumer_reaper.state);
++                    continue;
++                }
++                if state.stop {
++                    break;
++                }
++                state.asleep = true;
++                state = consumer_reaper
++                    .changed
++                    .wait(state)
++                    .unwrap_or_else(PoisonError::into_inner);
++                state.asleep = false;
++            }
++        });
++
++        const PRODUCERS: usize = 4;
++        const ITEMS_PER_PRODUCER: usize = 1000;
++        let producers: Vec<_> = (0..PRODUCERS)
++            .map(|p| {
++                let reaper = Arc::clone(&reaper);
++                thread::spawn(move || {
++                    for i in 0..ITEMS_PER_PRODUCER {
++                        reaper.give(Job::Free(Free::Sampler(vk::Sampler::null())));
++                        // Periodically yield/pause so the consumer actually goes to sleep and
++                        // exercises the asleep == true -> notify_one() path as well as the
++                        // asleep == false fast path.
++                        if (i + p) % 128 == 0 {
++                            thread::sleep(Duration::from_micros(50));
++                        }
++                    }
++                })
++            })
++            .collect();
++        for handle in producers {
++            handle.join().expect("producer thread");
++        }
++        reaper.stop();
++        consumer.join().expect("consumer thread");
++        assert_eq!(
++            received.load(Ordering::Relaxed),
++            PRODUCERS * ITEMS_PER_PRODUCER
++        );
++    }
++}
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -336,6 +336,9 @@
+     changes: Changes,
+     /// Something changed that may let a held segment or group go.
+     dirty: bool,
++    /// The submit thread is asleep on [`Work::changed`]: only then does a change need
++    /// `notify_one`.
++    asleep: bool,
+     /// The submit thread is to end: what is held in groups goes, then what is held at waits ends.
+     stop: bool,
+     /// Quiesced or torn down: commits and uploads are refused.
+@@ -780,6 +783,7 @@
+                 region_since: 0,
+                 changes: Changes::default(),
+                 dirty: false,
++                asleep: false,
+                 stop: false,
+                 closed: false,
+                 loss: None,
+@@ -911,17 +915,23 @@
+         )
+     }
+ 
+-    /// Wakes the submit thread after a change [`WorkState`] recorded.
+-    pub(crate) fn wake(&self) {
+-        self.changed.notify_one();
++    /// Wakes the submit thread if it was asleep when `state` recorded the change, dropping `state`
++    /// first so the woken thread does not immediately block on the mutex.
++    pub(crate) fn wake_locked(&self, mut state: MutexGuard<'_, WorkState>) {
++        let wake = std::mem::replace(&mut state.asleep, false);
++        drop(state);
++        if wake {
++            self.changed.notify_one();
++        }
+     }
+ 
+     /// A host value rose: held segments may go.
+     pub(crate) fn poke(&self) {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.pokes.fetch_add(1, Ordering::SeqCst);
+-        self.lock().dirty = true;
+-        self.wake();
++        let mut state = self.lock();
++        state.dirty = true;
++        self.wake_locked(state);
+     }
+ 
+     /// Submissions completed through `reached`, or, with none, a round that fired events or found
+@@ -982,8 +992,7 @@
+             fifo.urgent_through = place;
+         }
+         state.dirty = true;
+-        drop(state);
+-        self.wake();
++        self.wake_locked(state);
+     }
+ 
+     /// Records into the upload of the next commit ([`WorkState::current`]) with `record`, which is
+@@ -1036,8 +1045,7 @@
+                 return Ok(state);
+             }
+             let value = state.flush();
+-            drop(state);
+-            self.wake();
++            self.wake_locked(state);
+             core.counters.count(Metric::UploadWaits);
+             core.done.wait(core, value)?;
+             state = self.lock();
+@@ -1161,8 +1169,7 @@
+         }
+         if half {
+             state.flush();
+-            drop(state);
+-            self.wake();
++            self.wake_locked(state);
+         }
+         Ok(())
+     }
+@@ -1246,8 +1253,7 @@
+                     continue;
+                 }
+             };
+-            drop(state);
+-            self.wake();
++            self.wake_locked(state);
+             core.counters.count(Metric::UploadWaits);
+             core.done.wait(core, value)?;
+             completed = completed.max(value);
+@@ -1421,8 +1427,7 @@
+             upload.met = upload.held.len();
+         }
+         state.flush();
+-        drop(state);
+-        self.wake();
++        self.wake_locked(state);
+         true
+     }
+ 
+@@ -1528,8 +1533,9 @@
+     /// value at which everything recorded into uploads so far has completed and is visible to the
+     /// host, for [`Done::wait`](crate::complete::Done::wait).
+     pub(crate) fn flush(&self) -> u64 {
+-        let value = self.lock().flush();
+-        self.wake();
++        let mut state = self.lock();
++        let value = state.flush();
++        self.wake_locked(state);
+         value
+     }
+ 
+@@ -1560,8 +1566,7 @@
+         match point.load(Ordering::Relaxed) {
+             0 => {
+                 let value = state.flush();
+-                drop(state);
+-                self.wake();
++                self.wake_locked(state);
+                 value
+             }
+             value => value,
+@@ -1590,8 +1595,7 @@
+                 (Some(_), Some(_)) => true,
+             });
+         state.dirty = true;
+-        drop(state);
+-        self.wake();
++        self.wake_locked(state);
+     }
+ 
+     /// Closes the device to commits and uploads, and tells the submit thread to end.
+@@ -1600,8 +1604,8 @@
+         state.closed = true;
+         state.stop = true;
+         state.dirty = true;
+-        self.wake();
+         self.release_spans(&state);
++        self.wake_locked(state);
+     }
+ 
+     /// At a loss: the submit thread ends everything it holds. The first loss's cause is kept, and
+@@ -1614,8 +1618,8 @@
+         }
+         state.loss.get_or_insert(loss);
+         state.dirty = true;
+-        self.wake();
+         self.release_spans(&state);
++        self.wake_locked(state);
+     }
+ 
+     /// The progress value of the last submission.
+@@ -3008,13 +3012,17 @@
+     };
+     for (event, value) in &segment.signals {
+         let mut state = lock(&event.state);
+-        if *value <= state.submitted.max(state.floor) {
++        if event.shared && !state.watched {
++            let confirmed = event.confirmed_value();
++            while state.pending.front().is_some_and(|&v| v <= confirmed) {
++                state.pending.pop_front();
++            }
++        }
++        let (submitted, should_watch) = state.record_gpu_signal(event.shared, *value);
++        if !submitted {
+             continue;
+         }
+-        state.submitted = *value;
+-        state.pending.push_back(*value);
+-        if !state.watched {
+-            state.watched = true;
++        if should_watch {
+             watch.push(Arc::clone(event));
+         }
+         staged.signals.push(
+@@ -3109,10 +3117,12 @@
+             return;
+         }
+         while !state.dirty {
++            state.asleep = true;
+             state = work
+                 .changed
+                 .wait(state)
+                 .unwrap_or_else(PoisonError::into_inner);
++            state.asleep = false;
+         }
+         state.dirty = false;
+     }

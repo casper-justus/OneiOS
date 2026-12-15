@@ -108,8 +108,9 @@ xnuhost's evdev reader. The panel's worker writes:
 |---|---|
 | the bridge opens | (the backlight, only if One UI left 0), `2,0`, `2,1` |
 | a level of 0 (any source), the display on | the backlight's floor only: the IC stays awake |
-| iOS's display off (`Bright::display(false, _)`) | `1,0`, `1,1`, then the backlight's floor; the level is kept |
-| iOS's display on (every time, also a repeat) | the level from before the off (when nothing set another), then `2,0`, `2,1` |
+| iOS's display off (`Bright::display(false, _)` / `DisplayPower::Off`) | `1,0`, `1,1`, then the backlight's floor; the level is kept (DT2W `aot_enable,1` stays armed) |
+| iOS's Always-On Display (`Bright::display_aod` / `DisplayPower::Aod`) | OLED/LTPO panels: dim ceiling (`ONEIOS_AOD_DIM_LEVEL`, default `4096`), touch IC stays awake (or wakes from `Off`); non-OLED LCD panels fall back to `Off` |
+| iOS's display on (every time, also a repeat) | the level from before the off/AOD (when nothing set another), then `2,0`, `2,1` |
 | a power-key press (`Bright::key`) | `2,0`, `2,1`, whatever the IC is believed to be (an off that follows sleeps it again) |
 | the bridge closes (SIGTERM) | One UI's value, `2,0`, `2,1` |
 
@@ -217,3 +218,18 @@ Turn One UI's adaptive brightness off for the `levels` test, or system_server ma
 - That the node is writable in the session's namespace and for xnuhost's SELinux context.
 - Whether the squared curve feels right against iOS's slider, and the fades look smooth at 16 ms steps.
 - That nothing else writes the node while system_server is gone (the composer, a vendor service).
+
+The native brightness socket uses `Bright::set_native` on the panel worker.
+While an AOD-capable panel is on, nonzero instantaneous linear targets share
+an 8 ms deadline from the first request. Later requests replace the target
+without extending that deadline. Zero, fades, power transitions and output
+cap changes bypass batching. Hosted callers still use `Bright::set`.
+
+IDPW and the native brightness socket can deliver the same OLED AOD entry
+in either order. The first request schedules dimming. Repeats leave the
+pending work intact. On wake the bridge compares the latest target and
+the squared AOD slider ceiling in panel units. A new linear target above
+that ceiling survives wake, even if its numeric level is below 4096.
+The separate output cap remains in force until cleared. Repeated On requests
+still wake the touch controller. This bridge controls brightness only and
+does not select a physical panel refresh rate.

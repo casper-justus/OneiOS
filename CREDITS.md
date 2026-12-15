@@ -103,11 +103,13 @@ The Galaxy S25 Ultra fork (branch `s25-ultra-sm8750`). Author: **YumikoHayamato*
 
 The rooted S25 Ultra's native-cellular transport and Messages migration work were adapted from [ASoftware's asoft-hosted](https://github.com/alpersamur3/asoft-hosted/tree/f3af69576aff59c8b54058586c95236e7c290244). The original credits also name [libqmi](https://gitlab.freedesktop.org/mobile-broadband/libqmi) as the source of QMI message and TLV descriptions. The copied MIT sources keep both projects' notices.
 
-## iDroid: display handoff design
+## iDroid: display handoff and Metal compatibility
 
 The [iDroid project by tiann and contributors](https://github.com/tiann/iDroid) inspired OneiOS's
 [idle display-worker wake coalescing](https://github.com/tiann/iDroid/blob/e9d1ed20b7f54574c7f93b26e57e27ce1be28477/gpu/patches/reims-vgpu.patch#L35-L52)
 and the follow-on work to avoid copying stale or unchanged pixels. Their
 [Core Animation blur comparison](https://github.com/tiann/iDroid/blob/main/scripts/boot-gpu.sh#L33-L47)
 also motivated the optional render-pass blur test. The OneiOS changes are independent
-implementations; no iDroid source or vendor GPU workarounds were imported.
+implementations. Separately, [suiyuan (FollowVocal)’s compressed texture fix in iDroid #374](https://github.com/tiann/iDroid/pull/374)
+informed the Metal RT patch that accepts a harmless render-target hint for sampled compressed textures
+without allowing them to become actual color attachments.

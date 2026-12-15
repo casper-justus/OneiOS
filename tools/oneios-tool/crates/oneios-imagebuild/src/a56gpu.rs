@@ -96,7 +96,7 @@ fn set_image(manifest: &Value) -> String {
 /// nothing to place (no plug-ins, another image), Ok(Ok(placed)) with the three new files, Err on a fault.
 pub fn for_set(set: &Path, plugins: Option<&Plugins>) -> Result<Result<Placed, String>, String> {
     let mpath = set.join(MANIFEST);
-    let mut manifest = json::load(&mpath).map_err(|e| format!("{}: {e:#}", mpath.display()))?;
+    let manifest = json::load(&mpath).map_err(|e| format!("{}: {e:#}", mpath.display()))?;
     let image = set_image(&manifest);
     let Some(p) = plugins else {
         return Ok(Err("the staged runtime carries no A56 GPU plug-ins (runtime.json metal_a56)".into()));

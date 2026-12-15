@@ -2,7 +2,7 @@
 
 `oneios-tool build all --profile 24B156` runs the complete fetch, kernel, guest, helper, runtime-package, SAPD-kit
 and image flow with shared caches and full available-CPU parallelism. `oneios-tool build --help` also lists every
-standalone fetch, kernel, runtime, guest, image, package, helper and kit builder.
+standalone fetch, kernel, runtime, ikernel, guest, image, package, helper and kit builder.
 `build --progress json` emits `@@BUILD_PROGRESS ` records on stderr for the desktop GUI and other clients.
 Builds emit phase changes, completed units, measured units per second, and a phase ETA when available.
 The guest builder uses
@@ -19,6 +19,48 @@ require a handset or iOS SDK.
 
 See [Building and testing OneiOS](../../docs/building.md#build-from-one-cli).
 
+### Native Rust ikernel build (Alpha)
+
+`oneios-tool build ikernel [--out DIR]` builds the native Rust iOS runtime (`runtime/ikernel` -> `bin/ikernel`,
+`runtime/ikernel-gpuhost` -> `bin/ikernel-gpuhost`, GPL-3.0-or-later ports of `tiann/iDroid`) for Android ARM64 with
+the runtime's pinned NDK. Both `.github/workflows/release.yml` and `scripts/release/release.sh` now pass
+`--with-ikernel` to `oneios-tool build package`. The archive includes both iKernel programs, Reims, Turnip,
+the Vulkan shim and hooks, the signed guest graphics bundle, and licenses. `IKERNEL_DIR` can supply the
+complete prebuilt stack. The package build fails if a required file or matching graphics wire version is missing.
+`oneios-tool build all --with-ikernel` also builds the native lane with shared caches and honors `JOBS` / `--jobs`.
+`oneios-tool build ikernel gpu --gpu-parts bundle` selects the Reims guest's Metal compatibility declarations
+from compile checks against the chosen iPhoneOS SDK.
+`oneios-tool build ikernel gpu --gpu-parts lib,driver` builds the matching
+[Reims memory policy](../../docs/port-handoff/s26-compile.md) and
+[Turnip shader loop fix](../../docs/port-handoff/turnip-loop-expansion.md).
+A prebuilt `TURNIP` override must include the driver change itself.
+
+Run the relevant build from the repository root. The output defaults to `out/ikernel`.
+An [existing takeover root](../../docs/building.md#update-a-stopped-native-v54-root)
+uses the host CLI for sync and needs no separate fwprep installation.
+
+```sh
+oneios-tool build ikernel fwprep
+oneios-tool build ikernel guest --guest-parts dns,camera,ultra-island,oneios-app
+oneios-tool build ikernel guest --guest-parts netbench
+```
+
+- **Root preparation.** Rust `host/fwprep` and Android `bin/fwprep` apply the v19 launchd policy.
+  The default signed `guest/usr/libexec/idroid-dns` serves loopback IPv4 DNS, publishes through
+  configd and excludes `.local`. Stock mDNSResponder owns both DNS-SD transports. For the Go
+  reference pair, pass `--fwprep-ref` to both `fwprep` and `guest` builds, or run
+  `oneios-tool build ikernel fwprep guest --guest-parts dns --fwprep-ref --out out/ikernel-ref`.
+  The reference helper needs its original Mach listener. See [DNS routing](../../docs/port-handoff/airplay-resolver.md).
+- **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,oneios-app,installer,tests,netbench`
+  or omit `--guest-parts` for the full set. The [camera provider](../../docs/port-handoff/boot39-camera.md)
+  supplies the per-stream rear configuration. Build the [Island dylib and companion](../../docs/port-handoff/island-boot39.md)
+  together when updating layout controls.
+- **TCP comparison.** `netbench` compiles the [same source](../../runtime/ikernel/tests/netbench.c)
+  into `bench/netbench-android` (static arm64) and `bench/netbench-ios` (signed arm64e).
+  Explicit selection requires the NDK and iOS toolchain. An unfiltered guest build can skip the
+  Android peer if no NDK is available. `build all --with-ikernel` builds the pair once. It remains
+  in the output directory for `phone ikernel netbench`, outside the runtime package.
+
 One binary, `oneios-tool`, with a subcommand per tool. Each tool that replaces a Python script is compared with that
 script before it may replace it; the commands and the results are below. What is left: [todo_rust.md](todo_rust.md).
 
@@ -28,14 +70,14 @@ script before it may replace it; the commands and the results are below. What is
 | `sym kernel`, `log panic` | naming a kernel panic's frames by hand (`atos -o xnu.macho` on the Mac, with each segment's move subtracted) | done; **not run on the Mac's log and kernel of the 2026-11-12 panic** (not on the Linux box) | compared with `llvm-symbolizer --inlining` on three Linux-built pairs: the stand-in panic's 19 addresses and 31,605 more per pair (311,605 on one) name the same function, file:line and inlined frames |
 | `log` | nothing (new) | done | not applicable; 33 commands end with status 0, two runs equal |
 | `image`, `remotezip`, `rangeserve` | `scripts/image/imagetool.py`, `scripts/fetch/remotezip.py` (**retired 2026-11-21**: deleted), `scripts/serve/rangeserve.py` (retired) | all 15 subcommands in Rust since 2026-11-13, and the image scripts run them | yes: 138 stand-in cases; on the real set 35 of 36 items and the two full builds, byte for byte (the 36th: the Linux set has no `kernel.kc`); the six last subcommands and `remotezip`: 25 of 25 side by side, the archive byte for byte, the real IPSW over HTTP (the section at the end) |
-| `ioslog` | the manual steps of `docs/newtodo.md` "How to resume" step 2 (mount, copy, `unifiedlog_iterator`) | done; its first run on the phone's Data store (2026-11-13) failed in the APFS reader, fixed ("The APFS reader": checkpoints); not run on that store again yet | yes on 7 archives: CSV byte for byte from a `.logarchive`, from a Data-store image and from a mounted volume; stores with a cut-off newest checkpoint give the checkpoint before's log |
+| `ioslog` | the manual steps of `docs/newtodo.md` "How to resume" step 2 (mount, copy, `unifiedlog_iterator`) | Hosted Data store reading uses verified APFS checkpoints. Native [Boot 40](../../docs/building.md#native-phone-validation) also decoded live iKernel traces on the host. | yes on 7 archives: CSV byte for byte from a `.logarchive`, from a Data-store image and from a mounted volume; stores with a cut-off newest checkpoint give the checkpoint before's log |
 | `prelink` | the steps of `kernel/prelink/build.sh` | all 12 steps (`PRELINK_IMPL=rust`) | yes: every step's files and stdout byte for byte on two Linux-built kernels, `kernel.kc` `ffbe95f7...` and `cdd98e7e...` |
 | `kernel` | the board archive generators of the kernel build (`build-oneios-*.py`, nine), `kernel/build-record.py`, the two `layout.py` and `port-legacy-display.py` | all ported, and the scripts **retired 2026-11-13** (deleted, their outputs frozen in `tests/kernelgen/golden/`): the kernel builds run the commands | yes: every file of the nine archives byte for byte (261 files, one line of two `objects.json` aside), the build record, the three kernelcache records, and `kernel/build-hosted.sh` gives the same kernel either way but for the build time it carries (2,074 bytes of time stamps and the UUID; Linux, 2026-11-13) |
 | `kernel hosted-fixup`, `kdk-headers`, `iig-fix`, `series-check`, `drivers`; `prelink classes`, `stubs-check`, `unmapped`, `port-fixture`, `lead-between`, `lead-imports` | `kernel/hosted-fixup.py`, `kernel/kdk-headers.py`, `kernel/linux/iig-fix.py`, `kernel/tests/series-check.py`, `drivers/build.py`; `kernel/prelink/{classes,stubs-check,unmapped,port-fixture}.py`, `kernel/prelink/lead/{between,imports}.py` | all ported, and the scripts **retired 2026-11-13** (deleted, their output frozen in `tests/kernelpy/golden` and `tests/prelinkpy/golden`); **`kdk-headers` not run on a real Kernel Debug Kit or a Mac** | yes: 20 of 20 and 18 of 18 frozen cases, 10 of 10 on real inputs, and `kernel/build-hosted.sh` gives the same kernel but for the build time, the UUID and the `N_OSO` times (2,037 bytes; the section at the end) |
 | `kernel hosted-series`, `hosted-archives`, `host-cc`, `display-capture` | the inline Python of `kernel/build-hosted.sh` and `kernel/linux/unixnu-layout.sh`, and `kernel/patches/oneios-hosted/display/display-capture.py` (**retired 2026-11-21**) | done; the kernel scripts run them | yes: the device copy's `board.toml` and defconfig and `host-cc`'s three files byte for byte; a kernel built with the new `build-hosted.sh` is main's but for the build time, the UUID and `N_OSO` (2,060 bytes; "kernel", below). `display-capture` not run beside a real boot |
 | `package` | `runtime/package/pack.py` (the runtime package's Apple-file check, its manifest and archive) | ported, and the script **retired 2026-11-13**; `runtime/package.sh` and CI run the command | yes: 91 of 91 frozen cases (every refusal rule), `runtime/package/test.sh` 19 of 19 with the same output |
 | `debug` | the Python helpers of the tests (`tests/ksym/{compare,kcmap,make-log}.py`, `tests/kernelgen/{kernel-diff,drivers-command}.py`, `tests/phone/mkstream.py`; on 2026-11-21 `tests/ioslog/{mkapfs,filters}.py`, `tests/app/mkapk.py`, `tests/sym/make-log.py` and the old helpers' test's tars: `mkapfs`, `ioslog-filters`, `mkapk`, `sym-make-log`, `sym-cases`, `mktar`, and the new `holes`) | done; the helpers deleted | yes: 24 of 24 comparisons, and each test before and after: the same output; the 2026-11-21 ones each against its script before it went ("debug", below) |
-| `phone` | `scripts/phone/stage.sh`, the adb lines of `docs/building.md` section 6, the Mac's `sparsewrite.py` | `phone log`, `sums`, `image-check`, `manifest --stage` and `switch` ran on the S24 Ultra on 2026-11-16; the other subcommands are still unproven there | `stage` and `sums`: the same output and the same stage as `stage.sh` on a stand-in phone; 257 checks pass (2026-11-21: `tests/phone/run.sh`, the host phone's `status` line and `hw-backend.sh`'s host-device checks among them, 30 of them the fork scripts' USB steps, `usb.sh`, with a fork checkout that has them); `sparse-write`: the bytes and length of `sparsewrite.py` on 7 streams and a 32 GiB one, not more blocks, a quarter of the CPU (`tests/phone/sparse-compare.sh`) |
+| `phone` | `scripts/phone/stage.sh`, the adb lines of `docs/building.md` section 6, the Mac's `sparsewrite.py` | S24 Ultra staging and switch checks ran on 2026-11-16. See [Boot 40](../../docs/building.md#native-phone-validation) for the native checks. | `stage` and `sums`: the same output and the same stage as `stage.sh` on a stand-in phone; 257 checks pass (2026-11-21: `tests/phone/run.sh`, the host phone's `status` line and `hw-backend.sh`'s host-device checks among them, 30 of them the fork scripts' USB steps, `usb.sh`, with a fork checkout that has them); `sparse-write`: the bytes and length of `sparsewrite.py` on 7 streams and a 32 GiB one, not more blocks, a quarter of the CPU (`tests/phone/sparse-compare.sh`) |
 | `app` | the app lines of `docs/building.md` section 7 (new) | `app stage-scripts` ran on the S24 Ultra on 2026-11-16; the app was not built or installed with it | not applicable; 103 checks pass with a stand-in checkout (also as the submodule `app/` of a stand-in OneiOS checkout), gradlew, gh and phone (`tests/app/run.sh`); `app version` runs on the real clone |
 | `serve` | nothing (new, 2026-11-15): the one process the OneOS app starts as root for every iOS step on the phone (requests in, JSON lines out; "serve", below) | written; **not run on the phone** (the Android arm64 binary builds, 14.6 MB, and was not run). Since 2026-11-21 in it: the image build (`make-image`), the root tweaks (`tweaks`) and the AEA decryption (`aea`, and `make-image`'s `decrypt`) | not applicable (new). 21 tests of the process on stand-in inputs, 12 checks on the stand-in phone; on the real set and kernel on the Linux PC: `prelink` gives build.sh's `kernel.kc` and work files (24 of 24), `apfs-copy` the tree the copy before gave and apfs-fuse gives, `hashes` the set's list, `sums` `sha256sum`'s sums |
 | `image tweaks` | `userland/roottweak` and `userland/image-hook` (the root tweaks and the image build's userland hook; **retired 2026-11-21**: deleted with their tests, `userland/tweak` and build.sh's `--python-hook`) | done 2026-11-21 (`apply`, `hook`, `daemons`, `cdhash`, `boot-check`, and `serve`'s `tweaks`); `oneios-tool build image` runs it; **not run on the phone** | yes: 33 of 33 cases of `tests/tweakspy/compare-python.sh`, and build.sh on 24A446's real inputs with each hook: `data.seed` (`27ec4e10...`) and the six overlay files byte for byte ("image tweaks", below) |
@@ -634,8 +676,9 @@ stage.
 | `ioslog-show` | H | `source`, `out` (a file; without it the entries come as `line`s), `format` (`text`, `csv`, `jsonl`), `boot`, `since`, `until`, `proc` (a list), `pid`, `subsystem`, `category`, `type`, `grep`, `sort`, `volume` | `read` | `ioslog show`. `row` `shown`: `entries` (written), `of` (read). `ok`: `entries`, and with a file `out`, `bytes` |
 | `log-list` | | | | the stage's logs by name (`phone log --list` on the phone itself): `row` `log`: `name`, `path`, `bytes`, `changed`; a log that is not there: `"missing":true`. `ok`: `logs` |
 | `log` | | `file` (`xnuhost` (default), `switch`, `return`, `outcome`, `display`, `bootui`, `watchdog`, `usb`, or `logs/xnuhost-EPOCH.log`), `tail`, `grep` (a list), `filters` (a list of `panic`, `display`, `gpu`, `wifi`, `hid`, `mem`), `markers`, `since`, `out` (a file, optional) | | `phone log` on the phone itself: the named file of the stage, read once (no follow), filtered; the lines as `line`s or into `out`. `ok`: `lines`, `matched`, `bytes` |
-| `log-bundle` | | `report` (a text, optional), `include` (a list of `log-list`'s ids, or `session`/`feeder`; default: the session's log, the five newest earlier sessions', the update logs, ioslog, switch, return, display, the feeder, usb), `redact` (default true), `max_bytes` (default 64 MiB), optional `challenge_nonce` / `challenge_sig` / `challenge_expires` / `challenge_difficulty` | | the stage's logs collected, redacted (`log redact`'s engine, one engine over the bundle; the check runs before anything is packed) and packed into one zip — what the OneOS app calls for a bug report. The zip is streamed as `row` `b64`: `n` (from 0), `text` (about 64 KiB of base64 per row, 48 KiB raw). `ok`: `bytes`, `raw_bytes`, `sha256`, `files` (`name`, `bytes` per log), `redactions` (the counts), `missing`, `summary` (the session log's `log summary` text), `metrics` / `metrics_json` (structured FPS, temperature, battery discharge, and kernel/host fault telemetry), and `attestation` (SHA-256 PoW bound to `device_fp`, `bundle_sha256`, and `metrics_sha256`) when a challenge is supplied |
-| `report-attest` | | `challenge_nonce`, `challenge_sig`, `challenge_expires`, `challenge_difficulty` | | solves the tracker's SHA-256 PoW challenge for a text-only report (no bundle) and extracts latest session telemetry from `session/xnuhost.log` when present. `ok`: `attestation`, optional `metrics` / `metrics_json` |
+| `log-bundle` | | `report` (a text, optional), `include` (a list of `log-list`'s ids, or `session`/`feeder`; default: the session's log, the five newest earlier sessions', the update logs, ioslog, switch, return, display, the feeder, usb), `redact` (default true), `max_bytes` (default 0, destination limit only), optional `challenge_nonce` / `challenge_sig` / `challenge_expires` / `challenge_difficulty` | | the stage's logs collected, redacted (`log redact`'s engine, one engine over the bundle; the check runs before anything is packed) and packed into one zip — what the OneOS app calls for a bug report. The zip is streamed as `row` `b64`: `n` (from 0), `text` (about 64 KiB of base64 per row, 48 KiB raw). `ok`: `bytes`, `raw_bytes`, `sha256`, `files` (`name`, `bytes` per log), `redactions` (the counts), `missing`, `summary` (the session log's `log summary` text), `metrics` / `metrics_json` (structured FPS, temperature, battery discharge, and kernel/host fault telemetry), and `attestation` (SHA-256 PoW bound to `device_fp`, `bundle_sha256`, and `metrics_sha256`) when a challenge is supplied |
+| `telemetry-sessions` | | | | lists up to 32 retained closed sessions, latest first, with opaque local deduplication fingerprints and recorded runtime metadata when available. `ok`: `sessions` (`id`, nullable `runtime_version` and `runtime_engine`, `fingerprint`). The bounded preview may leave metadata empty. No logs are returned. |
+| `report-attest` | | `challenge_nonce`, `challenge_sig`, `challenge_expires`, `challenge_difficulty`, optional `include_metrics`, `performance_only`, `session_id`, `session_fingerprint` | | solves the tracker's SHA-256 PoW challenge for a text-only report (no bundle). By default attaches the latest diagnostic metrics. `include_metrics: false` attests without them. With `performance_only: true`, attaches numeric measurements, the recorded version, and the engine when identifiable (`xnu`, `gunyah`, or `ikernel`) for a closed log from `telemetry-sessions`. `ok`: `attestation`, optional `metrics` / `metrics_json`, and a local `fingerprint` in performance mode. |
 | `cpu` | | | | `phone cpu` on the phone itself, from named files only (the CPUs 0 to 7 by name, Android's four cpusets, in a session xnuhost's own `cmdline`, `status`, `cpuset` and `stat`; the per-thread list stays with the adb form, which asks `ps`). `row` `cpu`: `n`, `core`, `capacity`, `related`, `governor`, `max_khz`, `scaling_max_khz`, `cur_khz`, `capped`; the report as `line`s. `ok`: `cpus` |
 
 Not in `serve`: `phone` (the adb forms), `app`, `cycle` (they start `adb` or gradle), `--apfs fuse` (it starts
@@ -821,9 +864,8 @@ committed copy is for the app's fetch alone.
 ## switches and conf: xnuhost's switches and an image's xnuhost.conf (2026-11-25)
 
 `oneios-tool switches` and `oneios-tool conf` (crate `crates/oneios-conf`) are what the OneOS app's Switches screen
-runs, as root, from the staged runtime's `bin/oneios-tool`: the app parses no conf file and keeps no list of switches
-of its own. No network, no Android API; a command reads one small file and the built-in catalog (3 ms on the build
-laptop).
+runs as root from the staged runtime's `bin/oneios-tool`. The editor matches line findings to the exact draft
+and uses the staged catalog for repair choices. The tool checks the complete file before a normal save.
 
 **One source:** the catalog is `runtime/switches` (crate `oneios-switches`, a member of `runtime/`'s workspace and a
 path dependency here): every switch of [docs/switches.md](../../docs/switches.md) with its rule, default, off value,
@@ -837,6 +879,8 @@ catalog's number readers against xh-core's. A new switch is a row there, in the 
 oneios-tool switches [--json] [--runtime DIR]        # the catalog (DIR/lib/switches.json with --runtime)
 oneios-tool conf show FILE [--json] [--runtime DIR]  # the file as xnuhost reads it
 oneios-tool conf check FILE [--json] [--runtime DIR] # its errors and unknown keys; exit 1 with an error
+oneios-tool conf lint FILE [--json] [--runtime DIR]  # alias for check
+oneios-tool conf fix FILE NAME=VALUE... [--json] [--runtime DIR]
 oneios-tool conf set FILE NAME=VALUE... [--json] [--runtime DIR]
 oneios-tool conf unset FILE NAME... [--json] [--runtime DIR]
 oneios-tool conf write FILE [--force] [--json] [--runtime DIR] < NEW-TEXT
@@ -844,7 +888,7 @@ oneios-tool conf restore FILE [--json] [--runtime DIR]
 ```
 
 Exit status: 0 done; 1 refused, the file untouched (with `--json` a JSON `{"error": "..."}` on standard output;
-`conf write` adds the `errors`, `unknown` and `warnings` of the text); 2 a wrong command line (clap's; also a `set`
+`conf write` and a failed final check in `conf fix` add the `errors`, `unknown` and `warnings` of the candidate text); 2 a wrong command line (clap's; also a `set`
 word without `=`). With `--json` all output is UTF-8 JSON on one line; without it, short text lines.
 
 **`switches --json`:** `{"version": 1, "switches": [...], "keys": [...], "key_prefixes": ["hw-backend"]}`. A
@@ -888,11 +932,11 @@ exit 1 when it has none: leave `--runtime` out), so the screen describes the xnu
 boot-args-add, the last line's value), "boot_args_add" ({word: value} of the boot-args-add= line xnuhost uses, its
 last; `""` for a word without `=`, as `-v`), "unknown" ([keys xnuhost does not read, lines that are not KEY=VALUE]),
 "errors" ([{"line": N, "message"}]), "warnings" ([{"line", "message"}]), "exists" (bool), "backup" (FILE.bak is
-there)}`. A missing FILE is an empty file (exit 0). An **error** is what xnuhost refuses, and it then refuses the
-whole file and the session does not start (`xnuhost: FILE:N: bad setting KEY`): a line without `=`, a key it does not
-read (both are in `unknown` too), a kernel switch written as a key, a value the key's rule does not take; also a
-boot-args-add= word of a kernel switch with a value its rule does not take, and a boot-args-add= of 512 bytes or
-more. A **warning**: a key given again (the last wins), a boot-args-add= word given again (the first wins), a word
+there)}`. A missing FILE is an empty file (exit 0). An **error** blocks a normal save. The editor flags missing
+`=` signs and unknown keys even when the runtime skips those lines with a warning. Known keys with invalid
+values can prevent startup. The checks also catch misplaced kernel switches, invalid values for known boot
+arguments and a `boot-args-add` value over the catalog limit (currently 4095 bytes).
+**Warnings** include a key given again (the last wins), a boot-args-add= word given again (the first wins), a word
 `boot-args=` names already (boot-args-add's is not used), a conf key written into boot-args-add=, a switch with a
 `warning` set off its default. `host-device`, `panel-fallback`, `text-fixup`, `camera-model`, `clusters` and the
 disks are checked for their length only. For example:
@@ -904,16 +948,27 @@ $ oneios-tool conf show xnuhost.conf --json
 $ oneios-tool conf set xnuhost.conf gpu-down=top --json        # exit 1, the file untouched
 {"error":"gpu-down=top: gpu-down takes one of governor, bottom"}
 $ printf 'gpu-down=top\nnot a line\n' | oneios-tool conf write xnuhost.conf --json   # exit 1
-{"error":"the text has 2 errors: xnuhost would refuse the file; nothing written (--force writes it anyway)","errors":[{"line":1,"message":"gpu-down=top: gpu-down takes one of governor, bottom; xnuhost refuses the file"},{"line":2,"message":"\"not a line\" is not KEY=VALUE: xnuhost refuses the file"}],"unknown":["not a line"],"warnings":[]}
+{"error":"Nothing saved. Fix line 1 and check again.","errors":[{"line":1,"message":"gpu-down has an invalid value. Set gpu-down to one of governor, bottom."},{"line":2,"message":"Use KEY=VALUE for a setting or start a comment with #."}],"unknown":["not a line"],"warnings":[]}
 ```
+
+**Repair a missing value.** Run `oneios-tool conf lint xnuhost.conf` to get line numbers. For a bare
+`native-cellular` or empty `native-cellular=`, choose `oneios-tool conf fix xnuhost.conf native-cellular=1`
+to turn it on or use `native-cellular=0` to turn it off. The tool never guesses the value. Pass multiple
+repairs together if needed. Each must name a single broken top-level setting. Review repeated keys, lines
+with extra text, identity settings and boot arguments manually. The tool checks the full draft before
+replacing the file, keeps comments, whitespace and final newline style, and leaves the original and
+backup untouched on validation failure. Use `oneios-tool conf restore xnuhost.conf` to undo a successful fix.
+With `--runtime DIR`, both commands use the installed runtime's catalog. Review JSON before sharing it
+because `unknown` may include the full text of a malformed line.
 
 **`conf set FILE NAME=VALUE...`, `conf unset FILE NAME...`:** NAME is a catalog switch (or another key of `keys`, but
 `boot-args-add` and the `many` ones, which `conf write` changes). A `conf` switch is its own `NAME=VALUE` line: the
 last line of that key is changed in its place (a Windows line keeps its `\r`), its other lines removed, else the line
-is added at the end. A `boot-arg` switch is a word of the last `boot-args-add=` line, kept one line: the other words
+is added at the end. A bare key counts as its own line, so setting it replaces the incomplete line in place.
+A `boot-arg` switch is a word of the last `boot-args-add=` line, kept one line: the other words
 first in their order, then the switches' words in the catalog's order (the same line whatever order they were set
 in); the line is added at the end when there is none, and removed when no word is left. Comments, blank lines and
-unknown lines stay as they are. A value its rule does not take, an unknown NAME or a boot-args-add= over 511 bytes is
+unknown lines stay as they are. A value its rule does not take, an unknown NAME or a boot-args-add= over 4095 bytes is
 refused (exit 1) and nothing is written; the pairs of one command are changed together or not at all. `unset` returns
 a switch to its default (its line or word removed). A file that is not UTF-8 is refused (edit it whole). Nothing is
 written when the text does not change. `conf set xnuhost.conf gpu-down=bottom oneios-m2v-shader-fix=0` on the file
@@ -925,7 +980,7 @@ written only when it has no error (exit 1 with them otherwise); `--force` writes
 first). **`conf restore FILE`:** FILE.bak goes back, and the text it replaces becomes FILE.bak (a second restore
 undoes the first); exit 1 when there is no FILE.bak.
 
-**Every write** (`set`, `unset`, `write`, `restore`): a temporary file in FILE's folder, given FILE's mode, owner (as
+**Every write** (`fix`, `set`, `unset`, `write`, `restore`) uses a temporary file in FILE's folder, given FILE's mode, owner (as
 root) and SELinux label (where it can be read and set), written and synced, then renamed over FILE (a reader sees the
 old text or the new, never half); a link is followed (the file it names is replaced, the link kept). The text it
 replaces is kept as `FILE.bak` (one backup; a new file is 0644 and makes none). `--json` then prints the new `conf
@@ -1064,13 +1119,37 @@ and `image`, are gone).
 
 ## ioslog: iOS's unified log from the phone's Data store
 
-Reads iOS's own log from a copy of the Data store (`data.img`) without mounting it, on Linux and macOS alike, and
+For a live iKernel takeover, use the [native log pull](../../docs/port-handoff/native-pull-log.md)
+before returning to One UI. The hosted `data.img` can contain a different session. Choose a fresh
+private directory. In this example `MAIN` points to a matching local cache beside its subcaches.
+
+```sh
+umask 077
+MAIN=out/dsc-24B156/dyld_shared_cache_arm64e
+oneios-tool phone pull-log out/native-capture --native --dyld-cache "$MAIN" --keep
+oneios-tool ioslog show out/native-capture/native --boot last --dyld-cache "$MAIN" \
+  --proc SpringBoard -o out/native-capture/springboard.txt
+```
+
+`--native` checks the live session PID and streams Persist and Special traces newer than
+`session/xnuhost.pid` plus timesync and string tables. It rejects `--live` and explicit `--boot`.
+The host decodes the last boot into `ioslog.txt` and writes `ioslog-health.txt`, `ioslog-keyboard.txt`
+and `ioslog-haptics.txt`. All four files are private (0600). `--keep` retains the complete
+transfer under `native/db/`, even on a decode error, for the second command. An empty capture
+can mean logd has yet to flush. No fallback reads another session.
+
+`--dyld-cache MAIN` is optional for `phone pull-log --native` and `ioslog show`. It fills a missing
+`uuidtext/dsc` table in memory for the corresponding UUID. Existing tables win. Without a matching
+cache some formats can remain unresolved. Short catalog persona names such as `mobile` are expanded
+on the decoder's private copy. The archive and local Apple cache files stay unchanged.
+
+`ioslog` also reads iOS's own log from a copy of the Data store (`data.img`) without mounting it, on Linux and macOS alike, and
 writes it as text, CSV or JSON lines. It replaces these manual steps (macOS only): attach the image with `hdiutil`,
 mount the Data volume, copy `db/diagnostics/{Persist,Special,Signpost,HighVolume,timesync}` and `db/uuidtext/*` into a
 `.logarchive`, run `unifiedlog_iterator -m log-archive -i ARCHIVE -f csv -o OUT`.
 
 ```sh
-oneios-tool ioslog show SOURCE [-f text|csv|jsonl] [-o OUT] [filters] [--sort] [--library-times]
+oneios-tool ioslog show SOURCE [--dyld-cache MAIN] [-f text|csv|jsonl] [-o OUT] [filters] [--sort] [--library-times]
 oneios-tool ioslog boots SOURCE                       # the boots: UUID, start, first and last entry, entries
 oneios-tool ioslog checks SOURCE [--boot last|all|UUID] [--examples N]
 oneios-tool ioslog health [SOURCE] [--boot last|all|UUID] [--top N] [--detail] [--examples N] [-o FILE] [--stage DIR]
@@ -1133,8 +1212,8 @@ oneios-tool ioslog save SOURCE NAME.logarchive        # the copy the manual step
   (its CSV of that store, `--proc wifid`, is byte for byte the old tool's); `tests/ioslog/compare.sh` and `debug
   ioslog-filters` use it. Test: `cargo test -p oneios-ioslog guest_clock` (the library's own resolver, a 19.2 MHz boot
   with three records, a 125/3 and a 1/1 boot).
-- Reading iOS's log of a phone boot needs no copy of `data.img`: `oneios-tool phone pull-log DIR` runs `ioslog show` on
-  the phone and pulls only the gzipped text (and writes the health and keyboard reports).
+- For hosted XNU, `oneios-tool phone pull-log DIR` runs `ioslog show` on the phone and pulls only the
+  gzipped text. The host writes the health, keyboard and haptics reports.
 - Copying `data.img` from the phone is `oneios-tool phone pull-data OUT [--ioslog]` ("phone" below). Not there: an
   `Info.plist` in the saved archive (Apple's `log show --archive` wants one; Mandiant's tool does not).
 
@@ -2369,6 +2448,10 @@ event driver (by the frames line, not by the publish line's `edge wrapper N`) an
 formats, a session without the pen, a host that found none) and the malformed-lines test; run on the phone sessions of
 2026-11-22 (`kbd-debug/live2.log`: every host and guest stage up to backboardd, no event yet).
 
+`oneios-tool log mem LOG [--json | --csv]` (`crates/oneios-log/src/mem.rs`): reports guest RAM over time from
+`oneios-mem`, `oneios-wired`, `oneios-gpu-clients`, and per-process Metal `GM`/`GH`/`GK`/`GO`/`GP` rows, and notes the
+sample with the lowest memorystatus available RAM and its top holders.
+
 `oneios-tool log panic LOG [--kc PATH] [--kernel PATH]` prints the log's kernel panics named through `sym kernel`
 ("sym kernel" above), and `log stacks` ends with the same part when the log has a panic (`--no-sym` leaves it
 out). Without a collection (none given, none under `out/kernel`) the addresses are listed unnamed, with the reason.
@@ -2407,6 +2490,9 @@ check with its file:line). Not run on a real pulled bundle yet.
 
 **`log bundle` (2026-12-09; `crates/oneios-log/src/bundle.rs`): one step from a stage to a bug-report zip.**
 
+Both diagnostic reports and opt-in session metrics derive iKernel FPS from panel flips when present.
+Thermal charts include native pressure-transition temperatures alongside periodic readings.
+
 ```sh
 oneios-tool log bundle --stage /data/local/tmp/oneios --out oneios-logs.zip   # on the phone (or a pulled copy)
 oneios-tool log bundle --include switch,xnuhost --report draft.md             # fewer logs, a report draft inside
@@ -2421,8 +2507,9 @@ whole bundle), runs the redact `--check` over every member before it is packed (
 writes one zip: one file per log under its usual name (`xnuhost-session.log`, `xnuhost-<epoch>.log`, `switch.log`,
 `return.outcome`, ...), `report.md` when a report draft was given (cut at 32 KiB on a character boundary),
 `redaction-manifest.txt` (counts per log and in total, never values) and `summary.txt` (the per-log byte counts
-and the session log's `log summary` health, computed from the redacted text). `--max-bytes` (default 64 MiB)
-refuses instead of truncating; logs that are not there are named, not an error. The zip is the crate's own writer
+and the session log's `log summary` health, computed from the redacted text). `--max-bytes` sets a source
+byte limit for private exports and refuses instead of truncating. Omit it or pass 0 to leave private
+exports uncapped. Missing logs are listed in the result. The zip is the crate's own writer
 (deflate members through `flate2`, UTF-8 names, unix 0644) — GitHub and the app open it without help. The name
 table of the stage's logs moved to `oneios-common::logs` for this (2026-12-09): one list for `phone log`,
 `log-list`, `log-summary`, `log redact` and `log bundle`. Tested: the 8 unit tests of `bundle.rs` (the zip
@@ -2432,6 +2519,44 @@ over-cap refusal, the name-collision refusal, the DOS-time clamp) and serve's
 `the_log_bundle_collects_redacts_and_packs` (the `b64` rows reassemble to the zip, the SHA-256 matches, the
 redaction counts, a refusal at `max_bytes: 10`); a CLI smoke run on a synthetic stage opened with the system
 `unzip`, identifiers gone, manifest and summary in place. The zip has not been through the app's reader yet.
+
+Tracker submissions use the same `log-bundle` request with all four challenge fields. They preserve all
+selected log text except identifier redaction, and use lossless DEFLATE. The combined source logs are bounded at 256 MiB. The unpacked redacted ZIP, including the report, manifest
+and summary, has the same 256 MiB scan limit. The compressed ZIP may be up to 100,000,000 bytes.
+A positive `max_bytes` below this limit caps the ZIP. An omitted or zero `max_bytes` uses the tracker limit. Unredactable logs are rejected explicitly rather than omitted. The redactor covers
+the tracker's 40-hex and Luhn digit checks even
+when a value touches letters or underscores, and redacts the report draft before packing.
+For explicit sharing choices, use `history_scope: "latest"` for the current session and its live diagnostics,
+or `history_scope: "all"` for all retained xnuhost logs within the limits. An
+explicit `include: ["logs/xnuhost-<epoch>.log"]` shares only the selected historical runtime log, without
+current-session diagnostics or config. Each session in a redacted ZIP gets a `summary.txt` entry with its
+recorded runtime version and safe performance switches. Older logs only show switches they already
+recorded; no current settings are substituted. `include_metrics: false` excludes structured telemetry and
+the current config; the diagnostics still include their own startup settings and original timing and
+temperature lines. Stray NUL bytes in a text log (a C string's padding printed as is, a tail zero-filled after a
+crash) are dropped before redaction and counted in `redaction-manifest.txt` (`NAME: N NUL byte(s) dropped`); until
+2026-12-12 any NUL made the log binary, and the 14 NULs xnuhost printed after the S24 Ultra's sensor names made every
+tracker upload fail with `xnuhost-session.log cannot be safely redacted as a distinct UTF-8 log`. A member that is
+not UTF-8 even without its NULs is binary: omitted whenever redaction is requested, including for local file
+sharing, and a tracker upload is refused with the reason (`is not UTF-8 text` or `is selected twice`).
+
+Each metrics series includes up to 300 points, sampled across the recorded readings with both endpoints
+retained. Aggregates use all eligible readings. The tracker receives elapsed seconds in `duration_s` and
+in each sample's `t`. The series use the following fields.
+
+| Object | Aggregates | Sample fields |
+|---|---|---|
+| `fps` | `avg`, `min`, `max` | `t`, `v` (display flushes per second) |
+| `temp` | `soc_avg_c`, `soc_max_c`, `case_max_c`, `battery_max_c` | `t`, optional `soc`, `case`, `bat` (°C) |
+| `battery` | `discharge_avg_ma`, `discharge_peak_ma` | `t`, `ma` (signed mA) |
+
+Unavailable aggregates are null. `faults` contains counts for `panics`, `kernel_faults`,
+`host_faults`, `host_call_faults`, `host_thread_faults`, `jetsam`, and `crashes`.
+`host_faults` is the sum of the two host fault counts. Performance-only reports also include
+the recorded `runtime_version`. The attestation binds the exact `metrics_json` string, which may be up to 64 KiB. Diagnostic metrics
+also carry `temp.peak_level`, `battery.samples[].state` (with nullable `ma`),
+`faults.exit_reason`, `faults.first_panic`, `worked` (subsystem names), `failed` (objects with `part` and
+`detail`), and `config` (redacted setting lines where available).
 
 ```sh
 ONEIOS_LOG_DIR=<folder with *.log> tools/oneios-tool/tests/log/run.sh
@@ -2449,12 +2574,167 @@ both kernel rollback files and verify them against the staged manifest.
 
 ## phone
 
+### Native V54 update and rollback files
+
+OneOS handles ordinary updates on the next iKernel switch. `build package --with-ikernel`
+includes the signed DNS, audio, camera and GPS files under `lib/guest/ikernel/24B156/`.
+For prebuilt inputs, supply all five files from
+`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd`.
+An older prebuilt with none of them requires the guest build tools. Manual
+`sync-v54` remains available for development and optional Island controls.
+
+`oneios-tool phone --serial SERIAL ikernel prepare-v54 --check` checks the takeover
+root or the inputs for its first install. Omit `--check` to prepare a missing or empty
+default root from the staged iPhone18,2 24B156 volumes while iOS is stopped. OneOS
+runs this on the first iKernel switch. The internal `--local STAGE` form runs on
+the phone without adb. It never replaces a nonempty root or prepares a custom path.
+Allow 24 GiB free and internet access if the signed device tree is absent from
+the image build cache. See [first switch](../../docs/building.md#first-ikernel-switch-on-iphone182-24b156).
+
+`oneios-tool phone --serial SERIAL ikernel home com.apple.mobilesafari` locates one
+or more requested app IDs in the saved native Dock, pages and folders. It prints
+one-based positions, omits neighboring apps and keeps no layout file. These are
+saved entries, which can differ from visual slots on pages with widgets.
+
+For `phone ikernel`, set `ANDROID_SERIAL` or use `phone --serial SERIAL ikernel …`, even with one
+device connected. These commands target an installed takeover root. Stop iOS and standalone
+guest processes first. The standalone `ikernel stage`, `prepare-root` and headless `boot`
+commands use a separate root. See the [full procedure](../../docs/building.md#6-on-the-phone).
+
+With the V54 guest stopped, `oneios-tool phone ikernel island` reads the
+installed Ultra Island library SHA-256 and the saved mode, top offset, scale
+and activity preference. To update just that installed library after a
+verified backup, use
+`oneios-tool phone ikernel update --ultra-island out/motion-island/guest/usr/local/lib/liboneios-ultra-island.dylib`.
+The command checks the supported Ultra model, 24B156 cache, Mach-O header
+and installed file. It leaves launchd and user settings alone. To roll back
+use the same option with the backup's
+`ikernel-root/usr/local/lib/liboneios-ultra-island.dylib`.
+Use `sync-v54` for a first installation.
+
+```sh
+export ANDROID_SERIAL=SERIAL
+umask 077
+mkdir -p out/private
+oneios-tool phone ikernel status
+oneios-tool phone ikernel backup --out out/private/before-v54
+oneios-tool build ikernel guest --guest-parts tests --out out/ikernel
+oneios-tool phone ikernel clockcheck --from out/ikernel
+oneios-tool phone ikernel aiocheck --from out/ikernel
+oneios-tool phone ikernel netbench --from out/ikernel
+G=out/ikernel/guest
+oneios-tool phone ikernel sync-v54 \
+  --dns "$G/usr/libexec/idroid-dns" \
+  --camera-provider "$G/System/Library/MediaCapture/ISP.mediacapture" \
+  --ultra-island "$G/usr/local/lib/liboneios-ultra-island.dylib" \
+  --oneios-app "$G/Applications/OneiOS.app"
+```
+
+`backup` requires a new directory and an installed `runtime/bin/ikernel`. It hashes a fixed subset
+of up to 22 runtime and guest files including `libreims_vgpu.so`, `ikernel-gpuhost`, `oneios-camera`, `camctl`, the audio driver and plist, checks the host copies and confirms the manifest
+is unchanged before writing `SHA256SUMS`. Review the manifest for coverage. Preserve any other
+files you will replace separately. The backup excludes user data. Keep it private.
+
+[`clockcheck`](../../docs/port-handoff/clockcheck.md) runs the signed guest test in the stopped
+takeover root with the installed kernel. It checks the 125/3 timebase, session identity,
+system and calendar services, a 10 ms wait and two local clock conversions. The result
+contains only intervals and checks. This test makes no network connection.
+
+[`aiocheck`](../../docs/port-handoff/boot45-playback.md) uses the same stopped root and
+the signed `guest/usr/local/bin/aiocheck` built by `--guest-parts tests`. It writes
+two 16 KiB blocks to an unlinked file, waits on a list and reads the ranges in reverse
+order. It checks the data, gap, guard bytes, request reuse and completion status.
+Both checks remove their temporary programs and have a 30 s limit.
+
+`netbench` accepts the parent of `bench/` (default `out/ikernel`). It verifies both binaries,
+runs four 64 MiB TCP transfers on loopback and removes temporary files. For each receive size
+(16,384 and 65,536 bytes) the Android result precedes the iKernel result. Compare elapsed time
+and call counts over repeated pairs. The [benchmark](../../docs/port-handoff/netbench.md)
+excludes Wi-Fi and Internet traffic. The separate `phone ikernel bench` drives live touch gestures.
+
+Pass only the file options you need to `sync-v54`. The `--dns` option requires the default signed UDP-only helper and
+checks for a single stock DNS-SD Mach listener. Without it a legacy helper retains its old job.
+Restore the DNS helper and its matching launchd cache together for rollback. `--camera-provider`
+updates ISP.mediacapture with the V54 profile. `--ultra-island` checks the Galaxy Ultra model
+and 24B156 cache UUID. Pass the entire app directory with `--oneios-app`. Other supported inputs
+are `--devicetree FILE`, `--audio-driver DIR` and `--gpsd FILE`.
+
+For runtime updates, `phone ikernel update` accepts `--ikernel FILE`, `--xnuhost FILE`,
+`--gpuhost FILE` and repeatable `--runtime-file REL=PATH` relative to `runtime/`.
+The runtime Reims executable at `lib/guest/reims-graphics.bundle/reims-graphics` retains mode
+0755 and its `lib/guest/reims-graphics.build.json` record uses 0644. Pass `--bundle FILE` for
+the guest executable and `--registry FILE` for a replacement guest registry.
+
+`oneios-tool phone ikernel repair-ambient-clock` moves the broken V54 ClockPoster tree to a private
+backup with iOS stopped. It requires two matching crashes in the session log, ambient configurations
+without descriptor identifiers and empty descriptor directories. It leaves SQLite alone. See
+[recovery and rollback](../../docs/userland.md#ambient-clock-recovery).
+
+Running `sync-v54` without file options still applies v19 policy. It restores missing stock
+`rapportd` ([PairingManager](../../docs/port-handoff/airplay-services.md)), `deviceaccessd`,
+`coreduetd`, `biomed`, `searchd` and [`intelligentroutingd`](../../docs/port-handoff/media-routing.md)
+on demand from `System/Library/xpc/launchd.plist.orig`.
+For these jobs only an actual restoration clears an old disable. Later explicit disables survive.
+With either cellular setting the sync also restores missing `duetexpertd` and `mobileassetd` for
+Add New Wallpaper and `passd` and `financed` for Passbook widgets. With `native-cellular=1` it
+restores the stock CallKit service on demand alongside CommCenter.
+
+Each V54 sync rebuilds the identity file and registry from the current phone. The first
+reported version in Android's comma-separated `gsm.version.baseband` supplies `baseband_version`
+and the `/baseband` properties `baseband-firmware-version` and `firmware-version`. Empty and
+`unknown` slots are skipped. If the property is unavailable or unusable, the rebuilt files
+omit all three fields even with a configured IMEI. This metadata does not establish modem startup
+or network registration. Re-run sync with the rebuilt host CLI to clear an older placeholder.
+
+If a saved Home Screen layout lacks OneiOS, installing the companion adds a page at the end.
+Existing icon placements, folders and widgets stay in their original slots.
+
+### Live native checks
+
+- **Wi-Fi.** Run `oneios-tool phone wifi throughput --save before.json` before a foreground transfer
+  and `oneios-tool phone wifi throughput --since before.json --save during.json` during it.
+  Take samples at least 100 ms apart on the same phone, boot, interface and session. The JSON stores numeric
+  snapshots. The terminal gives wlan0 RX/TX Mbps and CPU load over the interval. TCP and UDP deltas
+  cover the whole system including loopback. The largest external socket can change between samples.
+  See [interpreting throughput](../../docs/port-handoff/boot39-throughput.md).
+- **LAN speed.** `oneios-tool phone wifi lan` measures a 64 MiB download from the PC to
+  wlan0 on a trusted local network. Use [`--phone-listen`](../../docs/port-handoff/boot42-lan.md)
+  when the PC needs to initiate the connection. Keep Internet tests separate.
+- **Bonjour.** `phone wifi bonjour` reports passive group and UDP 5353 counts. After DHCP,
+  `--browse` asks guest mDNSResponder for AirPlay and RAOP on en0 for 5 seconds by default
+  (`--seconds 1` through `30`). Repeat `--receiver NAME` for local exact matches, ignoring ASCII
+  case. Without filters it prints active counts. A timeout is inconclusive. A
+  [discovery match](../../docs/port-handoff/airplay-browse.md) cannot confirm pairing or playback.
+- **eSIM.** `phone sim esim` reports One UI inventory outside takeover. During takeover the
+  `esim-check:` line reports unknown host fields and guest QMUX evidence. A bidirectional exchange
+  establishes transport only. Check `ios_endpoint`, `settings_add_esim` and `add_esim` separately.
+  [Provisioning](../../docs/port-handoff/esim-settings.md) remains blocked.
+- **Playback.** Use [`phone media-waits`](../../docs/port-handoff/media-waits.md) during
+  native takeover. Compare two snapshots only when session and process start times
+  agree. Counters and wait states cannot establish audible playback.
+  Run [`phone media-sample`](../../docs/port-handoff/boot45-playback.md) and open its
+  printed URL in Safari on the test phone. It serves a 40-second, 48 kHz stereo WAV
+  locally and removes its temporary adb reverse mapping. Check the final contiguous
+  byte count, then confirm playback and a seek after the server exits.
+- **Capture.** Use `phone pull-log DIR --native` before returning to One UI. For an intended
+  [screenshot](../../docs/port-handoff/native-screenshot.md) use
+  `oneios-tool phone screenshot --out out/private/current.png` on an unlocked, non-sensitive screen
+  outside benchmarks. Power + Volume Up is sent once. Exactly one new SDR PNG must appear within
+  12 seconds. Full-Screen Previews may require manual saving. The command leaves the original
+  in iOS Photos and creates a new 0600 host file. Native sessions read DCIM under `ikernel-root`.
+  Hosted takeover uses APFS.
+
+[Boot 40 on the S24 Ultra](../../docs/building.md#native-phone-validation)
+([PR 275](https://github.com/akshaynexus/OneiOS/pull/275)) verified 16 backup files, ran paired
+netbench, synced V54 and reached the native first frame. The first screenshot produced no new PNG.
+
+### Phone command reference
+
 `oneios-tool phone [--serial S] CMD`: the phone on adb. Written against a stand-in (`tests/phone/fake-adb.sh`);
 **run on the real phone on 2026-11-12** (the Mac, SM-S928B): `status`, `stage runtime` (runtime 0.1.7 from the
 release's asset), `stage image`, `sums`, `image-check`, `switch`, `log --follow --markers`, `log --list`, `log --file`.
-`return` has not run on it yet. `pull-data` ran there on 2026-11-13 over wireless adb as the first port's one
-gzip stream and broke twice (below, "The copy that goes on"); the copy in chunks that replaced it **has not run
-on the phone**. `scripts/phone/stage.sh` stays until they have.
+The initial `pull-data` ran there on 2026-11-13 over wireless adb as a single gzip stream and broke twice.
+The current command transfers verified chunks (below, "The copy that goes on").
 
 ```sh
 oneios-tool phone install-ipa FILE.ipa --ios-udid UDID  # host ideviceinstaller from PATH; installs a signed, provisioned app on an already paired USB iOS device, not via ADB (docs/building.md)
@@ -2462,6 +2742,14 @@ oneios-tool phone status                      # root, the host phone, the instal
 oneios-tool phone stage runtime DIR           # an unpacked runtime package, through oneios_root.sh begin/receive/finish
                                               #   (finish's ten fields: runtime.json's kernel build_id, sha256, xnu last,
                                               #   or `none` each; the fork's script since 53abb04, fixed here 2026-11-21)
+oneios-tool phone ikernel backup --out NEW_DIR # verified subset of installed runtime and V54 files
+oneios-tool phone ikernel update [FILE OPTIONS] # update runtime or guest-root files while iOS is stopped
+oneios-tool phone ikernel prepare-v54 [--check]   # first takeover install or read-only preflight
+oneios-tool phone ikernel sync-v54 [FILE OPTIONS] # refresh policy and optionally install guest components
+oneios-tool phone ikernel netbench [--from DIR] # Android and guest loopback with iOS stopped
+oneios-tool phone ikernel aiocheck [--from DIR] # asynchronous file I/O with iOS stopped
+oneios-tool phone media-waits                  # one live native media process snapshot
+oneios-tool phone media-sample                 # local direct URL playback fixture
 oneios-tool phone stage runtime-asis DIR      # the same with each file's own size and SHA-256
 oneios-tool phone stage image DIR             # files of an image set at their paths; image.sha256 and image.ids follow.
                                               #   With no image staged (no image/, image.conf) and a whole set in DIR
@@ -2503,23 +2791,32 @@ oneios-tool phone touch wake                  # 2,0 then 2,1 to that node, then 
 oneios-tool phone pen status                  # /sys/class/sec/sec_epen/enabled (the S Pen's IC): 1 on, 0 off (read only)
 oneios-tool phone pen wake                    # 2,0 then 2,1 to that node, then reads it back
 oneios-tool phone backlight status            # the panel's level, max_brightness, One UI's own value (read only)
+oneios-tool phone inject power                # live takeover only, checks the native session banner against xnuhost.pid
 oneios-tool phone inject tap X Y              # a finger tap written into the touch screen's evdev node (percent; x across, y down)
 oneios-tool phone inject swipe X1 Y1 X2 Y2 [--steps 12] [--ms 200]   # a swipe of STEPS moves over MS ms (a page flick by default)
+oneios-tool phone inject seq [--file PATH] [STEP...]                 # scripted touch/wait benchmark sequence (e.g. bench/*.seq)
+oneios-tool phone screenshot --out NEW.png    # normal guest screenshot during takeover, retained in Photos
 oneios-tool phone backlight set N             # 1..max_brightness (12750); the return writes One UI's own value back
 oneios-tool phone cpu [--trace S] [--out F]   # cores, domains, top and capped clocks, cpusets, xnuhost's threads and uclamps (read only)
 oneios-tool phone hw [--out DIR]              # the hardware map of a new port: fdt.dtb, iomem, interrupts, partitions, treble.txt, kernel.config (read only)
+oneios-tool phone wifi throughput [--since FILE] [--save FILE] # numeric counters and optional interval
+oneios-tool phone wifi lan [--phone-listen] # trusted LAN only, 64 MiB from PC to wlan0
+oneios-tool phone wifi bonjour               # read passive Wi-Fi mDNS group and UDP socket counts
+oneios-tool phone wifi bonjour --browse --seconds 6 [--receiver NAME]  # guest en0, repeat --receiver for local matches
 oneios-tool phone wifi p2p [--station IFACE] [--save FILE]   # the staged wifictl p2p as root (read only): every radio, Wonder,
                                               #   the AirDrop verdicts, Wonder's files; then a summary of those lines
 oneios-tool phone wifi wonder [--seconds 30] [--freq 2437|5220|5745] [--country CC] [--save FILE]
                                               # wifictl wonder (docs/hardware.md 4a), its lines as they come (adb exec-out)
 oneios-tool phone sim [status [--detail] [--save FILE] | esim | probe [--slot 1|2] [--binary FILE] [--live] [--timeout-ms N] [--save FILE]]
-                                              # read only (docs/cellular.md): SIM1/SIM2 state, active/stored eSIM counts,
-                                              #   default IPv4 uplink, `wifi=cell` verdict, and AIDL IRadio* v2 HAL probe
+                                              # read only (docs/cellular.md): SIM1/SIM2 state, One UI eSIM counts,
+                                              #   default IPv4 uplink, hosted `wifi=cell` verdict, and AIDL IRadio* v2 HAL probe
+                                              #   esim reports unknown counts when One UI subscription lists are unavailable.
+                                              #   Native iOS has no isolated eUICC. Host profiles cannot prove guest service.
                                               #   (never prints ICCID, IMSI, EID, phone numbers, or cell identities; skips
                                               #   dumpsys gracefully during an open iOS session; `probe --live` queries live
                                               #   rild callbacks via cellctl inside a session)
 oneios-tool phone sim profiles --slot 1        # or --slot 2; a supported S24/S25 Ultra must already be in exclusive Takeover
-                                              # reports enabled/disabled/unknown profile counts, never identifiers; no profile changes
+                                              # shared host eUICC enabled/disabled/unknown counts, never identifiers or profile changes
                                               # host-tested only; not validated on Samsung firmware
 oneios-tool phone qrtr [--sensors] [--binary FILE] [--save FILE]
                                               # read only: can a root process beside One UI reach the sensor hub (SSC) over
@@ -2531,7 +2828,8 @@ oneios-tool phone procs [--seconds 5] [--sort cpu|mem] [--top N] [--kernel] [--r
                                               # every process with its CPU share and RAM, with or without a session (read only):
                                               #   the session, the fork's watchers, the kernel's threads, and each Android or
                                               #   vendor process that still runs beside iOS ("The process list" below)
-oneios-tool phone pull-log DIR [--boot last|UUID] [--live] [--keep]   # iOS's log only: ioslog show runs on the phone (the runtime's
+oneios-tool phone pull-log DIR --native [--dyld-cache MAIN] [--keep] # live takeover, host decoding
+oneios-tool phone pull-log DIR [--boot last|UUID] [--live] [--keep]   # hosted XNU: ioslog show runs on the phone (the runtime's
                                               #   oneios-tool on the staged store; an open session is fine, its newest
                                               #   checkpoint is read, falling back automatically to the live `session/ioslog.log`
                                               #   stream when an open session's APFS checkpoint has no entries yet; `--live` pulls
@@ -2797,6 +3095,13 @@ oneios-tool phone procs --from procs.raw --sort mem      # the report of a kept 
 # the kernel's threads at 0.1% of a CPU or more (the first 8; --kernel: all):
 ```
 
+`phone procs --threads PID --seconds 2 --top 10` reports the interval sample from Android
+`top` for one Linux PID. It verifies the process start time on both sides of the read.
+The process table also checks start ticks before calculating deltas for a reused PID.
+Use `--threads PID --sample --seconds 2` to collect a private user-space call graph on
+an installed native iKernel guest. This requires `simpleperf` and accepts 1 to 10 seconds.
+The temporary recording is removed when the sampling shell exits.
+
 - **What is read** (one script for root's shell, `procs.rs` `procs_script`): `/proc/stat` and every `/proc/PID/stat`
   (one `cat` of the files `ps -A -o PID=` names), the phone waits `--seconds`, the same again; then `grep -H` of six
   keys (`Uid`, `VmRSS`, `RssAnon`, `RssFile`, `RssShmem`, `VmSwap`) of every `/proc/PID/status`, `ps -A -w -o
@@ -2929,6 +3234,8 @@ that one named node: the bridge's own search of `tsp*` folders is not repeated h
 `docs/hardware.md` 7f). Only in a session, only that node. The brightness bridge wakes it with the touch IC when xnuhost
 gives iOS the pen (`ONEIOS_PEN_IC=1`); this is the check and the fix by hand. Unit-tested (the scripts name only
 that node); the stand-in phone (`tests/phone`) has no `sec_epen` node, and the commands have not run on the phone.
+
+The inventory includes `services.txt` (Binder and HIDL interfaces) and `telephony-features.txt` (declared telephony, satellite and GPS features). `satellite-service.txt` lists packages resolving the Android satellite service intent. These named queries do not dump subscriptions. An interface or feature does not establish carrier registration or satellite provisioning.
 
 **`phone hw [--out DIR]`** (2026-11-28, from YumikoHayamato/OneiOS `9ff6bbd9`; `crates/oneios-phone/src/hw.rs`). Read
 only, refused during a session: the phone's hardware as its running kernel was given it, the first facts of a new port
@@ -3411,7 +3718,10 @@ oneios-tool app kb 24B156 [--check] [--repo .]   # one build's pairing files (as
   XnuPrelink's `fixtures/fileset-*-symbols.json` (`match/fixtures/`, the folder kernel/prelink/build.sh takes) and
   `kb.json` (format 2: the build, the device, the profile's kernelcache SHA-256, each file's). `--check` writes nothing
   and fails on a file that differs or one that is not a pairing file. On the fork's `assets/kb/` of `38dc4f1`:
-  `app kb 24A446 --check` says "none changed" (the folder was copied by hand until then). Unit tests: `kb::tests`.
+  `app kb 24A446 --check` says "none changed" (the folder was copied by hand until then).
+  The [`kb::tests` fixtures](../../docs/port-handoff/kb-fixtures.md) cover all three filesets
+  independently of local checkouts. Run `scripts/setup/get-references.sh XnuPrelink` before
+  packaging to get the pinned engine and the separate 26C5035r fixture.
 - `stage-scripts` is for sessions started without the app (`docs/newtodo.md` step 4): each of the three files is
   pushed, copied to `NAME.part` in the stage as root (`root:root`, mode 0700) and moved into place, so what was
   there is replaced and never written through; the SHA-256 of each staged file is printed before and after and
@@ -4305,6 +4615,11 @@ oneios-tool image patches | addon-merge | sapd-place   # the app's other root ve
                                             #  `addon-merge`, `sapd-place KITDIR`, `sapd-kit DIR`): the status lines, the
                                             #  runtime's boot add-on merged into a set that has its own, and the SAPD
                                             #  service add-on from a fetched kit; each is described in the command list above
+oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR
+                                            #  offline preparation for native iPhone takeover. Use a private
+                                            #  scratch directory. Writes payload/ and launchd.plist when ready.
+                                            #  Exit 0 for ready or off, 1 on failure, 2 for wrong arguments.
+                                            #  xnuhost mounts files only for a fresh sapd-native: ready response.
 oneios-tool sapd kit-fetch --out DIR [--release TAG]
                                             #  the app, on the phone: the SAPD kit without a PC. Downloads
                                             #  sapd-kit-<VERSION>.tar.zst and its .sha256 from the release
@@ -4361,3 +4676,132 @@ oneios-tool kernel gen fairplay             # the kernel-side archive (liboneios
   software surface's selectors 6-10 fairplayd reaches, and what else it asks), and `corefp boot LOG` free of
   fairplayd's `error = 3` and the lockdownd/accountsd hang. This branch defaults the kit and bridge on;
   `--no-fairplay` leaves the kit out and `oneios-fairplay=0` disables the bridge. The defaults still need the phone boot.
+
+`oneios-tool phone ikernel bench --seconds 30 --save drag.log` saves the full session
+and summarizes the current drag from the log position after any unlock swipe. It skips
+the first and last GPU host windows, timestamped overlaps and the receiver's ten-second
+flip reports. A short drag can lack complete windows. The summary gives total frames
+sent divided by observed seconds, the lowest window and its log timestamp, drops and
+release waits. Missing legacy counters read `unknown`. The separate count of distinct
+present warnings over 50 ms covers the full gesture capture and is rate-limited.
+Window FPS cannot establish individual frame times, touch latency or physical refresh.
+
+Use `oneios-tool phone ikernel bench --seconds 15 --hz 120 --step 18` and
+repeat with `--step 36` (default) and `--step 54` to vary reversal cadence
+at the same input rate. Each move advances 1–2900 raw horizontal touch
+units, clipping at 600 and 3500. After the initial leg from 3400, the
+three steps take 162, 81 and 54 moves per traversal respectively.
+
+The host injector reports reversals, worst write lateness and full input
+slots missed. Writes over half a period late reset the next deadline
+to one period after the write, avoiding catch-up bursts. A delayed run
+can take longer to send all moves. The rate excludes finger-up and ADB
+shutdown. These are host timings. Phone-side delivery may differ.
+
+With a matching GPU host, the KMS commits line uses the timestamps xnuhost
+returns after successful display commits. It includes gaps across report
+boundaries and counts intervals over 12.5 and 20 ms, the longest gap, and
+frames returned without a commit. A 120 Hz period is about 8.33 ms.
+These are software commit intervals, not optical measurements. Older
+GPU hosts still produce the send-rate summary alone.
+With matching iKernel, the guest SwapEnd line reports gaps over 12.5 ms and
+the longest interval between guest frame submissions. Its reporting clock
+is independent of KMS. Each excludes its own first and last reports, so the
+two maxima need not refer to the same frame.
+The swap worker line counts superseded frames in complete guest windows
+and reports peak queue time for selected swaps and peak GPU host present
+call duration. Coalescing happens before scanout. Neither time is a GPU
+execution timer.
+
+For short transitions, use the matching native GPU host and xnuhost on
+the S24 Ultra. Start unlocked on Home with the intended icons visible.
+The command injects real touch events. Confirm each icon center on the
+current page before passing it. The example variables are raw X,Y pairs
+on the 0..4095 touchscreen, not pixels. Folder and widget layouts can
+change the coordinates. Use only apps that can be safely opened and
+dismissed without handling a prompt.
+
+```sh
+oneios-tool phone ikernel transitions apps --icon "$CLOCK_XY" --icon "$SETTINGS_XY" --cycles 6 --save apps.log
+oneios-tool phone ikernel transitions control-center --cycles 2 --period-ms 2000 --save settled.log
+oneios-tool phone ikernel transitions control-center --cycles 6 --save control-center.log
+oneios-tool phone pull-log --native out/session-logs/transition-guest
+oneios-tool phone ikernel transition-evidence out/session-logs/transition-guest
+```
+
+An app cycle taps an icon and swipes up from the bottom to Home.
+Repeating `--icon` cycles through the supplied positions. Apps may resume
+from memory. The command does not force-quit them. A Control Center cycle
+swipes down from the upper right and up from the bottom. Use `--unlock`
+only when a preliminary swipe is needed. Each pair uses two 600 ms
+measurement windows at an 850 ms start interval by default
+(`--period-ms 650..3000`, `--cycles 1..30`). Check one pair before
+increasing the count. Stop if the wrong view appears.
+The injector waits for the phone to open the touch device before timing the first gesture.
+The tool checks before each pair and stops at 42 °C case or 95 °C SoC.
+Use `--period-ms 2000` separately to allow slow animations to settle.
+Check `transition-evidence` for interrupted and completed Control Center animations.
+
+Each line counts KMS commits in the half-open interval beginning with
+the device's touch-down time. At 120 Hz, 72 commits fit in 600 ms.
+The longest gap and counts over 12.5 and 20 ms include gaps clipped at
+both window edges. A missing timestamp boundary invalidates the score.
+Read the pre-run and subsequent thermal samples alongside each capture.
+Five-second samples can miss short peaks. A steady display can repeat
+the same content. Verify real transitions separately using the UTC
+capture time and the guest's display-layout timeline. The offline
+command counts complete cycles across the entire supplied log, including
+earlier activity. Missing layout events leave success unverified.
+
+`oneios-tool phone ikernel diag` prints controller FPS, last frame retirement, Samsung
+VRR and ALPM, the `vrr_lfd` client requests and result, and the loaded `msm_drm` GNU
+build ID from `/sys/module/msm_drm/notes/.note.gnu.build-id` when available.
+A zero frame count means no new display frames in the sample. Neither the count nor
+the LFD policy establishes the panel's self-refresh frequency.
+
+The same diagnostic requests a bounded RGB comparison on native direct
+linear AB24 or XB24 scanout. Use `oneios-tool phone log --grep 'RGB changes:'`
+for the asynchronous result. Up to 24 adjacent pairs are compared.
+Only counts leave the worker. No pairs means no comparison was possible.
+Run timing measurements separately from this diagnostic.
+
+For native GPU stalls run `oneios-tool phone ikernel diag --stacks --save boot.log`.
+The terminal includes the last one-second thread sample from Android top.
+Match TIDs with the GPU host stacks in the saved log to identify hot workers.
+
+`oneios-tool phone ikernel status` reports the takeover root separately from the
+standalone root. It distinguishes image SAPD kit presence from a live `GET /readyz`
+response on the phone. It does not send a signing request or submit account information.
+The counters distinguish the current listener from saved log history where possible.
+DNS failure counts remain visible after a later warm-up timeout. Live uplink status
+reports the type of connection and whether an address, gateway and DNS servers are
+available. The USB summary shows counts and a numeric error code when present.
+
+`phone ikernel sync-v54` now creates only missing SystemConfiguration seeds.
+Existing `com.apple.wifi.plist`, `NetworkInterfaces.plist` and `preferences.plist`
+stay on the phone with their current contents, metadata and user choices.
+
+The V54 camera update in `phone ikernel sync-v54 --camera-provider FILE`
+uses the signed ISP.mediacapture with the matching native camera bridge.
+Stage matching `camctl` and `oneios-camera` binaries first. The default
+`--camera-lenses auto` reads HAL characteristics. Only older SM-S928 runtimes
+without inventory support use the original profile automatically. Use `hal`
+to require enumeration or `s24` to restore the SM-S928 profile explicitly.
+With Camera open, `phone camera-photo BASE --tap X Y` taps the confirmed
+shutter position once in screen percentages and privately copies the one
+new JPEG or HEIC. The image remains in Photos. See the
+[capture checks](../../docs/port-handoff/rear-hal.md).
+Existing format choices and the selected lens survive migration. A failed
+read stops the update. A concurrent preference change skips that file
+instead of overwriting it. See [camera deployment](../../docs/building.md#updating-native-v54-camera-support).
+
+### Native Metal source selection
+
+`oneios-tool build ikernel gpu --gpu-parts lib` builds the Android library and
+compiler with Metal2Vulkan `a8ff25327`. The builder applies the selected
+[iDroid 4bab8721 patches](https://github.com/tiann/iDroid/tree/4bab87218827e9e350e56895a2470362c061c0e1/gpu/patches/metal2vulkan)
+one at a time in series order. Keep each local adaptation in
+[`metal2vulkan-base`](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base)
+and identify the iDroid patch it replaces. The GPU host overlays follow
+the Android series, then the userland overlays. See [the reference pins](../../docs/references.md#native-runtime-reference-pin)
+for the other GPU sources.

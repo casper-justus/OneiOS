@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 21:26:29 -0600
+Subject: [PATCH] runtime: bind the arrays again after a write on Qualcomm's driver
+
+Adapted from tiann/iDroid 4bab87218827e9e350e56895a2470362c061c0e1
+gpu/patches/metal2vulkan/0033-runtime-bind-the-arrays-again-after-a-write-on-Qualc.patch
+---
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index 6d9470e00961ddb23471aefbfa35fa5b6336df7b..6aab6bc497903a43fa7d9b3082c24471b0479c05 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -81,6 +81,7 @@ use crate::Device;
+ use ash::vk;
+ use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
+ use std::ops::Range;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::Mutex;
+
+ /// A sampled element's view and the layout its image is in whenever work samples it.
+@@ -799,6 +800,8 @@ pub(crate) struct Arrays {
+     /// Fallback zeroed views where `VK_EXT_robustness2::nullDescriptor` is absent.
+     fallback: Option<NullFallback>,
+     occupancy: Option<Mutex<Occupancy>>,
++    /// How many times an element of set 1 or set 2 was written ([`Arrays::writes`]).
++    writes: AtomicU64,
+     pub(crate) grants: Mutex<Grants>,
+     /// The sampler each sampler array's element at each index holds, plain, comparison and
+     /// integer texture, as last written: a default, or a sampler the index's owner holds, so a
+@@ -862,11 +865,26 @@ impl Arrays {
+         Some((self.fallback?.occupancy_buffer, offset, bytes))
+     }
+
+-    /// Set 1, which each command buffer binds once, before its first pipeline.
++    /// Set 1, which each command buffer binds before its first pipeline, and again where the
++    /// device does not show a bound set's later writes (`Core::rebinds_arrays`).
+     pub(crate) fn set(&self) -> vk::DescriptorSet {
+         self.set
+     }
+
++    /// How many times an element of set 1 or set 2 was written. A command buffer on a device
++    /// that does not show a bound set's later writes to its commands (`Core::rebinds_arrays`)
++    /// keeps the count its bind of the sets saw, and binds them again before a draw or a dispatch
++    /// that finds another: every write counts after its `vkUpdateDescriptorSets` returned, so a
++    /// command recorded once a texture, a sampler or a level run is made finds its write counted.
++    pub(crate) fn writes(&self) -> u64 {
++        self.writes.load(Ordering::SeqCst)
++    }
++
++    /// An element of set 1 or set 2 was written ([`writes`](Self::writes)).
++    fn wrote(&self) {
++        self.writes.fetch_add(1, Ordering::SeqCst);
++    }
++
+     /// The set layouts of every pipeline: set 0, then set 1.
+     pub(crate) fn set_layouts(&self) -> [vk::DescriptorSetLayout; 2] {
+         [self.first, self.layout]
+@@ -1280,6 +1298,7 @@ impl Arrays {
+         // element written is the index's owner's alone, and a null image or buffer view is a null
+         // descriptor under `nullDescriptor`.
+         unsafe { device.update_descriptor_sets(&writes[..count], &[]) };
++        self.wrote();
+     }
+
+     /// For the device tests: how many `vkUpdateDescriptorSets` calls placements and vacatings of
+@@ -1537,6 +1556,7 @@ impl Arrays {
+         // update-unused-while-pending, so elements of other owners may be written meanwhile, and
+         // a null image view is a null descriptor under `nullDescriptor`.
+         unsafe { device.update_descriptor_sets(&[write], &[]) };
++        self.wrote();
+         if let Some(bits) = &self.occupancy {
+             let mut bits = lock(bits);
+             for (i, &view) in views.iter().enumerate() {
+@@ -1600,6 +1620,7 @@ impl Arrays {
+         // SAFETY: the caller's contract; the bindings are update-after-bind and
+         // update-unused-while-pending, so elements of other owners may be written meanwhile.
+         unsafe { device.update_descriptor_sets(&writes, &[]) };
++        self.wrote();
+     }
+
+     /// Destroys set 1.
+@@ -1800,6 +1821,7 @@ impl Made {
+             plain,
+             compare,
+             fallback: self.fallback,
++            writes: AtomicU64::new(0),
+             grants: Mutex::new(Grants::new()),
+             samplers: Mutex::new(
+                 vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 241639f67cc48f85c0f41ad13fd90cdb77afc648..fd0a121cfec47a078d7c5d76b79d2ea8fc06a762 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -279,6 +279,15 @@ pub(crate) struct Core {
+     /// Whether the device needs the Adreno 840 FlexRender two-subpass own-inputs workaround
+     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
+     pub(crate) adreno_two_subpasses: bool,
++    /// Whether a command buffer binds sets 1 and 2 again before a draw or a dispatch recorded
++    /// after one of their elements was written (`Arrays::writes`): on Qualcomm's driver
++    /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`), whose commands read an update-after-bind set as it
++    /// was when the command buffer bound it, not as it is when they run. Measured on an Adreno
++    /// 830 (driver 0x80320040): a draw recorded after its texture's element was written, in a
++    /// command buffer that bound set 1 before the write, sampled what the element held at the
++    /// bind, the image of a texture since released; bound again before the draw, it sampled its
++    /// texture.
++    pub(crate) rebinds_arrays: bool,
+     pub(crate) counters: Counters,
+     /// What the device's timestamps count.
+     pub(crate) ticks: Ticks,
+@@ -1190,6 +1199,11 @@ impl Device {
+             max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
+             max_vertex_stride: limits.max_vertex_input_binding_stride,
+         };
++        let qualcomm = capabilities
++            .driver_bugs
++            .contains(&crate::floor::DriverBug::StaleAttachmentReads);
++        let adreno_two_subpasses = qualcomm;
++        let rebinds_arrays = qualcomm;
+         // On aarch64 Android with ARM's proprietary Mali driver, data caches are architecturally
+         // PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to Point of Coherency covers
+         // all virtual aliases of the same physical page (including cross-process memfd mappings),
+@@ -1198,7 +1212,9 @@ impl Device {
+         imports.non_coherent_host_import =
+             cfg!(all(target_os = "android", target_arch = "aarch64"))
+                 && coherence.is_some()
+-                && vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;
++                && capabilities
++                    .driver_bugs
++                    .contains(&crate::floor::DriverBug::NonCoherentHostImports);
+         let resolve_modes = ResolveModes {
+             depth: vulkan12.supported_depth_resolve_modes,
+             stencil: vulkan12.supported_stencil_resolve_modes,
+@@ -1236,7 +1252,8 @@ impl Device {
+             coherence,
+             device_local,
+             unified_memory,
+-            adreno_two_subpasses: vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY,
++            adreno_two_subpasses,
++            rebinds_arrays,
+             counters,
+             ticks,
+             calibrated,
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 39590aceee82cbdeaa9a80e228793efbd61ac338..39c2368b8834ea8814929d694a583b74122d74c2 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -69,6 +69,18 @@ const ROWS: &[Row] = rows! {
+         versions: 0..,
+         repro: "crates/metal2vulkan-devtools/examples/pipeline_library_repro/main.rs",
+     },
++    DriverBug {
++        bug: DriverBug::StaleAttachmentReads,
++        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
++        versions: 0..,
++        repro: "crates/metal2vulkan-runtime/src/tests/fetch.rs",
++    },
++    DriverBug {
++        bug: DriverBug::NonCoherentHostImports,
++        driver: vk::DriverId::ARM_PROPRIETARY,
++        versions: 0..,
++        repro: "crates/metal2vulkan-runtime/src/tests/import.rs",
++    },
+ };
+
+ /// The bugs of the rows that apply to a driver of ID `driver` at version `version`, in the table's
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 63f5faaaf1d0423972c7639a096829dac74fac19..bae7dc7434c4d90bf756e11fbc5e0ae787032958 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1316,6 +1316,10 @@ pub enum DriverBug {
+     /// [`Capabilities::pipeline_libraries`] is false and device creation enables neither
+     /// extension of [`PIPELINE_LIBRARY_EXTENSIONS`].
+     PipelineLibraries,
++    /// Split the first attachment read and rebind descriptor arrays after updates.
++    StaleAttachmentReads,
++    /// Imported host pointers can lack a coherent memory type.
++    NonCoherentHostImports,
+ }
+
+ /// No Metal counterpart: one item of the floor that a device lacks.
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 34fac806f86656def1a516df1a4bf1ed6131ef96..ac8cec324cc2482e34305d671e9d5b8afc4ebade 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -42,16 +42,19 @@ fn the_pipeline_library_row_applies_to_amdvlk_alone() {
+         for driver in (0..=64).map(vk::DriverId::from_raw) {
+             let bugs = applying_to(driver, version);
+             let id = driver.as_raw();
+-            assert!(
+-                driver == amdvlk || bugs.is_empty(),
+-                "driver ID {id} at {version:#x}: {bugs:?}"
+-            );
++            let want: &[DriverBug] = match driver {
++                vk::DriverId::AMD_OPEN_SOURCE => &[DriverBug::PipelineLibraries],
++                vk::DriverId::ARM_PROPRIETARY => &[DriverBug::NonCoherentHostImports],
++                vk::DriverId::QUALCOMM_PROPRIETARY => &[DriverBug::StaleAttachmentReads],
++                _ => &[],
++            };
++            assert_eq!(bugs, want, "driver ID {id} at {version:#x}");
+         }
+     }
+ }
+
+ /// Every device of the cfg's kind holds the rows of its driver: the pipeline-library row and no
+-/// graphics pipeline libraries where Vulkan names AMD's open-source driver, and no row elsewhere.
++/// graphics pipeline libraries where Vulkan names AMD's open-source driver, and the Android-specific rows on their respective drivers.
+ /// Its capabilities line is printed, for the leg's log.
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ #[test]
+@@ -75,11 +78,7 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+             .unwrap_or_else(|below| panic!("{name}: {below}"));
+         println!("capabilities: {name}: {capabilities:?}");
+         let amdvlk = driver.driver_id == vk::DriverId::AMD_OPEN_SOURCE;
+-        let want: &[DriverBug] = if amdvlk {
+-            &[DriverBug::PipelineLibraries]
+-        } else {
+-            &[]
+-        };
++        let want = applying_to(driver.driver_id, version);
+         assert_eq!(
+             capabilities.driver_bugs,
+             want,

@@ -55,10 +55,23 @@ pub struct MediaCodecParams {
 
 /// Resolution- and framerate-scaled default bitrate (bps) for streaming video when the guest has not set an explicit
 /// `V4L2_CID_MPEG_VIDEO_BITRATE`. Yields ~1.2 Mbps at 480p30, ~3.7 Mbps at 720p30, ~8.3 Mbps at 1080p30, ~16.6 Mbps at
-/// 1080p60, clamped to `[500 kbps, 25 Mbps]`.
+/// 1080p60, clamped to `[500 kbps, 25 Mbps]`; from 3840x2160 up (a 4K recording, 2026-12-10) to `[500 kbps, 100 Mbps]`:
+/// ~33 Mbps at 4K30, ~66 Mbps at 4K60 (an iPhone records 4K60 HEVC at about 50 Mbps: a guess, not measured here).
 pub fn default_streaming_bitrate(width: u32, height: u32, fps: u32) -> i32 {
-    let bps = u64::from(width) * u64::from(height) * 4 * u64::from(fps.max(1)) / 30;
-    bps.clamp(500_000, 25_000_000) as i32
+    let pixels = u64::from(width) * u64::from(height);
+    let bps = pixels * 4 * u64::from(fps.max(1)) / 30;
+    let top = if pixels >= 3840 * 2160 { 100_000_000 } else { 25_000_000 };
+    bps.clamp(500_000, top) as i32
+}
+
+/// A camera recording's HEVC bitrate (a video size, no bitrate from the guest), about an iPhone's (2026-12-12): 5/4 of
+/// [`default_streaming_bitrate`], 10.4 Mbit/s at 1080p30, 41 at 4K30, 4.6 at 720p30 (an iPhone's 1080p30 HEVC movie
+/// is about 10 Mbit/s). AirPlay and screen recordings (H.264, other sizes) keep the streaming default.
+pub fn camera_hevc_bitrate(width: u32, height: u32, fps: u32) -> i32 {
+    let pixels = u64::from(width) * u64::from(height);
+    let bps = pixels * 5 * u64::from(fps.max(1)) / 30;
+    let top = if pixels >= 3840 * 2160 { 100_000_000 } else { 25_000_000 };
+    bps.clamp(500_000, top) as i32
 }
 
 /// Maps V4L2 [`EncoderConfig`] into concrete MediaCodec parameters, preserving still-image HEVC defaults (CQ quality
@@ -72,7 +85,7 @@ pub fn resolve_codec_params(
     cq_allowed: bool,
 ) -> MediaCodecParams {
     let fps = if config.fps > 0 { config.fps.clamp(1, 240) as i32 } else { 30 };
-    let streaming = config.is_streaming(codec);
+    let streaming = config.is_streaming_at(codec, width, height);
     let i_frame_interval_sec = match config.gop_frames {
         Some(0 | 1) => 0,
         Some(gop) => gop.div_ceil(fps as u32).max(1) as i32,
@@ -104,6 +117,8 @@ pub fn resolve_codec_params(
     };
     let bitrate_bps = if config.bitrate_bps > 0 {
         config.bitrate_bps.clamp(64_000, 200_000_000) as i32
+    } else if streaming && codec == crate::proto::MEDIA_PIXFMT_HEVC && crate::backend::video_size(width, height) {
+        camera_hevc_bitrate(width, height, fps as u32)
     } else if streaming {
         default_streaming_bitrate(width, height, fps as u32)
     } else {
@@ -197,6 +212,11 @@ pub trait Codec: Send {
     }
     /// Updates the running encoder's target bitrate (`AMediaCodec_setParameters` with `"video-bitrate"`).
     fn set_bitrate(&mut self, _bitrate_bps: i32) -> bool {
+        true
+    }
+    /// Takes the codec out of its end of stream (`AMediaCodec_flush`: a codec in synchronous mode runs again from its
+    /// next input buffer); whether it did.
+    fn flush(&mut self) -> bool {
         true
     }
 }
@@ -339,12 +359,37 @@ pub struct CodecSession<C: Codec> {
     codec: C,
     layout: Layout,
     coding: Coding,
+    /// a drain's end of stream is in the codec and has not come out yet
     eos_queued: bool,
+    /// the codec was given an end of stream: it takes no frame until it is flushed
+    ended: bool,
 }
+
+/// The encoders flushed after a drain to code again, this process (the helper's 60 s line).
+pub static RESTARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl<C: Codec> CodecSession<C> {
     pub fn new(codec: C, layout: Layout, coding: Coding) -> CodecSession<C> {
-        CodecSession { codec, layout, coding, eos_queued: false }
+        CodecSession { codec, layout, coding, eos_queued: false, ended: false }
+    }
+
+    /// A codec past its end of stream flushed before its next frame or drain (2026-12-11, zm110). CMCapture keeps one
+    /// compression session for every movie of a camera session and completes its frames at each stop. The first
+    /// movie's stop drained the codec for good: the second movie's frames went into a codec at its end of stream (host
+    /// `session 15: 10 s: frames in 9, coded 0`, closed with 8 not coded), its drain was answered with no end of
+    /// stream of the codec's, and the guest's encoder held the frames it had given, every buffer of the camera's
+    /// preview pool, until the camera's graph stopped a minute later. A drain whose end never came out (the helper
+    /// answers the guest after 2 s anyway) ends the same way.
+    fn restart(&mut self) -> Result<(), i32> {
+        if !self.ended {
+            return Ok(());
+        }
+        if !self.codec.flush() {
+            return Err(libc::EIO);
+        }
+        (self.ended, self.eos_queued) = (false, false);
+        RESTARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -353,6 +398,9 @@ impl<C: Codec> Session for CodecSession<C> {
         if frame.len() < self.layout.frame_bytes() {
             return Err(libc::EINVAL);
         }
+        // the first frame after a drain is a key frame: the movie that starts there opens with one
+        let force_key = force_key || self.ended;
+        self.restart()?;
         let ix = self.codec.dequeue_input(10_000);
         if ix < 0 {
             return Err(libc::EAGAIN);
@@ -388,12 +436,14 @@ impl<C: Codec> Session for CodecSession<C> {
         if self.eos_queued {
             return Ok(());
         }
+        self.restart()?; // a drain after a drain: its own end of stream
         let ix = self.codec.dequeue_input(10_000);
         if ix < 0 {
             return Err(libc::EAGAIN);
         }
         self.eos_queued = self.codec.queue_input(ix as usize, 0, 0, BUFFER_FLAG_END_OF_STREAM);
         if self.eos_queued {
+            self.ended = true;
             Ok(())
         } else {
             Err(libc::EIO)
@@ -425,6 +475,9 @@ impl<C: Codec> Session for CodecSession<C> {
             _ => {}
         }
         p.eos = info.flags & BUFFER_FLAG_END_OF_STREAM != 0;
+        if p.eos {
+            self.eos_queued = false; // the drain is over; `ended` flushes the codec before its next frame or drain
+        }
         self.codec.release_output(ix);
         result.map(|()| p)
     }
@@ -488,6 +541,7 @@ mod ffi {
         ) -> i32;
         fn AMediaCodec_start(c: *mut AMediaCodec) -> i32;
         fn AMediaCodec_stop(c: *mut AMediaCodec) -> i32;
+        fn AMediaCodec_flush(c: *mut AMediaCodec) -> i32;
         fn AMediaCodec_delete(c: *mut AMediaCodec) -> i32;
         fn AMediaCodec_setParameters(c: *mut AMediaCodec, params: *const AMediaFormat) -> i32;
         fn AMediaCodec_getInputFormat(c: *mut AMediaCodec) -> *mut AMediaFormat;
@@ -879,6 +933,11 @@ mod ffi {
             unsafe { AMediaCodec_releaseOutputBuffer(self.0, index, false) };
         }
 
+        fn flush(&mut self) -> bool {
+            // SAFETY: our started codec, in synchronous mode (no callback set): after the flush it takes input again.
+            unsafe { AMediaCodec_flush(self.0) == AMEDIA_OK }
+        }
+
         fn request_sync(&mut self) -> bool {
             // SAFETY: started codec; AMediaFormat created and deleted here; "request-sync" = 1 triggers an immediate
             // IDR frame on the next queued input buffer (AMediaCodec_setParameters is API 26+).
@@ -995,6 +1054,9 @@ mod tests {
         busy: bool,
         refuse: bool,
         refuse_params: bool,
+        /// an end of stream was queued: as MediaCodec, no input is taken until a flush
+        ended: bool,
+        flushes: usize,
     }
 
     impl Codec for Fake {
@@ -1010,6 +1072,9 @@ mod tests {
         }
         fn queue_input(&mut self, index: usize, size: usize, pts_us: u64, flags: u32) -> bool {
             self.queued.push((index, size, pts_us, flags));
+            if self.ended {
+                return false;
+            }
             if size > 0 {
                 let info = BufferInfo {
                     offset: 2,
@@ -1023,6 +1088,7 @@ mod tests {
             }
             if flags & BUFFER_FLAG_END_OF_STREAM != 0 {
                 self.outputs.push((Vec::new(), BufferInfo { flags, ..Default::default() }));
+                self.ended = true;
             }
             !self.refuse
         }
@@ -1050,6 +1116,12 @@ mod tests {
             self.bitrates.push(bitrate_bps);
             !self.refuse_params
         }
+        fn flush(&mut self) -> bool {
+            self.flushes += 1;
+            self.outputs.clear();
+            self.ended = false;
+            true
+        }
     }
 
     /// A 2x2 NV12 frame: Y 1 2 3 4, then one chroma pair 5 6.
@@ -1070,6 +1142,39 @@ mod tests {
         assert_eq!(s.poll(&mut buf), Ok(Polled { eos: true, ..Polled::default() }));
         assert_eq!(s.codec.released, [0, 0]);
         assert_eq!(s.coding(), Coding::Eight);
+    }
+
+    /// zm110: CMCapture's second movie on the same compression session. After the first drain's end the codec is
+    /// flushed once, the next frame is a key frame and is coded, and the second drain has its own end of stream.
+    #[test]
+    fn a_second_movie_after_a_drain() {
+        let layout = Layout::new(1, 1, 2, 2, 2, 2);
+        let mut s = CodecSession::new(Fake { cap: 16, ..Default::default() }, layout, Coding::Eight);
+        let mut buf = [0u8; 32];
+        assert_eq!(s.feed(&NV12_2X2, 1, false), Ok(()));
+        assert_eq!(s.drain(), Ok(()));
+        assert_eq!(s.poll(&mut buf).map(|p| p.bytes), Ok(6));
+        assert_eq!(s.poll(&mut buf), Ok(Polled { eos: true, ..Polled::default() }));
+        assert_eq!(s.codec.flushes, 0); // not before the next frame
+        assert_eq!(s.feed(&NV12_2X2, 2, false), Ok(()));
+        assert_eq!(s.codec.flushes, 1);
+        assert_eq!(s.codec.sync_requests, [s.codec.queued.len() - 1]); // a key frame asked just before it
+        assert_eq!(s.poll(&mut buf), Ok(Polled { bytes: 6, key: true, pts_us: 2, eos: false }));
+        assert_eq!(s.feed(&NV12_2X2, 3, false), Ok(()));
+        assert_eq!(s.codec.flushes, 1); // once a drain
+        assert_eq!(s.poll(&mut buf).map(|p| p.pts_us), Ok(3));
+        assert_eq!(s.drain(), Ok(()));
+        assert_eq!(s.poll(&mut buf), Ok(Polled { eos: true, ..Polled::default() }));
+        // a drain right after a drain's end: flushed, and its own end of stream
+        assert_eq!(s.drain(), Ok(()));
+        assert_eq!(s.codec.flushes, 2);
+        assert_eq!(s.poll(&mut buf), Ok(Polled { eos: true, ..Polled::default() }));
+        // a drain whose end never came out (the helper answers the guest after 2 s anyway): the next frame flushes too
+        assert_eq!(s.drain(), Ok(()));
+        assert_eq!(s.codec.flushes, 3);
+        assert_eq!(s.feed(&NV12_2X2, 4, false), Ok(()));
+        assert_eq!(s.codec.flushes, 4);
+        assert_eq!(s.poll(&mut buf).map(|p| p.pts_us), Ok(4));
     }
 
     #[test]
@@ -1246,7 +1351,36 @@ mod tests {
             }
         );
         assert_eq!(default_streaming_bitrate(256, 256, 30), 500_000);
-        assert_eq!(default_streaming_bitrate(3840, 2160, 60), 25_000_000);
+        assert_eq!(default_streaming_bitrate(3840, 2160, 60), 66_355_200); // 4K: up to 100 Mbps
+        assert_eq!(default_streaming_bitrate(3840, 2160, 240), 100_000_000);
+        assert_eq!(default_streaming_bitrate(1440, 3120, 60), 25_000_000); // below 4K: the 25 Mbps cap as before
+                                                                           // An HEVC recording (a video size, no control from the guest): streaming, not the still-image settings.
+        for (w, h) in [(1920, 1080), (3840, 2160), (1080, 1920), (1280, 720), (1920, 1440)] {
+            let p = resolve_codec_params(MEDIA_PIXFMT_HEVC, w, h, &EncoderConfig::default(), true);
+            assert!(
+                p.bitrate_mode == BITRATE_MODE_VBR && p.i_frame_interval_sec == 2 && p.quality.is_none(),
+                "{w}x{h}"
+            );
+            assert!(p.prepend_headers && p.max_bframes == Some(0));
+        }
+        // Other HEVC sizes keep the still-image settings: tiles, thumbnails, a full photo, a screen.
+        for (w, h) in [(512, 512), (256, 256), (4032, 3024), (1179, 2556)] {
+            let p = resolve_codec_params(MEDIA_PIXFMT_HEVC, w, h, &EncoderConfig::default(), true);
+            assert!(p.bitrate_mode == BITRATE_MODE_CQ && p.i_frame_interval_sec == 0, "{w}x{h}");
+        }
+        // ... at an iPhone's bitrate (2026-12-12): 10.4 Mbit/s at 1080p30, 41.5 at 4K30.
+        let movie = resolve_codec_params(MEDIA_PIXFMT_HEVC, 1920, 1080, &EncoderConfig::default(), true);
+        assert_eq!(movie.bitrate_bps, 10_368_000);
+        assert_eq!(
+            resolve_codec_params(MEDIA_PIXFMT_HEVC, 3840, 2160, &EncoderConfig::default(), true).bitrate_bps,
+            41_472_000
+        );
+        // The guest's own bitrate still wins.
+        let asked = EncoderConfig { bitrate_bps: 6_000_000, ..Default::default() };
+        assert_eq!(resolve_codec_params(MEDIA_PIXFMT_HEVC, 1920, 1080, &asked, true).bitrate_bps, 6_000_000);
+        // A CQ or all-intra request at a video size stays still-image.
+        let cq = EncoderConfig { bitrate_mode: BitrateMode::Cq, ..Default::default() };
+        assert_eq!(resolve_codec_params(MEDIA_PIXFMT_HEVC, 1920, 1080, &cq, true).i_frame_interval_sec, 0);
 
         // Explicit streaming HEVC (CBR 6 Mbps, 60 fps, GOP 120 frames = 2 s).
         let stream_cfg = EncoderConfig {

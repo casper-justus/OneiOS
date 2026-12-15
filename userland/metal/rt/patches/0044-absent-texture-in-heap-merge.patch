@@ -1,0 +1,600 @@
+# A removed [[texture(n)]] merged with an argument buffer's texture is the heap's null handle
+#
+# CMImaging's `StyleEngine::Apply` (iOS Camera's still pipeline, Photographic Styles) reads its
+# input from an argument buffer (`crgTextures.input.m_texture`) under the function constant `crg`;
+# the plain `[[texture(0)]] input` is declared only under `notCRG`, so with `crg` true a function
+# constant removes it. A `phi` at the edge of the valid region still merges the member's handle with
+# `input`: its roots are `{Param(1), Dynamic}`, a static candidate beside a heap handle, and
+# `memory::handles::domain` refused the whole pipeline `ArgumentBufferTextures NotImplemented`
+# (cameracaptured: "Error compiling shaders (err=-73465)", no photo). A removed texture has no
+# value in Metal (the static domain already makes it the absent handle), so a heap texture handle
+# now admits a removed single texture parameter among its roots as the heap's null handle: the
+# handle domain, the heap groups and the null-handle test accept it, a `select` takes it as
+# `NULL_HANDLE`, and a phi's incoming copy stores `NULL_HANDLE` (element 0), never the static
+# `ABSENT_HANDLE` (u32::MAX), which indexes no heap element. A present texture merged with a heap
+# handle, a removed table and a removed sampler stay refused. Test: `tests::engine_absent_heap_merge`.
+diff --git a/crates/metal2vulkan/src/lower/access/handle.rs b/crates/metal2vulkan/src/lower/access/handle.rs
+index e6a65a5..4dc7d49 100644
+--- a/crates/metal2vulkan/src/lower/access/handle.rs
++++ b/crates/metal2vulkan/src/lower/access/handle.rs
+@@ -403,6 +403,33 @@ fn handle_operand(cx: &SelectCx<'_>, v: Value, class: HandleClass) -> Result<Han
+     Ok(HandleOperand::Value(operand(cx, v)?))
+ }
+ 
++/// Operand `v` of a merge (`select`) whose result `here` is a `class` handle: a removed texture
++/// parameter merged into a heap texture handle is the heap's null handle
++/// (`memory::handles::absent_texture`), every other operand [`handle_operand`]'s.
++fn merge_operand(
++    cx: &SelectCx<'_>,
++    here: Value,
++    v: Value,
++    class: HandleClass,
++) -> Result<HandleOperand, Error> {
++    if heap_absent_operand(cx.memory, here, v) {
++        return Ok(HandleOperand::Const(NULL_HANDLE));
++    }
++    handle_operand(cx, v, class)
++}
++
++/// Whether operand `v` of the merge defining `here` is a removed texture parameter that the heap
++/// texture handle `here` takes as its null handle (`memory::handles`, "Absent textures in a heap
++/// merge").
++pub fn heap_absent_operand(
++    mp: &crate::memory::static_root::MemoryPlan,
++    here: Value,
++    v: Value,
++) -> bool {
++    handles::absent_texture_param(&mp.abi, v)
++        && handles::heap_handle(mp, here) == Some(HandleClass::Texture)
++}
++
+ /// The lowered representation of a handle (a `u32` handle index) or a handle-array offset (a
+ /// `u32` byte offset), `None` for any other value.
+ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>, Error> {
+@@ -673,8 +700,8 @@ pub fn select(
+                     (id(*t)?, id(*f)?)
+                 }
+                 (Some(class), _) => (
+-                    handle_operand(cx, *t, class)?,
+-                    handle_operand(cx, *f, class)?,
++                    merge_operand(cx, here, *t, class)?,
++                    merge_operand(cx, here, *f, class)?,
+                 ),
+                 (None, class) if array_class(cx, *t) == class && array_class(cx, *f) == class => (
+                     HandleOperand::Value(operand(cx, *t)?),
+diff --git a/crates/metal2vulkan/src/lower/access/pointer.rs b/crates/metal2vulkan/src/lower/access/pointer.rs
+index 51465bc..ce30ffa 100644
+--- a/crates/metal2vulkan/src/lower/access/pointer.rs
++++ b/crates/metal2vulkan/src/lower/access/pointer.rs
+@@ -674,9 +674,33 @@ pub fn phi_incoming(
+             }
+         }
+     }
++    // A removed texture parameter merged into a heap texture handle is the heap's null handle
++    // (`memory::handles`, "Absent textures in a heap merge"), not the static absent handle.
++    if absent_into_heap(cx, phi, src) {
++        return k32(fb, crate::memory::handles::NULL_HANDLE);
++    }
+     cx.operand(fb, src)
+ }
+ 
++/// Whether incoming value `src` of phi `phi` is a removed texture parameter and `phi` a heap
++/// texture handle (one the texture family grouped, `memory::handles::HeapGroups`): the handle
++/// domain admits a removed parameter into a heap handle only as the heap's null handle
++/// (`memory::handles::absent_texture`), so `src` is one.
++fn absent_into_heap(cx: &EmitCx<'_>, phi: ValueId, src: ValueId) -> bool {
++    let Some(Value::Inst(at)) = cx.plan.values.value(phi) else {
++        return false;
++    };
++    let absent = cx
++        .plan
++        .values
++        .value(src)
++        .and_then(|v| super::handle::absent_param(cx.entry, v))
++        .is_some();
++    absent
++        && phi_ty(cx, phi) == Some(DemoteTy::HandleIndex)
++        && (cx.plan.families.texture.heap_groups.as_ref()).is_some_and(|g| g.group(at).is_some())
++}
++
+ /// The lowered type of phi `phi`.
+ fn phi_ty(cx: &EmitCx<'_>, phi: ValueId) -> Option<DemoteTy> {
+     cx.plan
+diff --git a/crates/metal2vulkan/src/memory/handles.rs b/crates/metal2vulkan/src/memory/handles.rs
+index a9c2349..29fef8b 100644
+--- a/crates/metal2vulkan/src/memory/handles.rs
++++ b/crates/metal2vulkan/src/memory/handles.rs
+@@ -39,6 +39,18 @@
+ //! that `phi`, `select`, `freeze`, and casts merge, so the texture family declares one heap class
+ //! per group from all of its uses, as it declares one image per slot.
+ //!
++//! **Absent textures in a heap merge**. A texture parameter a function constant removed
++//! (`Entry::absent_handles`) is not a static candidate a heap handle must keep apart: Metal
++//! declares no such argument in the specialized function and gives a read through it no value,
++//! as the static domain's absent handle does. A heap texture handle's roots may therefore hold
++//! such a parameter beside `Dynamic` ([`absent_texture`]), and the parameter itself, as an operand
++//! of a `phi` or `select` that makes the heap handle, is the heap's null handle there (element
++//! [`NEUTRAL_ELEMENT`], what a nil member's handle is), never the static [`ABSENT_HANDLE`], which
++//! indexes no heap array. The shape is a kernel whose argument-buffer texture replaces a
++//! `[[texture(n)]]` one under a function constant, both reaching one merge (`notAB ? t :
++//! ab.member.texture`, with `t` removed where `notAB` is false). Any other value whose only roots
++//! are removed parameters, a removed table, and a removed sampler stay refused.
++//!
+ //! **The out-of-bounds alpha**. A texture entry's flags carry [`FLAG_OUT_OF_BOUNDS_ALPHA_ONE`] when
+ //! the resident texture's pixel format has no alpha, whose out-of-bounds read then returns alpha 1,
+ //! as Metal's read of such a texture bound to a slot does (no heap texture was measured). A module
+@@ -508,18 +520,35 @@ impl Domain {
+     }
+ }
+ 
+-/// Whether every root of `roots` is `Dynamic` or null, with at least one `Dynamic`.
+-fn heap_roots(roots: &[Root]) -> bool {
++/// Whether every root of `roots` is `Dynamic`, null, or (for a texture) a texture parameter a
++/// function constant removed ([`absent_texture`]), with at least one `Dynamic`.
++fn heap_roots(abi: &AbiIndex, class: HandleClass, roots: &[Root]) -> bool {
+     // Sets are interned sorted.
+     roots.binary_search(&Root::Dynamic).is_ok()
+-        && roots
+-            .iter()
+-            .all(|r| matches!(r, Root::Dynamic | Root::Null))
++        && roots.iter().all(|r| match r {
++            Root::Dynamic | Root::Null => true,
++            Root::Param(p) => class == HandleClass::Texture && absent_texture(abi, *p),
++            _ => false,
++        })
++}
++
++/// Whether parameter `p` is a single texture a function constant removed: the absent handle,
++/// which a heap texture handle merging it takes as its null handle (the module docs, "Absent
++/// textures in a heap merge"). A removed table is not one.
++pub fn absent_texture(abi: &AbiIndex, p: u32) -> bool {
++    abi.absent(p) == Some(HandleClass::Texture) && abi.handle_array(p).is_none()
++}
++
++/// Whether `v` is a removed texture parameter ([`absent_texture`]) itself, the operand a heap
++/// texture handle's merge takes as the null handle.
++pub fn absent_texture_param(abi: &AbiIndex, v: Value) -> bool {
++    matches!(v, Value::Arg(a) if absent_texture(abi, a.raw()))
+ }
+ 
+ /// The domain of texture or sampler handle `v` of class `class`: a heap handle, or the static
+ /// candidates of [`candidates`] (whose refusals it keeps). A handle that mixes static candidates
+-/// with a heap handle is not implemented.
++/// with a heap handle is not implemented, but for a removed texture parameter, the heap's null
++/// there ([`heap_roots`]).
+ ///
+ /// Metered as [`candidates`]: a work unit for the search for a dynamic root (the set is sorted),
+ /// then [`candidates`]' walk.
+@@ -537,7 +566,9 @@ pub fn domain(
+             if c != class {
+                 return Err(not_implemented(Feature::HandleAsPointer));
+             }
+-            if !matches!(class, HandleClass::Texture | HandleClass::Sampler) || !heap_roots(roots) {
++            if !matches!(class, HandleClass::Texture | HandleClass::Sampler)
++                || !heap_roots(&mp.abi, class, roots)
++            {
+                 return Err(not_implemented(Feature::ArgumentBufferTextures));
+             }
+             return Ok(Domain::Heap);
+@@ -547,12 +578,12 @@ pub fn domain(
+ }
+ 
+ /// The class of `v` when it is a heap texture or sampler handle (the value of an instruction
+-/// whose every root is `Dynamic` or null, with a `Dynamic` one).
++/// whose every root is `Dynamic` or null, with a `Dynamic` one: [`heap_roots`]).
+ pub fn heap_handle(mp: &MemoryPlan, v: Value) -> Option<HandleClass> {
+     match (v, mp.repr(v)?) {
+         (Value::Inst(_), Repr::Handle { class, cands })
+             if matches!(class, HandleClass::Texture | HandleClass::Sampler)
+-                && heap_roots(mp.roots(cands)) =>
++                && heap_roots(&mp.abi, class, mp.roots(cands)) =>
+         {
+             Some(class)
+         }
+@@ -565,14 +596,18 @@ fn is_heap(mp: &MemoryPlan, v: Value) -> bool {
+     matches!(
+         (v, mp.repr(v)),
+         (Value::Inst(_), Some(Repr::Handle { class: HandleClass::Texture, cands }))
+-            if heap_roots(mp.roots(cands))
++            if heap_roots(&mp.abi, HandleClass::Texture, mp.roots(cands))
+     )
+ }
+ 
+-/// Whether `v` is a null handle: a null, `undef`, or `poison` pointer constant, or a handle whose
+-/// only root is null (`get_null_texture`).
++/// Whether `v` is a null handle of a heap texture merge: a null, `undef`, or `poison` pointer
++/// constant, a handle whose only root is null (`get_null_texture`), or a removed texture
++/// parameter itself ([`absent_texture_param`]), which the merge takes as the null handle.
+ fn is_null_handle(e: &Entry, mp: &MemoryPlan, v: Value) -> bool {
+     use crate::air::ir::Const;
++    if absent_texture_param(&mp.abi, v) {
++        return true;
++    }
+     match v {
+         Value::Const(c) => matches!(
+             e.module.consts().get(c).map(|k| &k.value),
+diff --git a/crates/metal2vulkan/src/tests/engine_absent_heap_merge.rs b/crates/metal2vulkan/src/tests/engine_absent_heap_merge.rs
+new file mode 100644
+index 0000000..cbdfb40
+--- /dev/null
++++ b/crates/metal2vulkan/src/tests/engine_absent_heap_merge.rs
+@@ -0,0 +1,367 @@
++//! An argument buffer's texture merged with a `[[texture(n)]]` parameter a function constant
++//! removed (`memory::handles`, "Absent textures in a heap merge").
++//!
++//! The shape is CMImaging's `StyleEngine::Apply` (iOS 27's camera, Photographic Styles): under the
++//! function constant `crg` the kernel reads its input from an argument buffer's member, and the
++//! plain `[[texture(0)]] input`, declared only under `notCRG`, is removed; a `phi` at the edge of
++//! the valid region still merges the member's handle with `input`. Merged with the removed
++//! texture, the heap handle mixed a static candidate with a heap one and the whole pipeline was
++//! refused `Unsupported{ArgumentBufferTextures, NotImplemented}`. The removed texture is the heap's
++//! null handle there: Metal declares no such argument and gives a read through it no value.
++//!
++//! The kernels below read the `read_write` texture `r.m` of argument buffer `r` at `(gid, 0)`
++//! into `dst[gid]`, except where `gid >= 2`, which reads the removed texture `t` (gated by
++//! `has_t`), merged with the member by a `phi` (`am_phi`) or a `select` (`am_select`). `am_heap`
++//! reads only the member: it is the control, whose outcome on each profile the merges keep.
++//!
++//! - With `has_t` false each merge compiles wherever the control does (on every committed
++//!   profile, under the resident tables and under the identity domains), binds no texture slot,
++//!   and validates; where the control is refused, the merge is refused the same way.
++//! - Over the CPU interpreter (lavapipe's profile), lanes 0 and 1 read the member's texels and
++//!   lanes 2 and 3 read what the nil member reads (the heap's null element), without a trap: the
++//!   removed texture is never the static absent handle, which indexes no heap element.
++//! - With `has_t` true the present `t` is a static candidate beside the heap handle, which stays
++//!   `Unsupported{ArgumentBufferTextures, NotImplemented}`.
++//!
++//! `llvm-as` assembles the module; without it the tests skip visibly. No GPU is used.
++
++use std::collections::BTreeMap;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++use super::engine_word_phases::identity_profiles;
++use crate::budget::SPIRV_WORDS;
++use crate::device::DeviceProfile;
++use crate::error::{Error, Feature, Needs};
++use crate::library::{FunctionArtifact, FunctionConstantValue, FunctionConstantValues};
++use crate::metal::DataType;
++use crate::pipeline::compile::{compile_bitcode, EntryRef};
++use crate::pipeline::lower_inputs::LoweringInputs;
++use crate::pipeline::sym::{ResourceKind, ResourceSlot, SlotClass, Stage, SyntheticBinding};
++use crate::pipeline::testing::{
++    link_and_validate, llvm_assemble, meter, typed_module_specialized, AssembleError,
++};
++use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Resources};
++use crate::spirv::testing::committed_profiles;
++
++const MODULE: &str = r#"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++%struct.R = type { ptr addrspace(1) }
++
++@has_t.MTL_FC_INIT_0_b = linkonce_odr hidden local_unnamed_addr addrspace(2) externally_initialized constant i8 undef, section "air.fc_initializer", align 1
++@__metal_implicit_fc_pred_0 = internal addrspace(2) global i8 0, align 1
++@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @_GLOBAL__sub_I_, ptr null }]
++
++define void @am_phi(ptr addrspace(1) %t, ptr addrspace(2) %r, ptr addrspace(1) %dst, i32 %gid) {
++entry:
++  %pm = getelementptr inbounds %struct.R, ptr addrspace(2) %r, i64 0, i32 0
++  %m = load ptr addrspace(1), ptr addrspace(2) %pm, align 8
++  %edge = icmp uge i32 %gid, 2
++  br i1 %edge, label %outside, label %inside
++
++inside:
++  br label %read
++
++outside:
++  br label %read
++
++read:
++  %h = phi ptr addrspace(1) [ %m, %inside ], [ %t, %outside ]
++  %c = insertelement <2 x i32> zeroinitializer, i32 %gid, i64 0
++  %smp = call ptr addrspace(2) @air.get_read_sampler()
++  %x = call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %h, ptr addrspace(2) %smp, <2 x i32> %c, <2 x i32> zeroinitializer, i32 0, i32 3)
++  %xv = extractvalue { <4 x float>, i8 } %x, 0
++  %p = getelementptr inbounds <4 x float>, ptr addrspace(1) %dst, i32 %gid
++  store <4 x float> %xv, ptr addrspace(1) %p, align 16
++  ret void
++}
++
++define void @am_select(ptr addrspace(1) %t, ptr addrspace(2) %r, ptr addrspace(1) %dst, i32 %gid) {
++entry:
++  %pm = getelementptr inbounds %struct.R, ptr addrspace(2) %r, i64 0, i32 0
++  %m = load ptr addrspace(1), ptr addrspace(2) %pm, align 8
++  %edge = icmp uge i32 %gid, 2
++  %h = select i1 %edge, ptr addrspace(1) %t, ptr addrspace(1) %m
++  %c = insertelement <2 x i32> zeroinitializer, i32 %gid, i64 0
++  %smp = call ptr addrspace(2) @air.get_read_sampler()
++  %x = call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %h, ptr addrspace(2) %smp, <2 x i32> %c, <2 x i32> zeroinitializer, i32 0, i32 3)
++  %xv = extractvalue { <4 x float>, i8 } %x, 0
++  %p = getelementptr inbounds <4 x float>, ptr addrspace(1) %dst, i32 %gid
++  store <4 x float> %xv, ptr addrspace(1) %p, align 16
++  ret void
++}
++
++define void @am_heap(ptr addrspace(1) %t, ptr addrspace(2) %r, ptr addrspace(1) %dst, i32 %gid) {
++entry:
++  %pm = getelementptr inbounds %struct.R, ptr addrspace(2) %r, i64 0, i32 0
++  %m = load ptr addrspace(1), ptr addrspace(2) %pm, align 8
++  %c = insertelement <2 x i32> zeroinitializer, i32 %gid, i64 0
++  %smp = call ptr addrspace(2) @air.get_read_sampler()
++  %x = call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %m, ptr addrspace(2) %smp, <2 x i32> %c, <2 x i32> zeroinitializer, i32 0, i32 3)
++  %xv = extractvalue { <4 x float>, i8 } %x, 0
++  %p = getelementptr inbounds <4 x float>, ptr addrspace(1) %dst, i32 %gid
++  store <4 x float> %xv, ptr addrspace(1) %p, align 16
++  ret void
++}
++
++declare ptr addrspace(2) @air.get_read_sampler()
++declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
++declare i8 @air.normalize_function_constant_predicate.i8(i8)
++
++define internal void @_GLOBAL__sub_I_() section "air.static_init" {
++  %1 = load i8, ptr addrspace(2) @has_t.MTL_FC_INIT_0_b, align 1
++  %2 = tail call i8 @air.normalize_function_constant_predicate.i8(i8 %1)
++  store i8 %2, ptr addrspace(2) @__metal_implicit_fc_pred_0, align 1
++  ret void
++}
++
++!air.kernel = !{!30, !31, !32}
++!air.function_constants = !{!10}
++!air.version = !{!20}
++!air.language_version = !{!21}
++
++!1 = !{}
++!5 = !{ptr addrspace(2) @__metal_implicit_fc_pred_0, !"bool", !"has_t"}
++!10 = !{ptr addrspace(2) @has_t.MTL_FC_INIT_0_b, !"bool", !"has_t", i32 0}
++!11 = !{i32 0, !"air.function_constant", !5, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<float, read_write>", !"air.arg_name", !"t"}
++!12 = !{i32 1, !"air.indirect_buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !13, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"R", !"air.arg_name", !"r"}
++!13 = !{i32 0, i32 8, i32 0, !"texture2d<float, read_write>", !"m", !"air.indirect_argument", !14}
++!14 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<float, read_write>", !"air.arg_name", !"m"}
++!15 = !{i32 2, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"dst"}
++!16 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
++!22 = !{!11, !12, !15, !16}
++!30 = !{ptr @am_phi, !1, !22}
++!31 = !{ptr @am_select, !1, !22}
++!32 = !{ptr @am_heap, !1, !22}
++!20 = !{i32 2, i32 8, i32 0}
++!21 = !{!"Metal", i32 4, i32 0, i32 0}
++"#;
++
++/// The merging kernels of [`MODULE`].
++const MERGES: [&str; 2] = ["am_phi", "am_select"];
++
++/// The control kernel: the member alone.
++const CONTROL: &str = "am_heap";
++
++/// The resource ID of the member texture.
++const MEMBER_ID: u64 = 0x0000_0001_0000_0010;
++
++/// [`MODULE`] assembled, or `None` (skipped visibly) without `llvm-as`.
++fn module() -> Option<Vec<u8>> {
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    let dir = std::env::temp_dir().join(format!(
++        "m2v-absent-heap-merge-{}-{}",
++        std::process::id(),
++        NEXT.fetch_add(1, Ordering::Relaxed)
++    ));
++    std::fs::create_dir_all(&dir).expect("scratch");
++    let ll = dir.join("absent_heap_merge.ll");
++    std::fs::write(&ll, MODULE).expect("write");
++    let r = llvm_assemble(&ll);
++    let _ = std::fs::remove_dir_all(&dir);
++    match r {
++        Ok(b) => Some(b),
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED: {why}");
++            None
++        }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the module: {why}"),
++    }
++}
++
++/// The function constants: `has_t` set to `on`.
++fn constants(on: bool) -> FunctionConstantValues {
++    FunctionConstantValues::defaults().with_index(
++        0,
++        FunctionConstantValue::new(DataType::Bool, [u8::from(on)]),
++    )
++}
++
++/// `entry` compiled on `p` with `has_t` set to `on`.
++fn compile(
++    bc: &[u8],
++    entry: &str,
++    on: bool,
++    p: &DeviceProfile,
++) -> Result<std::sync::Arc<FunctionArtifact>, Error> {
++    compile_bitcode(
++        bc,
++        EntryRef::Name(entry),
++        &constants(on),
++        p,
++        &LoweringInputs::new(),
++        &mut meter(),
++        SPIRV_WORDS,
++    )
++}
++
++/// The texture slots `a` binds.
++fn texture_slots(a: &FunctionArtifact) -> Vec<u32> {
++    a.interface
++        .slots
++        .keys()
++        .filter(|s| s.class == SlotClass::Texture)
++        .map(|s| s.index)
++        .collect()
++}
++
++/// Every committed profile under the resident tables, then under the identity domains.
++fn profiles() -> Vec<(String, DeviceProfile)> {
++    let mut all = committed_profiles().expect("profiles");
++    all.extend(
++        identity_profiles()
++            .into_iter()
++            .map(|(stem, p)| (format!("{stem} (identity)"), p)),
++    );
++    all
++}
++
++/// With `has_t` false each merge of the member with the removed texture compiles wherever the
++/// member alone does, binds no texture slot, and validates; where the member alone is refused,
++/// the merge is refused the same way. Before, every merge was refused
++/// `ArgumentBufferTextures` on every profile.
++#[test]
++fn a_heap_texture_merged_with_a_removed_texture_compiles_where_the_heap_does() {
++    let Some(bc) = module() else { return };
++    let mut made = 0;
++    for (stem, p) in profiles() {
++        let control = compile(&bc, CONTROL, false, &p);
++        for entry in MERGES {
++            match (&control, compile(&bc, entry, false, &p)) {
++                (Ok(_), Ok(a)) => {
++                    assert_eq!(texture_slots(&a), Vec::<u32>::new(), "{stem} {entry}");
++                    link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem} {entry}: {e}"));
++                    made += 1;
++                }
++                (Err(want), Err(got)) => {
++                    assert_eq!(format!("{got}"), format!("{want}"), "{stem} {entry}")
++                }
++                (Ok(_), Err(e)) => panic!("{stem} {entry}: {e}"),
++                (Err(want), Ok(_)) => {
++                    panic!("{stem} {entry}: made where the control is refused: {want}")
++                }
++            }
++        }
++    }
++    assert!(made > 0, "no profile made the merges");
++}
++
++/// With `has_t` true the present texture is a static candidate merged with a heap handle, which
++/// stays not implemented wherever the member alone compiles.
++#[test]
++fn a_heap_texture_merged_with_a_present_texture_stays_refused() {
++    let Some(bc) = module() else { return };
++    for (stem, p) in profiles() {
++        if compile(&bc, CONTROL, true, &p).is_err() {
++            continue;
++        }
++        for entry in MERGES {
++            match compile(&bc, entry, true, &p) {
++                Err(Error::Unsupported(u)) => {
++                    assert_eq!(u.feature, Feature::ArgumentBufferTextures, "{stem} {entry}");
++                    assert_eq!(u.needs, Needs::NotImplemented, "{stem} {entry}");
++                }
++                other => panic!("{stem} {entry}: {:?}", other.map(|_| ())),
++            }
++        }
++    }
++}
++
++/// Over the CPU interpreter on lavapipe's profile, lanes 0 and 1 read the member's texels and
++/// lanes 2 and 3, through the removed texture, read what the nil member reads (the heap's null
++/// element), without a trap; the control kernel run with the nil member gives the null read.
++#[test]
++fn the_removed_texture_reads_the_heap_s_null_element() {
++    let Some(bc) = module() else { return };
++    let p = committed_profiles()
++        .expect("profiles")
++        .into_iter()
++        .find(|(stem, _)| stem == "lavapipe")
++        .map(|(_, p)| p)
++        .expect("lavapipe");
++    let fl = |v: f32| v.to_bits();
++    let member: Vec<[u32; 4]> = (0..4)
++        .map(|i| {
++            let v = 1.0 + i as f32;
++            [fl(v), fl(v + 0.25), fl(v + 0.5), fl(1.0)]
++        })
++        .collect();
++    // The member's texels at element 1, the neutral at element 0; the table: the null entry and
++    // the member at element 1.
++    let table: Vec<u8> = [(0u64, 0u32, 0u32), (MEMBER_ID, 1, 0)]
++        .into_iter()
++        .flat_map(|(id, element, flags)| {
++            [id as u32, (id >> 32) as u32, element, flags]
++                .into_iter()
++                .flat_map(u32::to_le_bytes)
++        })
++        .collect();
++    let run = |entry: &str, id: u64| -> Vec<[u32; 4]> {
++        let (plan, m) = typed_module_specialized(&bc, entry, &p, &constants(false))
++            .unwrap_or_else(|e| panic!("{entry}: {e}"));
++        let class = (plan.families.texture.heap.values())
++            .find_map(|h| h.class)
++            .expect("a heap class");
++        let slot = ResourceSlot {
++            stage: Stage::Kernel,
++            kind: ResourceKind::Heap(crate::pipeline::sym::HandleClass::Image(class)),
++            index: 0,
++        };
++        let images: Vec<Image> = [(0, 1), (1, 4)]
++            .into_iter()
++            .map(|(e, width)| {
++                let mut img = Image::new(slot, [width, 1, 1], 1, 1, 1).at_element(e);
++                img.robust = Some([0, 0, 0, fl(1.0)]);
++                if e == 1 {
++                    img.texels = member.clone();
++                }
++                img
++            })
++            .collect();
++        let buffer = |kind, index, bytes| Buffer {
++            slot: Some(ResourceSlot {
++                stage: Stage::Kernel,
++                kind,
++                index,
++            }),
++            address: None,
++            bytes,
++        };
++        let mut spec = BTreeMap::new();
++        spec.extend(crate::pipeline::threadgroup_constants([1, 1, 1]));
++        let res = Resources {
++            buffers: vec![
++                buffer(ResourceKind::Buffer, 0, id.to_le_bytes().to_vec()),
++                buffer(ResourceKind::Buffer, 1, vec![0xab; 64]),
++                buffer(
++                    ResourceKind::Synthetic(SyntheticBinding::HandleTable),
++                    0,
++                    table.clone(),
++                ),
++            ],
++            push: vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)],
++            spec,
++        };
++        let cfg = Config {
++            workgroups: [4, 1, 1],
++            ..Config::default()
++        };
++        let (out, _) = run_with_images(&m, &cfg, res, images)
++            .unwrap_or_else(|e| panic!("{entry} {id:#x}: {e:?}"));
++        out.buffers[1]
++            .chunks(16)
++            .map(|t| {
++                let w = |i: usize| u32::from_le_bytes(t[4 * i..4 * i + 4].try_into().unwrap());
++                [w(0), w(1), w(2), w(3)]
++            })
++            .collect()
++    };
++    let null = run(CONTROL, 0);
++    assert_eq!(run(CONTROL, MEMBER_ID), member, "the control");
++    for entry in MERGES {
++        let got = run(entry, MEMBER_ID);
++        assert_eq!(got[..2], member[..2], "{entry}: the member's lanes");
++        assert_eq!(got[2..], null[2..], "{entry}: the removed texture's lanes");
++    }
++}
+diff --git a/crates/metal2vulkan/src/tests/mod.rs b/crates/metal2vulkan/src/tests/mod.rs
+index 813472d..5a9bc0d 100644
+--- a/crates/metal2vulkan/src/tests/mod.rs
++++ b/crates/metal2vulkan/src/tests/mod.rs
+@@ -11,6 +11,7 @@ mod argument_buffers;
+ pub(crate) mod constant_blob_footprint;
+ mod core_image_libraries;
+ mod engine_absent_handles;
++mod engine_absent_heap_merge;
+ mod engine_absent_threadgroup;
+ mod engine_absent_value_arguments;
+ mod engine_access;

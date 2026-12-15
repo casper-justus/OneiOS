@@ -82,8 +82,19 @@ fn is_uuid(text: &str) -> bool {
     hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Resolve known firmware names to repository-relative profile paths.
+pub fn resolve_profile_path(spec: &str) -> Option<&'static str> {
+    match spec {
+        "24B156" | "ios-27.2.1-24B156" => Some("profiles/ios-27.2.1-iPhone18,2.toml"),
+        "24A446" | "ios-27.0.1-24A446" => Some("profiles/ios-27.0.1-iPhone18,2.toml"),
+        "24B91034" | "duo" | "ios-27.2.1-24B91034" => Some("profiles/ios-27.2.1-iPhone19,4.toml"),
+        _ => None,
+    }
+}
+
 /// `load_profile(path)`.
 pub fn load_profile(path: &str) -> Result<Profile, Fail> {
+    let path = resolve_profile_path(path).unwrap_or(path);
     let raw = std::fs::read(path).map_err(|e| err!("{path}: {}", py::os_error(&e, path)))?;
     let text = std::str::from_utf8(&raw).map_err(|e| err!("{path}: 'utf-8' codec can't decode the file: {e}"))?;
     let table: toml::Table = text.parse().map_err(|e: toml::de::Error| err!("{path}: {}", e.message()))?;
@@ -377,6 +388,18 @@ pub fn cmd_profile(args: &[String]) -> Result<String, Fail> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resolve_profile_path_aliases() {
+        for (spec, file) in [
+            ("24B156", "ios-27.2.1-iPhone18,2.toml"),
+            ("24A446", "ios-27.0.1-iPhone18,2.toml"),
+            ("24B91034", "ios-27.2.1-iPhone19,4.toml"),
+            ("duo", "ios-27.2.1-iPhone19,4.toml"),
+        ] {
+            assert_eq!(resolve_profile_path(spec).unwrap(), format!("profiles/{file}"));
+        }
+        assert_eq!(resolve_profile_path("unknown"), None);
+    }
     use crate::fixtures::{profile_text, Tmp};
 
     #[test]

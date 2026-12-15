@@ -6,10 +6,18 @@ How OneiOS runs iOS 27 next to One UI, and which part does what. Detail lives in
 
 OneOS switches a rooted Galaxy into another Android by stopping One UI's framework (zygote, system_server) and
 starting the guest's framework on the same Linux kernel, with Samsung's vendor half (kernel modules, HALs,
-audioserver, cameraserver, the display composer) left running (Project Treble). iOS cannot run on Linux's system
-calls, so OneiOS runs Apple's kernel, **XNU, as an ordinary Linux process** (`xnuhost`) on One UI's kernel. iOS's
-own processes are Linux processes whose system calls and faults go to that XNU. The image, the switch and the way
-back stay exactly OneOS-shaped.
+audioserver, cameraserver, the display composer) left running (Project Treble). `xnuhost` offers two runtime engines
+on One UI's kernel:
+
+1. **Hosted XNU (`engine=xnu`, default / stable):** Runs Apple's **XNU 12377** kernel as an ordinary Linux process
+   (`xnuhost`). iOS's own processes are Linux processes whose system calls and faults go to that XNU. Slower due to
+   full kernel emulation, with mature hardware support across supported devices.
+2. **Native iKernel (`engine=ikernel`, Alpha — based on the iDroid runtime):** Runs iOS processes natively as Linux
+   processes under `runtime/ikernel` (Darwin syscall/Mach/IOKit translation + `runtime/ikernel-gpuhost` Turnip/Vulkan
+   Metal acceleration), supervised and bridged to `onebridges` / Project Treble HALs by `xnuhost`. Significantly
+   faster and cooler, currently in Alpha.
+
+The image, the switch and the way back stay OneOS-shaped across both engines.
 
 ```
  One UI's Linux kernel (unchanged, KernelSU root)          Samsung vendor half keeps running
@@ -42,9 +50,10 @@ back stay exactly OneOS-shaped.
 | Touch and buttons | `runtime/xnuhost/src/input.rs`, `kernel/patches/oneios-hosted/hid/` | The touchscreen and the three side keys, read from evdev without a grab, through xnuhost's virtio-input device to two HID devices in the kernel (UniXNU's NativeHidInput under the collection's `IOHIDDevice`): a Digitizer / Touch Screen service and the buttons, which Apple's HID stack hands to backboardd as an iPhone's. | [hardware.md](hardware.md) 7b, [the archive's README](../kernel/patches/oneios-hosted/hid/README.md) |
 | Pen (S Pen as an Apple Pencil; off by default) | `runtime/xnuhost/src/pen.rs`, `kernel/patches/oneios-hosted/hid/` (`staged/hid_pen.rs` of `oneios-tool kernel gen hid`) | With `pen=auto`: the phone's pen digitizer (`sec_e-pen`), found by its bits through one replaceable lookup (`pen::lookup`), read from evdev without a grab, as a second virtio-input device (`/arm-io/input-1`, fixed ranges) to a third NativeHidInput device, Digitizer / Stylus, which backboardd takes as its pencil digitizer and UIKit types as `UITouchTypePencil`; guest boot argument `oneios-pen=1` (xnuhost adds it). | [hardware.md](hardware.md) 7f, [the archive's README](../kernel/patches/oneios-hosted/hid/README.md) "Pen" |
 | Hardware bridges | `runtime/bridges/`, `drivers/` | Host halves (in xnuhost or small helpers) and iOS-side drivers for: CPU topology and clocks, network (`en0` over a tap with its own routing), Bluetooth (the HIDL HAL over hwbinder), haptics (the CS40L26 force-feedback device), audio (AAudio), brightness (backlight sysfs) and the light sensor, the motion sensors and the front light sensor (the sensor hub over QRTR, `runtime/bridges/sensors`; off by default, `sensors=auto`), the battery (`power_supply` sysfs), camera (the camera provider HAL in a session, the NDK on One UI; in iOS, `AppleH9CamIn` and the capture plug-in `H9ISP.mediacapture` that CMCapture loads for it), and the video encoder and decoder (iOS's paravirtualized VideoToolbox over Android's MediaCodec, so CMPhoto writes HEIC and, since 2026-11-24, Safari's video is decoded by the phone's hardware: `runtime/bridges/encoder`, `kernel/patches/oneios-hosted/codec`). | [hardware.md](hardware.md) |
-| Cellular (not in iOS yet) | `runtime/bridges/cell/` (`onecell`), `runtime/bridges/wifi/cell.rs` | Mobile data for iOS through `wifi=cell` (a made-up Wi-Fi network NATed to the phone's uplink, rmnet included); the SIM, registration and data state read from Android's telephony; SIM status, SMS, calls and eSIM: feasibility and the staged plan. No baseband in iOS. | [cellular.md](cellular.md) |
+| Cellular | `runtime/bridges/cell/`, `runtime/bridges/baseband/`, `runtime/ikernel/src/baseband.rs` | Native Takeover connects operating QMUX channels to the host Qualcomm radio. Firmware ownership requires a live NAS reply for the supported 24B156 cache. Carrier service is unverified. The separate `wifi=cell` path shares an existing uplink over NAT. | [cellular.md](cellular.md#host-managed-modem-startup) |
 | Runtime package | `oneios-tool build package`, `.github/workflows/` | `oneios-runtime-<ver>-arm64.tar.zst` with `runtime.json`: xnuhost, the helpers and the phone check tools (plus optional `bin/oneios-gunyah` when built with `--with-gunyah`). Published on GitHub releases. No kernel, nothing of Apple's, no `.ko` kernel modules. | [releases.md](releases.md) |
 | Opt-in Native VM + Project Treble path (`/dev/kvm` primary, `/dev/gunyah` workaround) | `kernel/build-native-vm.sh`, `oneios-tool build image`, `runtime/switches/`, `runtime/gunyah/`, `oneios-tool build runtime`, `oneios-tool build package` | Experimental opt-in native-EL1 virtio XNU + Project Treble (`hw-backend=auto\|treble`) VM acceleration (`vm-backend=auto\|kvm\|gunyah`, `bin/oneios-gunyah`): `/dev/kvm` primary for most unlocked Android phones (no Gunyah needed), `/dev/gunyah` workaround for unlocked/permissive Snapdragon devices. Off by default (`vm-backend=xnuhost` untouched for locked Galaxy S24 Ultra); **host-tested only — not yet booted on a phone**. | [gunyah.md](gunyah.md) |
+| ikernel mode (`xnuhost --mode ikernel`, Alpha) | `runtime/xnuhost/src/ikernel_host/`, `runtime/xnuhost/src/display.rs`, `runtime/ikernel/`, `runtime/ikernel-gpuhost/` | Opt-in fast native engine (`engine=ikernel`, default stays `engine=xnu`) based on the iDroid runtime: MIT `xnuhost` acts as session supervisor and `onebridges` / Project Treble hardware bridge for separate GPL `ikernel` and `ikernel-gpuhost` executables. Gives iOS all online CPUs, zero-swap Linux RAM (`memory.swap.max=0` / `swappiness=0`), no CPU/GPU caps, bounded realtime (`SCHED_FIFO` 1..40, `RLIMIT_RTTIME`, FIFO 50 return guard), hardware bridges (panel/120 Hz VRR, brightness/ALS, touch/keys/DT2W/AOD, S Pen, sensors, battery, torch, audio/volume, Wi-Fi, Bluetooth, Camera, GNSS, Baseband), and zero-copy DMA-BUF KMS scanout (`@oneios-scanout`). **Alpha; S24 Ultra phone-booted (in active parity validation)**. | [native-runtime.md](native-runtime.md), [booter.md](booter.md) 2.10, [PROTOCOL.md](../runtime/ikernel-gpuhost/PROTOCOL.md) |
 | OneOS fork | `akshaynexus/OneOS`, branch `oneios` | The "iOS 27 (OneiOS)" card (S24 Ultra only): downloads the runtime, imports and verifies the image set, Hardware checks, and the session scripts: arm the way back, stop zygote, start xnuhost and the display helper, return in place or by reboot. | [oneos/interface.md](../oneos/interface.md), the fork's `docs/oneios.md` |
 
 ## The runtime's code
@@ -108,6 +117,39 @@ iOS: today the native touchscreen grabbed for iOS alone and a CPU cap of the for
 by the return); later the stages of [plan-ios-first-session.md](plan-ios-first-session.md) (5a). The way back is the
 same in both: the chord and the in-place return first, a restart only where the in-place return cannot put One UI
 back. xnuhost's part: [booter.md](booter.md) 2.9d.
+
+## Engine mode: `xnu` (default) and `ikernel` (`xnuhost --mode ikernel`)
+
+Native iPhone sessions reuse the owner's enabled [SAPD kit](sapd.md#native-ikernel).
+The packaged CLI prepares its payload and a session copy of the launchd cache. xnuhost mounts
+both read-only, launchd supervises the guest service, and iKernel selects the catalog clients.
+The service and mounts share the lifetime of the native session.
+
+`engine=xnu` is the default hosted XNU path described above. Selecting `engine=ikernel` (or `xnuhost --mode ikernel`)
+switches `xnuhost` into a session supervisor and MIT driver bridge for the separate GPL `ikernel` and `ikernel-gpuhost`
+executables ([booter.md](booter.md) 2.10, [native-runtime.md](native-runtime.md)):
+
+- **No XNU or RAM block:** no vCPUs, no virtio devices, no guest RAM allocation, no prefault or `mlock`, no `memory.max`,
+  and no OneiOS CPU/GPU frequency caps. `xnuhost` widens its affinity to every online CPU before spawning children so
+  iOS inherits all cores and allocates Linux RAM on demand, while the OneOS switch keeps `ram-session-reserve` for the
+  way back.
+- **Bounded realtime:** children receive `RLIMIT_RTPRIO=40`, `RLIMIT_RTTIME` (200 ms soft / 1 s hard), `RLIMIT_NICE=-8`,
+  and drop `CAP_SYS_NICE`; Linux kernel RT throttling (`sched_rt_runtime_us`) is left enabled and never written. `xnuhost`'s
+  main return-guard thread runs at `SCHED_FIFO` 50 (`SCHED_RESET_ON_FORK`) when granted so stop signals always preempt
+  guest realtime threads (`ikernel-realtime=0` disables the RT band).
+- **Hardware adapters:** `xnuhost` owns the DRM panel (`display::init`) and OneiOS hardware bridges: `IDFB` fallback
+  frames converted in parallel on a persistent strip pool, `IDPW` panel power wired to `onebridges::brightness`, touch
+  and side keys (evdev without `EVIOCGRAB`, power key wakes the touch IC), motion sensors (`onebridges::sensors`),
+  battery (`onebridges::battery` -> `IDBT`), torch (`IDTR`/`IDTS` -> `bin/oneios-camera`), and audio/volume (`IDAU` +
+  frame-aligned PCM -> `bin/oneios-audio`, scaled by `IDVL`).
+- **Zero-copy DMA-BUF scanout:** before starting `ikernel-gpuhost`, `xnuhost` listens on `@oneios-scanout`
+  (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte packets + `SCM_RIGHTS`; [PROTOCOL.md](../runtime/ikernel-gpuhost/PROTOCOL.md)).
+  Each gralloc buffer is imported once (`PRIME_FD_TO_HANDLE` + `ADDFB2` with modifier, cached by buffer id) and flipped
+  via non-blocking atomic KMS carrying plane `IN_FENCE_FD` and CRTC/connector out-fence (`RELEASED` carries the
+  replacing commit's out-fence). No pixel is read, written, or copied on the CPU.
+- **Teardown:** `xnuhost` sets `PR_SET_CHILD_SUBREAPER` and `PR_SET_PDEATHSIG(SIGKILL)` on children; on stop or
+  `launchd` exit it notifies `READY` without `SHOWING`, releases held scanout frames, restores the dumb framebuffer and
+  destroys imported framebuffers, stops bridges, kills and reaps every descendant, and releases DRM master.
 
 ## A session, step by step
 

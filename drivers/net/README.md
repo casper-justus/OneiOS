@@ -17,3 +17,19 @@ built into the hosted kernel's Wi-Fi archive `kernel/patches/oneios-hosted/net` 
 side: `runtime/bridges/wifi` (station + `awdl.rs` Wonder 1.5 bridge) and `runtime/bridges/devices/virtio_net.rs` at
 `/arm-io/net` (`droidvm,net`; the transport reads its interrupt from the node's `droidvm,intid`). The design and what
 was tested: `docs/hardware.md` sections 3 and 4a.
+
+## Native iKernel
+
+Native `en0` uses Linux sockets. In `runtime/ikernel/src/bsd_net.rs`, scoped IPv6 multicast and
+link-local socket addresses use the same interface mapping as `IPV6_PKTINFO` and group membership.
+An unmapped outgoing scope returns `EADDRNOTAVAIL`. An unknown incoming scope is reported as zero.
+This supports Bonjour on existing interfaces. Native xnuhost links the shared C AWDL core
+through `runtime/xnuhost/src/ikernel_host/awdl_core.c`. Its Rust worker connects the `awdl0`
+TAP and Apple80211 requests to Wonder. See [native AWDL](../../docs/hardware.md#native-ikernel-awdl).
+
+On a legal channel 44 or 149 station, native wildcard-only discovery with no peers or
+queued data splits the four visiting slots of a search pass between its two cycles.
+The sweep still visits every phase on each legal social channel. A peer, service request
+or explicit activation restores the full schedule. The native worker applies due changes
+before tuning and requests the time remaining in the slot. The [Boot 39 handoff](../../docs/port-handoff/boot39-awdl.md)
+records the host tests and outstanding radio checks.

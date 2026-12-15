@@ -1,0 +1,453 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 23:19:29 +0800
+Subject: [PATCH] Runtime: omit final stores of memoryless colour scratch
+
+Adapted from tiann/iDroid 4bab87218827e9e350e56895a2470362c061c0e1
+gpu/patches/metal2vulkan/0032-Runtime-omit-final-stores-of-memoryless-colour-scrat.patch
+---
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 503171dcabf6511111a21c3195549fff27f7df2d..82760e5b770102a93884b0e18d80e23c46f2378b 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -2986,14 +2986,14 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+   Metal's on an Apple GPU holds none: Metal keeps its contents in tile memory for its render
+   pass. No device the tests run on offers a lazily allocated memory type (lavapipe, the RX 550,
+   the RX 7900 XTX, the Radeon 780M, the Iris Xe and the RTX 3090), and the runtime ends and
+-  begins a rendering again inside a render encoder, so the attachment is stored at every end of a
+-  rendering, as every attachment is, and its contents last the whole encoder, as Metal's do. Each
++  begins a rendering again inside a render encoder. Interruptions always store the attachment
++  to keep its contents for the whole encoder. The final store can be omitted (see below). Each
+   memoryless texture alive holds its image's bytes. At 1920 x 1080, one sample and `RenderTarget`
+   usage, `RG16Float` and `BGRA8Unorm` take 7.9 MiB (lavapipe) to 8.5 MiB (the RX 7900 XTX),
+   `RGBA16Float` 15.8 MiB (lavapipe) to 16.9 MiB (the RTX 3090), and `Depth32Float_Stencil8`
+   10.7 MiB (the RX 550) to 16.9 MiB (the RTX 3090); at 3840 x 2160 about four times as much
+   (test `memoryless`, `every_device_holds_a_memoryless_texture_in_a_private_texture_s_bytes`).
+-  A `Load` of one reads what it last held, where Metal's contents are undefined
++  A `Load` of one in a later encoder reads undefined contents
+   (`MTLResource.h`: they do not persist) and an Apple M3 Max reads zeros, in a later render
+   encoder and in its first (probe `memoryless_load_heap.m`). A command buffer that uses one as
+   Metal fails it for (Textures above) runs the rest of its work: Metal documents nothing of what a
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 0554d54b327eadc5a03dccc7691158ac1cf5dff5..f47b5012bb518d1b5c6c1bfde1d75902ddd40d48 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -10,6 +10,10 @@
+ //! encoder that owes none and draws nothing records no rendering: its loads keep the texels and
+ //! its stores store them, which no rendering changes (`Metrics::renderings_not_begun`).
+ //!
++//! Render command encoders record inline except for colour passes that may omit scratch
++//! stores. Their first drawing subpass goes into a secondary, so the primary can begin the
++//! compatible render pass with the right stores once the draws are known.
++//!
+ //! The pass orders itself as a blit's copy does. Its first barrier runs it after every earlier
+ //! command, makes their writes visible to it, and moves each attachment whose home is
+ //! shader-read-only to the attachment layout; an attachment whose home is general or the
+@@ -947,8 +951,9 @@ pub struct RenderCommandEncoder {
+     building: Option<Box<Building>>,
+     /// The checked pass, for its second barrier and to begin its rendering again.
+     pass: Pass,
+-    /// The command buffer the pass records into.
++    /// The command buffer the pass records into, initially a secondary for optional stores.
+     command: vk::CommandBuffer,
++    deferred: Option<Deferred>,
+     /// The vertex function's argument tables, then the fragment function's, then a mesh state's
+     /// object function's and mesh function's ([`crate::render::OBJECT`], [`crate::render::MESH`]).
+     tables: [Tables; TABLES],
+@@ -1117,8 +1122,14 @@ impl CommandBuffer {
+         // nothing uses the borrow after that, and a refused descriptor drops it with no use.
+         let core = unsafe { Uncounted::of(building.device.core()) };
+         match begin(&mut building, &core, descriptor) {
+-            Ok((pass, command, visibility)) => {
++            Ok(Recording {
++                pass,
++                command,
++                deferred,
++                visibility,
++            }) => {
+                 let [width, height] = pass.area;
++                let begun = deferred.is_some();
+                 let raster = Raster {
+                     positions: pass.positions.is_some(),
+                     ..Raster::default()
+@@ -1128,6 +1139,7 @@ impl CommandBuffer {
+                     core,
+                     building: Some(building),
+                     command,
++                    deferred,
+                     tables: std::array::from_fn(|_| Tables::new()),
+                     memoryless: false,
+                     pipeline: None,
+@@ -1174,7 +1186,7 @@ impl CommandBuffer {
+                     wrote: false,
+                     drew: false,
+                     pass_drew: false,
+-                    begun: false,
++                    begun,
+                     took_back: false,
+                     owed: false,
+                     moved: Vec::new(),
+@@ -1202,6 +1214,19 @@ impl CommandBuffer {
+     }
+ }
+
++/// The primary stays on the segment while the secondary records its first drawing subpass.
++enum Deferred {
++    MayDiscard,
++    Store,
++}
++
++struct Recording {
++    pass: Pass,
++    command: vk::CommandBuffer,
++    deferred: Option<Deferred>,
++    visibility: Option<Lent<Buffer>>,
++}
++
+ /// How the begin of a pass of Vulkan render area `reach` reaches its attachment `t`
+ /// (`crate::over`): whole where the pass's load writes it whole before anything reads it,
+ /// `Clear` or `DontCare` over its level, where one in an image of its own over a buffer takes no
+@@ -1221,7 +1246,7 @@ fn begin(
+     building: &mut Building,
+     core: &Arc<Core>,
+     descriptor: &RenderPassDescriptor,
+-) -> Result<(Pass, vk::CommandBuffer, Option<Lent<Buffer>>), Error> {
++) -> Result<Recording, Error> {
+     let mut pass = Pass::check(core, descriptor)?;
+     // Make the image of floats, pipelines and parameter blocks before recording commands.
+     // A pass may mix 4:4:4 and 4:2:0. Each load reads the planes through their index and
+@@ -1281,7 +1306,7 @@ fn begin(
+     }
+     // Without the loop, the pass renders through render pass objects (`crate::render_pass`).
+     if !core.feedback_loop {
+-        pass.objects = Some(crate::render_pass::begun(core, &pass)?);
++        pass.objects = Some(crate::render_pass::begun(core, &pass, descriptor)?);
+     }
+     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
+     // a pass that resolves nothing walks no resolve.
+@@ -1523,7 +1548,25 @@ fn begin(
+     if let Some(trace) = building.pass_trace() {
+         trace.render(device, command, &pass, descriptor);
+     }
+-    Ok((pass, command, visibility))
++    if let Some(secondary) = pass
++        .objects
++        .as_ref()
++        .and_then(|objects| objects.inheritance())
++        .and_then(|inheritance| building.secondary(&inheritance))
++    {
++        return Ok(Recording {
++            pass,
++            command: secondary,
++            deferred: Some(Deferred::MayDiscard),
++            visibility,
++        });
++    }
++    Ok(Recording {
++        pass,
++        command,
++        deferred: None,
++        visibility,
++    })
+ }
+
+ /// Before the end of a rendering the encoder began: the attachment feedback loop's enable set to
+@@ -2973,7 +3016,7 @@ impl RenderCommandEncoder {
+     }
+
+     /// `setColorStoreAction:atIndex:`: the store action of the colour attachment at `index`, which
+-    /// its pass left `Unknown`. The pass stores every attachment
++    /// its pass left `Unknown`. The pass keeps attachments with late stores
+     /// ([`StoreAction::Unknown`]), so a `Store` or a `DontCare` changes nothing the device does:
+     /// the texels are kept, one of the outcomes Metal allows a `DontCare`. An attachment with a
+     /// resolve texture began resolving into it, so an action that resolves changes nothing
+@@ -2989,7 +3032,12 @@ impl RenderCommandEncoder {
+         action: StoreAction,
+         index: usize,
+     ) -> Result<(), Error> {
+-        later_store(action, self.pass.colors.get(index).and_then(Option::as_ref))
++        later_store(action, self.pass.colors.get(index).and_then(Option::as_ref))?;
++        // Even a late override of a known action keeps the conservative store.
++        if let Some(deferred) = &mut self.deferred {
++            *deferred = Deferred::Store;
++        }
++        Ok(())
+     }
+
+     /// `setDepthStoreAction:`: the store action of the depth attachment, as
+@@ -5846,8 +5894,8 @@ impl RenderCommandEncoder {
+             return Ok(());
+         }
+         self.shadows_written();
+-        let command = self.command;
+         self.interrupt(false, |building, core| {
++            let command = building.current_command()?;
+             // SAFETY: the rendering ended, and the command buffer keeps each texture it uses
+             // until it retires.
+             unsafe {
+@@ -6067,6 +6115,56 @@ impl RenderCommandEncoder {
+         images.any(|image| pass.clears(image) || resolves(image))
+     }
+
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn stores_deferred(&self) -> bool {
++        matches!(self.deferred, Some(Deferred::MayDiscard))
++    }
++
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn interrupt_for_test(&mut self) -> Result<(), Error> {
++        self.ordered()
++    }
++
++    /// Pick stores only once we know why the first rendering ended. An interruption needs
++    /// every attachment in memory. The resumed renderings then stay inline as usual.
++    fn execute_deferred(&mut self, finished: bool) {
++        let Some(deferred) = self.deferred.take() else {
++            return;
++        };
++        let building = self.building.as_mut().expect("open encoder");
++        let secondary = self.command;
++        let (primary, ready) = building.end_secondary(secondary);
++        self.command = primary;
++        let device = &self.core.device;
++        if ready {
++            let objects = self.pass.objects.as_ref().expect("a deferred render pass");
++            // SAFETY: the primary is still outside rendering after the moves at begin.
++            // The secondary inherits the drawing subpass and framebuffer of a compatible
++            // pass and is executed only here. Building holds all of them until retirement.
++            let mask = unsafe {
++                let mask = objects.begin_secondary(
++                    device,
++                    primary,
++                    &self.pass,
++                    finished && matches!(deferred, Deferred::MayDiscard),
++                );
++                device.cmd_execute_commands(primary, &[secondary]);
++                mask
++            };
++            if let Some(trace) = building.pass_trace() {
++                trace.discard(mask);
++            }
++        } else {
++            // SAFETY: same as begin. Keep subsequent recording valid. Commit will fail.
++            unsafe { self.pass.begin(device, primary, false) }
++        }
++        self.inputs_bound = false;
++        self.dirty = ALL;
++        self.topology = None;
++        self.recorded = None;
++        self.push_filled = false;
++    }
++
+     /// Ends the pass's rendering, has `record` record into the command buffer, and begins the
+     /// rendering again, loading what it stored; the rendering's draws since it began are
+     /// unwritten again. Counted in
+@@ -6101,6 +6199,7 @@ impl RenderCommandEncoder {
+         if !self.begun {
+             self.rendering();
+         }
++        self.execute_deferred(false);
+         let building = (self.building.as_deref_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         let core = &*self.core;
+@@ -6162,6 +6261,7 @@ impl RenderCommandEncoder {
+         if self.pass.resolving {
+             self.written_again();
+         }
++        self.execute_deferred(true);
+         let Some(mut building) = self.building.take() else {
+             return;
+         };
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 6dbd19c2add10eebcdc74479c9e37cdd86227676..eb07bf593b95f9f46b2f3ac9c4694cc78712fc74 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -63,7 +63,7 @@
+ use crate::counters::Gauge;
+ use crate::device::{lock, Core};
+ use crate::error::Error;
+-use crate::pass::{Pass, Target};
++use crate::pass::{LoadAction, Pass, RenderPassDescriptor, StoreAction, Target};
+ use crate::reaper::{Free, Job};
+ use crate::texture::AttachmentView;
+ use ash::vk;
+@@ -194,6 +194,18 @@ impl Shape {
+         }
+     }
+
++    /// Store operations do not participate in render pass compatibility. Colour slots may
++    /// have holes, whereas attachment descriptions are packed.
++    pub(crate) fn discarding(&self, mask: u32) -> Shape {
++        let mut shape = self.clone();
++        for (i, at) in self.colors.iter().enumerate() {
++            if let Some(at) = at.filter(|_| mask & (1 << i) != 0) {
++                shape.attachments[at as usize].store = vk::AttachmentStoreOp::DONT_CARE;
++            }
++        }
++        shape
++    }
++
+     /// The same object with every attachment but a resolve's loaded: a pass's begin again after
+     /// its encoder ended its rendering early, which loads what it stored. A resolve's attachment,
+     /// which each resolve writes whole, keeps its load.
+@@ -667,6 +679,10 @@ impl Shape {
+         (self.inputs.iter().flatten().enumerate()).all(|(at, input)| self.colors[at] == *input)
+     }
+
++    pub(crate) fn stores(&self) -> Vec<vk::AttachmentStoreOp> {
++        self.attachments.iter().map(|a| a.store).collect()
++    }
++
+     /// Each attachment's load and its stencil load.
+     pub(crate) fn loads(&self) -> Vec<(vk::AttachmentLoadOp, vk::AttachmentLoadOp)> {
+         (self.attachments.iter())
+@@ -709,6 +725,7 @@ pub(crate) struct Begun {
+ /// The objects of a pass's begins that its command buffer keeps.
+ pub(crate) struct BegunHeld {
+     begin: Arc<Object>,
++    discard: Option<(Arc<Object>, u32)>,
+     /// The shape of `begin`, of which the twin is made ([`Begun::resume`]): here, out of the
+     /// render encoder, which holds the pass inline (`tests::command`'s bound on its size).
+     shape: Shape,
+@@ -771,6 +788,59 @@ impl Begun {
+                 .expect("the twin is made before the rendering ends early (`Begun::resume`)"),
+             false => &held.begin,
+         };
++        // SAFETY: the caller records inline commands in this rendering.
++        unsafe { self.begin_with(device, command, pass, object, vk::SubpassContents::INLINE) }
++    }
++
++    /// Record only the drawing subpass. Its pipeline and framebuffer are compatible with
++    /// either set of stores, so the choice can wait until the encoder ends or is interrupted.
++    pub(crate) fn inheritance(&self) -> Option<vk::CommandBufferInheritanceInfo<'static>> {
++        self.held.discard.as_ref()?;
++        Some(
++            vk::CommandBufferInheritanceInfo::default()
++                .render_pass(self.held.begin.pass)
++                .subpass(self.held.begin.subpass)
++                .framebuffer(self.held.framebuffer.framebuffer),
++        )
++    }
++
++    /// Begin the primary for the recorded drawing subpass. Return the omitted store mask.
++    ///
++    /// # Safety
++    /// As for begin. Only execute a secondary recorded with this pass's inheritance.
++    pub(crate) unsafe fn begin_secondary(
++        &self,
++        device: &ash::Device,
++        command: vk::CommandBuffer,
++        pass: &Pass,
++        final_store: bool,
++    ) -> u32 {
++        let (object, mask) = match &self.held.discard {
++            Some((object, mask)) if final_store => (object, *mask),
++            _ => (&self.held.begin, 0),
++        };
++        // SAFETY: the caller records only the matching secondary in the drawing subpass.
++        unsafe {
++            self.begin_with(
++                device,
++                command,
++                pass,
++                object,
++                vk::SubpassContents::SECONDARY_COMMAND_BUFFERS,
++            )
++        };
++        mask
++    }
++
++    unsafe fn begin_with(
++        &self,
++        device: &ash::Device,
++        command: vk::CommandBuffer,
++        pass: &Pass,
++        object: &Object,
++        contents: vk::SubpassContents,
++    ) {
++        let held = &self.held;
+         let [width, height] = pass.reach;
+         let info = vk::RenderPassBeginInfo::default()
+             .render_pass(object.pass)
+@@ -780,10 +850,64 @@ impl Begun {
+                 extent: vk::Extent2D { width, height },
+             })
+             .clear_values(&self.clears);
+-        let contents = vk::SubpassBeginInfo::default().contents(vk::SubpassContents::INLINE);
+-        // SAFETY: as the caller states; the framebuffer was made with the pass's own object, which
+-        // its twin is compatible with, of the pass's views; the render area is the framebuffer's.
+-        unsafe { device.cmd_begin_render_pass2(command, &info, &contents) };
++        let contents = vk::SubpassBeginInfo::default().contents(contents);
++        // SAFETY: as the caller states; the framebuffer was made with a render pass object
++        // compatible with both, of the pass's views; the render area is the framebuffer's.
++        unsafe {
++            if object.subpass == 0 {
++                device.cmd_begin_render_pass2(command, &info, &contents);
++            } else {
++                let empty = vk::SubpassBeginInfo::default().contents(vk::SubpassContents::INLINE);
++                device.cmd_begin_render_pass2(command, &info, &empty);
++                device.cmd_next_subpass2(command, &contents, &vk::SubpassEndInfo::default());
++            }
++        }
++    }
++}
++
++/// Only simple colour passes with a persistent output and cleared memoryless scratch.
++/// Exclude visibility queries, late stores, internal copies, resolves and other planes. An
++/// interrupted encoder must retain even the scratch contents until the resumed draws finish.
++fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> u32 {
++    if pass.colors.len() < 2
++        || pass.samples != vk::SampleCountFlags::TYPE_1
++        || pass.layers != 1
++        || pass.resolving
++        || !pass.planes.is_empty()
++        || pass.depth.is_some()
++        || pass.stencil.is_some()
++        || desc.visibility_result_buffer.is_some()
++    {
++        return 0;
++    }
++    let mut stored = false;
++    let mut mask = 0;
++    for (i, target) in pass.colors.iter().enumerate() {
++        let Some(t) = target else { continue };
++        let a = &desc.color_attachments[i];
++        if t.stand_in.is_some()
++            || t.ycbcr.is_some()
++            || t.resolve.is_some()
++            || a.resolve_texture.is_some()
++        {
++            return 0;
++        }
++        match a.store_action {
++            StoreAction::Store => stored = true,
++            StoreAction::DontCare => {
++                if matches!(a.load_action, LoadAction::Clear | LoadAction::DontCare)
++                    && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless
++                {
++                    mask |= 1 << i;
++                }
++            }
++            _ => return 0,
++        }
++    }
++    if stored {
++        mask
++    } else {
++        0
+     }
+ }
+
+@@ -856,7 +980,11 @@ fn resolved(r: &crate::pass::Resolve) -> Laid<'_> {
+ /// What a pass's begins name, on `core`'s device without the feedback loop.
+ ///
+ /// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
+-pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
++pub(crate) fn begun(
++    core: &Arc<Core>,
++    pass: &Pass,
++    desc: &RenderPassDescriptor,
++) -> Result<Begun, Error> {
+     let passes = &core.render_passes;
+     let mut laid: Vec<Laid> = Vec::new();
+     let mut push = |l| {

@@ -330,3 +330,42 @@ fn native_wake_maps_one_power_pair_only_with_panel_off() {
     s.feed_with_display(&burst, WAKE_REPEAT_NS + 4, 5, 1_000_000_000, false);
     assert_eq!(g.take().len(), 4);
 }
+
+#[test]
+fn input_poll_unwatches_disconnected_fd_and_keeps_live_source() {
+    let stop = stop_event().unwrap();
+    let (live, live_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (dead, dead_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut fds = [&stop as &dyn AsRawFd, &dead, &live].map(|fd| libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    drop(dead_peer);
+    assert!(matches!(poll_input(&mut fds, 0).unwrap(), PollInput::Continue));
+    assert_eq!(fds[1].fd, -1, "do not poll a disconnected source again");
+    assert_eq!(fds[1].revents, 0);
+    assert_eq!(fds[2].fd, live.as_raw_fd());
+    std::io::Write::write_all(&mut &live_peer, &[1]).unwrap();
+    assert!(matches!(poll_input(&mut fds, 0).unwrap(), PollInput::Continue));
+    assert_ne!(fds[2].revents & libc::POLLIN, 0);
+    signal_stop(&stop).unwrap();
+    assert!(matches!(poll_input(&mut fds, 0).unwrap(), PollInput::Stop), "shutdown beats queued input");
+}
+
+#[test]
+fn input_stop_wakes_indefinite_poll_with_no_events() {
+    let stop = Arc::new(stop_event().unwrap());
+    let reader_stop = Arc::clone(&stop);
+    let (started, start) = std::sync::mpsc::channel();
+    let (finished, done) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut fds = [libc::pollfd { fd: reader_stop.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        started.send(()).unwrap();
+        finished.send(matches!(poll_input(&mut fds, -1).unwrap(), PollInput::Stop)).unwrap();
+    });
+    start.recv().unwrap();
+    signal_stop(&stop).unwrap();
+    assert!(done.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+    reader.join().unwrap();
+}

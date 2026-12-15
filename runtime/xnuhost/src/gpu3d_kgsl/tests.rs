@@ -945,6 +945,21 @@ fn submit_fence_error_rolls_back_pending() {
     });
 }
 
+/// The renderer still rejects commands and fences for a context that has gone away.
+#[test]
+fn submit_and_fence_reject_destroyed_context() {
+    scenario("submit_and_fence_reject_destroyed_context", || {
+        let r = renderer(kgsl::A750);
+        let c = r.context_open(1, 1).unwrap();
+        r.gpu.unref(1);
+        r.gpu.ctx_destroy(c.id);
+        let fg = st().as_ref().unwrap().fg_pending;
+        assert!(r.gpu.submit(c.id, &[0; 16]).is_err());
+        assert!(r.gpu.submit_fence(c.id, 0, 42).is_err());
+        assert_eq!(st().as_ref().unwrap().fg_pending, fg);
+    });
+}
+
 /// Hook for drm2kgsl patch 0008's weak `drm2kgsl_vcpu_uclamp` symbol during host unit tests (where `cpu::machine` is
 /// `#[cfg(not(test))]`), recording the active boost in `crate::cpu::GPU_VCPU_BOOST`.
 #[no_mangle]

@@ -1067,7 +1067,7 @@ pub fn validate_user_conf(text: &str, force: bool) -> Result<Vec<String>> {
     let warnings: Vec<String> = parsed.warnings.iter().map(|w| format!("line {}: {}", w.line, w.message)).collect();
     if !parsed.errors.is_empty() && !force {
         let errs: Vec<String> = parsed.errors.iter().map(|e| format!("  line {}: {}", e.line, e.message)).collect();
-        bail!("xnuhost.conf has {} error(s) (pass --force to push anyway):\n{}", parsed.errors.len(), errs.join("\n"));
+        bail!("xnuhost.conf was not pushed. Correct these settings and try again.\n{}", errs.join("\n"));
     }
     Ok(warnings)
 }
@@ -1414,6 +1414,8 @@ mod addon_tests {
         assert!(validate_user_conf("pen=auto\nencoder=auto\n", false).is_ok());
         assert!(validate_user_conf("gpu-down=top\n", false).is_err());
         assert!(validate_user_conf("gpu-down=top\n", true).is_ok());
+        let message = validate_user_conf("native-cellular\n", false).unwrap_err().to_string();
+        assert!(message.contains("line 1") && message.contains("native-cellular=0") && !message.contains("--force"));
 
         // apply_manifest_updates repairs a v0.1.54 manifest missing overlay/userland/xnuhost.conf in sorted order,
         // updates it when already present, and never inserts root xnuhost.conf.

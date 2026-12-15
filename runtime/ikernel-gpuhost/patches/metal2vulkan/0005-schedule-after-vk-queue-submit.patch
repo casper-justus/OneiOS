@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 09:34:29 +0530
+Subject: [PATCH 1/4] OneiOS: fire scheduled handlers strictly after
+ vkQueueSubmit2 (rt 0031)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+Fire scheduled handlers and `wait_until_scheduled` strictly after `vkQueueSubmit2` succeeds
+
+Root cause of 71-106 premature `VIRTIO_GPU_CMD_RESOURCE_FLUSH` calls per 10 s on S24 Ultra:
+
+For every non-presenting command buffer (`!pending.gpu.presents()`, which is 100% of iOS
+IOSurface command buffers including `backboardd`'s scanout passes), `submit.rs` previously
+fired `cb.scheduled()` and ran `addScheduledHandler:` BEFORE `vkQueueSubmit2` — both when
+staging into a group (`2087`) and while held unsubmitted for room (`hold()`, `1818`).
+CoreAnimation's `didSchedule` handler calls `displayhold::end(H)` -> `RESOURCE_FLUSH`, which
+therefore snapshotted Frame N-1's retired `gSubmittedOrder` and flushed the scanout IOSurface
+BEFORE Frame N was even submitted to Adreno 750.
+
+Fix:
+1. `submit.rs`:
+   - `hold()`: keep `entry.held = Some(self.holds)` + `counters.held_for_room()` for pacing and
+     `next_ready()`/`updater_held()`/`abandon()` invariants, without firing `cb.scheduled()` or
+     draining scheduled handlers while unsubmitted.
+   - `step()` empty CB: only schedule immediately when `fifo.group.is_none()` (no submission);
+     when joining an open group via `behind_held()`, let `submit()` schedule it after
+     `vkQueueSubmit2`.
+   - `stage()`: remove pre-submit `cb.scheduled()` / `joined.push(...)`.
+   - `submit()`: after `vkQueueSubmit2` returns `Ok(())`, schedule ALL non-error command buffers
+     in `finished` (not only `pending.gpu.presents()`), before `core.done.submitted(...)` so
+     scheduled handlers always run after submission and before completed handlers. On error /
+     device loss, `complete::lose` + `core.done.submitted` still retires and runs handlers so
+     nothing deadlocks.
+2. `command.rs`:
+   - `wait_until_scheduled()`: call `self.send()` when not on the completion thread so waiting
+     on a held or grouped command buffer flushes its submission immediately.
+3. `tests/command.rs`:
+   - Add `every_device_runs_scheduled_handlers_only_after_vk_queue_submit`.
+---
+ .../crates/metal2vulkan-runtime/src/command.rs     |  3 ++
+ crates/metal2vulkan-runtime/src/submit.rs | 55 ++++++++++------------
+ .../metal2vulkan-runtime/src/tests/command.rs      | 35 ++++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs       |  1 +
+ 4 files changed, 63 insertions(+), 31 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 2e27fadf423b7cf7a68cbb6d01ada952e39e976b..e161d0928774c6e4ab65968120dea8c67777822a 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1153,6 +1153,9 @@ impl CommandBuffer {
+     pub fn wait_until_scheduled(&self) -> Result<(), Error> {
+         not_in_scheduled_handler()?;
+         let own = self.on_completion_thread();
++        if !own {
++            self.send();
++        }
+         let mut state = self.state();
+         while !(state.scheduled_ran
+             || matches!(
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index f5045d14121c52d89bcc90a6dbca0727f4ab5665..1a7023372ae97e83fd11d6f20bef98f036bcfc78 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -2492,12 +2492,12 @@ impl WorkState {
+         }
+     }
+
+-    /// The first command buffer not yet scheduled of the FIFO at `index`, whose head waits for
+-    /// room, every wait of its met: scheduled now, as it would be in a group held, its scheduled
+-    /// handlers going to `joined`, and counted. One that presents a drawable (scheduled once
+-    /// submitted), has nothing for the GPU, or ended has the queue sent through to it instead,
+-    /// as its group would go at once.
+-    fn hold(&mut self, index: usize, now: u64, counters: &Counters, joined: &mut Vec<Joined>) {
++    /// The first command buffer not yet held of the FIFO at `index`, whose head waits for
++    /// room, every wait of its met: marked held for room and counted, without firing its
++    /// scheduled handlers until `vkQueueSubmit2` succeeds. One that presents a drawable, has
++    /// nothing for the GPU, or ended has the queue sent through to it instead, as its group
++    /// would go at once.
++    fn hold(&mut self, index: usize, _now: u64, counters: &Counters, _joined: &mut Vec<Joined>) {
+         let captured = &self.changes.captured;
+         let fifo = &mut self.fifos[index];
+         let Some(entry) = fifo.entries.iter_mut().find(|entry| entry.held.is_none()) else {
+@@ -2511,11 +2511,6 @@ impl WorkState {
+             fifo.send_through = fifo.send_through.max(entry.place);
+             return;
+         }
+-        let scheduled = std::mem::take(&mut pending.handlers.scheduled);
+-        entry.cb.scheduled(now, !scheduled.is_empty());
+-        if !scheduled.is_empty() {
+-            joined.push((Arc::clone(&entry.cb), scheduled));
+-        }
+         self.holds += 1;
+         entry.held = Some(self.holds);
+         counters.held_for_room();
+@@ -2620,10 +2615,15 @@ impl WorkState {
+                 ..
+             }) = fifo.entries.pop_front()
+             {
+-                let scheduled = std::mem::take(&mut pending.handlers.scheduled);
+-                cb.scheduled(now, !scheduled.is_empty());
+-                if !scheduled.is_empty() {
+-                    joined.push((Arc::clone(&cb), scheduled));
++                // When joining an open group (`fifo.group.is_some()`), defer scheduled handlers
++                // until `submit()` finishes `vkQueueSubmit2` for that group; otherwise there is
++                // no submission to wait for, so schedule it here before handing it to `ended`.
++                if fifo.group.is_none() {
++                    let scheduled = std::mem::take(&mut pending.handlers.scheduled);
++                    cb.scheduled(now, !scheduled.is_empty());
++                    if !scheduled.is_empty() {
++                        joined.push((Arc::clone(&cb), scheduled));
++                    }
+                 }
+                 fifo.behind_held(cb, pending, None, ended);
+             }
+@@ -2773,20 +2773,12 @@ impl WorkState {
+         }
+         let Some(Entry {
+             cb,
+-            pending: Some(mut pending),
+-            held,
++            pending: Some(pending),
+             ..
+         }) = fifo.entries.pop_front()
+         else {
+             return Step::Staged;
+         };
+-        if held.is_none() && !pending.gpu.presents() {
+-            let scheduled = std::mem::take(&mut pending.handlers.scheduled);
+-            cb.scheduled(now, !scheduled.is_empty());
+-            if !scheduled.is_empty() {
+-                joined.push((Arc::clone(&cb), scheduled));
+-            }
+-        }
+         group.finished.push((cb, pending, None));
+         group.parts_of.push(group.starts.len());
+         group.partial = false;
+@@ -4055,19 +4047,20 @@ fn submit(
+     }
+     match ok {
+         Ok(()) => {
+-            // A command buffer that presents a drawable is scheduled now that the submission that
+-            // signals the consumer's semaphores has passed `vkQueueSubmit2`: a present made from
+-            // here, its own scheduled handlers' included, waits on a submitted signal. They run
+-            // before the completion thread learns of it below, so before its completed handlers.
+-            // One whose submission failed, or that was withdrawn from it, is not scheduled; its
+-            // scheduled handlers run as it retires.
++            // Every non-error command buffer in the batch is scheduled strictly after
++            // `vkQueueSubmit2` succeeds: scheduled handlers (including CoreAnimation's
++            // IOSurface display-hold / RESOURCE_FLUSH and drawable presents) then observe the
++            // submitted GPU work rather than the prior frame, and run before the completion
++            // thread learns of the submission below (so always before completed handlers).
++            // One whose submission failed or was withdrawn is not scheduled; its scheduled handlers run as it
++            // retires.
+             let now = times::host_time();
+             for (cb, pending, error) in &mut finished {
+                 if error.is_none() && withdrawn.contains(&pending.seq) {
+                     *error = Some(CommandBufferError::OutOfMemory);
+                     core.counters.count(Metric::CommandBuffersOutOfMemory);
+                 }
+-                if error.is_none() && pending.gpu.presents() {
++                if error.is_none() {
+                     let scheduled = std::mem::take(&mut pending.handlers.scheduled);
+                     cb.scheduled(now, !scheduled.is_empty());
+                     if !scheduled.is_empty() {
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index a088ada4339be8011b6813e80ee77d965f3a135d..d39300567e0ac7d08768ec083dd671b988267cd3 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -5909,4 +5909,39 @@ pub(crate) mod on_device {
+             drop((written, arena, device));
+         });
+     }
++
++    /// Every non-presenting command buffer's scheduled handlers and `wait_until_scheduled` run
++    /// strictly after `vkQueueSubmit2` succeeds (never before submission or while held for room).
++    #[test]
++    fn every_device_runs_scheduled_handlers_only_after_vk_queue_submit() {
++        each_device(Label::CommandScheduledAfterSubmit, |name, _, device| {
++            let mut arena = Arena::new(&device);
++            let written = arena.buffer();
++            let queue = queue(&device);
++            let before = device.counters().metrics().submissions;
++            let seen = Arc::new(Mutex::new(None));
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            fill(&command_buffer, &written, 9);
++            let (seen_in, counters) = (Arc::clone(&seen), device.counters().clone());
++            command_buffer
++                .add_scheduled_handler(move |_| {
++                    *lock(&seen_in) = Some(counters.metrics().submissions);
++                })
++                .expect("a handler");
++            command_buffer.commit().expect("a commit");
++            command_buffer
++                .wait_until_scheduled()
++                .expect("wait_until_scheduled");
++            let observed =
++                lock(&seen).expect("scheduled handler ran before wait_until_scheduled returned");
++            assert!(
++                observed > before,
++                "{name}: scheduled handler ran before vkQueueSubmit2 (submissions {observed} <= {before})"
++            );
++            finished(name, &command_buffer);
++            assert_eq!(word(&written), 9, "{name}: the write done");
++            drop((command_buffer, queue));
++            drop((written, arena, device));
++        });
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index af942bd5d63c7197d9766639112c965dae4c79b4..5685861f8aee0a03aba64f656a892481530fe349 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -195,6 +195,7 @@ labels! {
+     CoherentTexels = "coherent_texels",
+     CoherentTexelsBetweenThreadgroups = "coherent_texels_between_threadgroups",
+     AdjacentPrivatePassBarriers = "adjacent_private_pass_barriers",
++    CommandScheduledAfterSubmit = "command_scheduled_after_submit",
+     CommandAbandon = "command_abandon",
+     CommandBurst = "command_burst",
+     CommandCalibration = "command_calibration",

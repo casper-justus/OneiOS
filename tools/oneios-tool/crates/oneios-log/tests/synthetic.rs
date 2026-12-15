@@ -434,7 +434,7 @@ fn reports_log() -> String {
     t += "[   341.000] xnuhost I perf:   kernel: syscall    n    11001  mean  384.52  p50   40.96  p90  196.61  p99 10485.76  max  242913.6 us\n";
     t += "[   341.000] xnuhost I perf: cpu3: 19% of a core; of its wall time 28% kernel, 6% an iOS thread's turn, 66% idle; 754 traps/s; last on host CPU 3; waited for a host CPU 12% (runnable, not running)\n";
     t += "[   341.000] xnuhost I perf: qos: the iOS threads' turns, % of each vCPU's wall time (realtime/UI/default/background): cpu0 E 0/2/10/40, cpu7 P 3/30/5/0\n";
-    t += "[   342.000] xnuhost I thermal: 30 s clocks: policy0 (cpu0-1) busy 40%, mean 1478 of 2265 MHz, at the top 33%, under half 33%; policy7 (cpu7) busy 12%, no time counted\n";
+    t += "[   342.000] xnuhost I thermal: 30 s clocks: policy0 (cpu0-1) busy 40%, mean 1478 of 2265 MHz, at the top 33%, under half 33%, ceiling now 1804 MHz; policy7 (cpu7) busy 12%, no time counted\n";
     t += "[   400.000] xnuhost I thermal: on: 29 zones; case 30.6 C (lrp), SoC 52.9 C (cpu-2-1-1), battery 29.5 C; nominal; read every 5000 ms\n";
     t += "[   410.000] xnuhost I thermal: heavy (was nominal; by SoC): case 38.4 C, SoC 95.3 C (cpu-2-1-1), battery 33.8 C\n";
     t += "[   420.000] xnuhost I thermal: 30 s: host CPU 742% of 800 (sys 340%, user 347%, irq 55%), swap in 11 out 0 KiB/s, xnuhost 297%; battery 37.7 C, Full -920 mA; case 47.3 C, SoC 95.0 C (cpu-1-0-1)\n";
@@ -559,11 +559,12 @@ fn report_tables() {
             Cell::Int(1478),
             Cell::Int(2265),
             Cell::Int(33),
-            Cell::Int(33)
+            Cell::Int(33),
+            Cell::Int(1804)
         ]
     );
     // -2: the text "cpu7"; -1: no number
-    assert_eq!(ints(&tables[3].rows[1]), [342_000, 50, 7, -2, 12, -1, -1, -1, -1]);
+    assert_eq!(ints(&tables[3].rows[1]), [342_000, 50, 7, -2, 12, -1, -1, -1, -1, -1]);
     assert_eq!(
         tables[1].rows[2],
         [

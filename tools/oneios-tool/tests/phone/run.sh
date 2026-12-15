@@ -261,6 +261,8 @@ end_case
 . "$HERE/qrtr.sh"; qrtr_checks
 # ---- the process list with CPU and RAM, read only (tests/phone/procs.sh, a phone of its own with a made-up /proc)
 . "$HERE/procs.sh"; procs_checks
+# ---- phone ikernel: stage, run, boot, stop, diff on a stand-in phone of its own (tests/phone/ikernel.sh)
+. "$HERE/ikernel.sh"; ikernel_checks
 
 # ---- the bridges' two hardware backends (hw-backend=samsung|treble) on stand-in phones of their own (tests/phone/hw-backend.sh)
 . "$HERE/hw-backend.sh"; hw_backend_checks

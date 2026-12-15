@@ -82,7 +82,7 @@ impl Adb {
         Ok(Adb { program, serial: name, direct_root: AtomicBool::new(false) })
     }
 
-    fn adb(&self) -> Command {
+    pub(crate) fn adb(&self) -> Command {
         let mut c = Command::new(&self.program);
         c.arg("-s").arg(&self.serial);
         c
@@ -151,6 +151,17 @@ impl Adb {
         let r = self.ran(c, None)?;
         if !r.ok() {
             bail!("adb push {local} failed: {}", last_lines(&format!("{}{}", r.out, r.err), 3));
+        }
+        Ok(())
+    }
+
+    /// `adb pull REMOTE LOCAL`.
+    pub fn pull(&self, remote: &str, local: &str) -> Result<()> {
+        let mut c = self.adb();
+        c.arg("pull").arg(remote).arg(local);
+        let r = self.ran(c, None)?;
+        if !r.ok() {
+            bail!("adb pull {remote} failed: {}", last_lines(&format!("{}{}", r.out, r.err), 3));
         }
         Ok(())
     }

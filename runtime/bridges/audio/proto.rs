@@ -9,6 +9,9 @@
 use crate::wire_struct;
 
 pub const AU_START: u8 = 1;
+/// Flag in AU_START.reserved. Native 48 kHz stereo is already mixed and paced by CoreAudio.
+/// Zero keeps the hosted virtio-snd clock compensation. Other message layouts are unchanged.
+pub const AU_START_PASSTHROUGH: u8 = 1;
 pub const AU_STOP: u8 = 2;
 pub const AU_PCM: u8 = 3;
 pub const AU_STATE: u8 = 4;

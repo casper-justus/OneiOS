@@ -478,7 +478,7 @@ pub struct WonderCaps {
     pub amsdu: bool,
     pub ampdu: bool,
     pub ch_hopping: bool,
-    pub tx_status: bool,
+    pub hbs_support: bool,
     pub nss: u8,
     pub rate_adaptation: bool,
 }
@@ -506,7 +506,7 @@ pub fn caps_reply(data: &[u8]) -> Option<WonderCaps> {
                 seen = true;
             }
             5 if !d.is_empty() => {
-                caps.tx_status = d[0] != 0;
+                caps.hbs_support = d[0] != 0;
                 seen = true;
             }
             6 if !d.is_empty() => {

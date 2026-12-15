@@ -1,0 +1,318 @@
+# Turnip's Darwin virtio-gpu backend (dwv): BOs above 128 MiB, made of pieces.
+#
+# A guest blob is at most 65532 pages (one 1 MiB CREATE_BLOB request of 16-byte entries: DroidVMVirtioGpu3D.cpp,
+# xnuhost's virtio_gpu.rs MAX_BLOB_ENTRIES), so dwv refused every BoAlloc above 1 << NativeAdrenoAbiMaxBoBytesShift
+# (256 MiB) with kIOReturnBadArgument. On iOS 27 cameracaptured's FigMetalAllocator makes one 260 MiB shared heap for
+# the still-image graph: "dwv: method 2 (in 16, out 8) failed: 0xFFFFFFFFE00002C2", then FigMetalAllocator failures
+# (ph10, 2026-12-10). Turnip's maxMemoryAllocationSize is already 0xFFFFFFFF.
+#
+# A BoAlloc above DWV_PIECE_BYTES (128 MiB) now takes zero-fill pages of the task's own (vm_allocate, tagged
+# IOAccelerator) and BoMap makes one user blob and one GEM_NEW per 128 MiB at consecutive GPU addresses: the path a
+# BoImport (VK_EXT_external_memory_host) already takes, once per piece. The GPU sees one range; the CPU view
+# (dwv_map) is the allocation itself; a submission's command buffer names the piece that holds it; BoFree closes
+# every piece, then gives the pages back. A BoImport above 128 MiB is made of pieces the same way. BOs up to 128 MiB
+# are unchanged (one kernel blob). Query reports DWV_MAX_BO_BYTES (4 GiB).
+diff --git a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
+@@ -16,12 +16,14 @@
+ 
+ #include <IOKit/IOKitLib.h>
+ #include <mach/mach.h>
++#include <mach/vm_statistics.h>
+ #include <os/log.h>
+ 
+ #include "NativeAdrenoABI.h"
+ #include "DroidVMVirtgpuABI.h"
+ #include "tu_knl_darwin_virtgpu.h"
+ 
++#include "util/macros.h"
+ #include "util/os_time.h"
+ 
+ #define DWV_TUNNEL_MAGIC 0x4e544e4cu
+@@ -57,6 +59,18 @@
+    DWV_MAX_BOS = 1u << 20,
+ };
+ 
++/* A guest blob is at most 65532 pages (one 1 MiB request of 16-byte entries: DroidVMVirtioGpu3D, xnuhost's MAX_BLOB_ENTRIES), so
++ * a BO above DWV_PIECE_BYTES is made of pieces: guest pages of this task's (vm_allocate, the BoImport path's user blobs), one
++ * blob and one GEM_NEW per DWV_PIECE_BYTES at consecutive GPU addresses, and one CPU view, the allocation itself. The GPU sees one
++ * range; only a submission's command buffers name a piece (dwv_submit). FigMetalAllocator's 260 MiB shared heap was refused
++ * (method 2, 0xE00002C2) at the old one-blob cap, 1 << NativeAdrenoAbiMaxBoBytesShift (ph10, 2026-12-10). */
++#define DWV_PIECE_BYTES (128ull << 20)
++#define DWV_MAX_BO_BYTES (4ull << 30)
++
++struct dwv_piece {
++   uint32_t kernel_handle, resource_id;
++};
++
+ /* virgl_renderer_capset_drm, its msm part. */
+ struct dwv_capset {
+    uint32_t wire_format, major, minor, patch, context_type, pad, has_cached_coherent, priorities;
+@@ -77,7 +91,10 @@
+    bool cpu_mapped;         /* BoImport (always), or set once on first dwv_map */
+    uint64_t size, iova;
+    uint64_t user_address;   /* BoImport: the caller's pages the blob is made of */
+-   uint32_t kernel_handle, resource_id;
++   uint32_t kernel_handle, resource_id;   /* the first piece's */
++   bool owned_user;         /* user_address is our vm_allocate (a BoAlloc above DWV_PIECE_BYTES): freed at BoFree */
++   uint32_t piece_count;    /* above one: pieces[] holds every piece, the first one too */
++   struct dwv_piece *pieces;
+    uint32_t metadata_bytes;
+    char metadata[NativeAdrenoAbiMetadataBytes];
+ };
+@@ -385,6 +402,11 @@
+    dwv.conn = 0;
+    dwv.shmem = NULL;
+    pthread_mutex_lock(&dwv.lock);
++   for (uint32_t h = 1; h < dwv.bo_capacity; h++) {   /* the context is gone: a BO of pieces leaves its pages and table */
++      if (dwv.bos[h].owned_user)
++         (void)vm_deallocate(mach_task_self(), (vm_address_t)dwv.bos[h].user_address, dwv.bos[h].size);
++      free(dwv.bos[h].pieces);
++   }
+    free(dwv.bos);
+    dwv.bos = NULL;
+    dwv.bo_capacity = 0;
+@@ -444,10 +466,10 @@
+    (void)vg_call(DROIDVM_VIRTGPU_EXECBUFFER, exec, sizeof(exec), &reply, sizeof(reply));
+ }
+ 
+-/* GEM_NEW names the BO's address and blob id; the guest blob that carries it brings the pages: allocated by the kernel, or the
+- * caller's own for a BoImport (VK_EXT_external_memory_host). */
++/* GEM_NEW names the piece's address and blob id; the guest blob that carries it brings the pages: allocated by the kernel, or this
++ * task's own (user_address) for a BoImport (VK_EXT_external_memory_host) or a BoAlloc made of pieces. */
+ static kern_return_t
+-dwv_create(struct dwv_bo *bo, uint64_t iova, uint32_t permissions)
++dwv_create_one(uint64_t user_address, uint64_t size, uint64_t iova, uint32_t permissions, struct dwv_piece *piece)
+ {
+    struct gem_new {
+       uint32_t header[4];
+@@ -463,36 +485,101 @@
+       struct gem_new ccmd;
+    } user = {};
+    const uint64_t blob_id = dwv.next_blob_id++;
+-   const uint32_t flags = (bo->user_address ? DROIDVM_VIRTGPU_BLOB_FLAG_MAPPABLE : 0u) |
++   const uint32_t flags = (user_address ? DROIDVM_VIRTGPU_BLOB_FLAG_MAPPABLE : 0u) |
+                           DROIDVM_VIRTGPU_BLOB_FLAG_CREATE_GUEST_HANDLE;
+-   struct gem_new *ccmd = bo->user_address ? &user.ccmd : &request.ccmd;
++   struct gem_new *ccmd = user_address ? &user.ccmd : &request.ccmd;
+    ccmd->header[0] = DWV_CCMD_GEM_NEW;
+    ccmd->header[1] = sizeof(*ccmd);
+    ccmd->header[2] = ++dwv.seqno;
+    ccmd->iova = iova;
+-   ccmd->size = bo->size;
++   ccmd->size = size;
+    ccmd->flags = DWV_MSM_BO_GUEST_ALLOC | DWV_MSM_BO_CACHED_COHERENT |
+                  ((permissions & 2u) == 0 ? DWV_MSM_BO_GPU_READONLY : 0u);
+    ccmd->blob_id = (uint32_t)blob_id;
+    struct droidvm_virtgpu_create_blob_reply reply = {};
+    kern_return_t kr;
+-   if (bo->user_address) {
+-      user.b = (struct droidvm_virtgpu_create_blob_user){bo->user_address, bo->size, blob_id, flags, sizeof(user.ccmd)};
++   if (user_address) {
++      user.b = (struct droidvm_virtgpu_create_blob_user){user_address, size, blob_id, flags, sizeof(user.ccmd)};
+       kr = vg_call(DROIDVM_VIRTGPU_CREATE_BLOB_USER, &user, sizeof(user), &reply, sizeof(reply));
+    } else {
+-      request.b = (struct droidvm_virtgpu_create_blob){DROIDVM_VIRTGPU_BLOB_MEM_HOST3D_GUEST, flags, bo->size, blob_id,
++      request.b = (struct droidvm_virtgpu_create_blob){DROIDVM_VIRTGPU_BLOB_MEM_HOST3D_GUEST, flags, size, blob_id,
+                                                        sizeof(request.ccmd), 0};
+       kr = vg_call(DROIDVM_VIRTGPU_CREATE_BLOB, &request, sizeof(request), &reply, sizeof(reply));
+    }
+-   if (kr != KERN_SUCCESS)
++   if (kr == KERN_SUCCESS)
++      *piece = (struct dwv_piece){reply.handle, reply.resource_id};
++   return kr;
++}
++
++/* GEM_CLOSE of every piece of the BO; the kernel lets the context's submissions finish before the pages go back. */
++static kern_return_t
++dwv_close_pieces(const struct dwv_piece *pieces, uint32_t count)
++{
++   kern_return_t result = KERN_SUCCESS;
++   for (uint32_t i = 0; i < count; i++) {
++      if (!pieces[i].kernel_handle)
++         continue;
++      const struct droidvm_virtgpu_handle close = {pieces[i].kernel_handle, 0};
++      kern_return_t kr = vg_call(DROIDVM_VIRTGPU_GEM_CLOSE, &close, sizeof(close), NULL, 0);
++      if (kr != KERN_SUCCESS)
++         result = kr;
++   }
++   return result;
++}
++
++/* The BO at iova: one blob up to DWV_PIECE_BYTES, else one per DWV_PIECE_BYTES of its user pages at consecutive addresses. */
++static kern_return_t
++dwv_create(struct dwv_bo *bo, uint64_t iova, uint32_t permissions)
++{
++   const uint32_t count = bo->size > DWV_PIECE_BYTES ? (uint32_t)((bo->size + DWV_PIECE_BYTES - 1) / DWV_PIECE_BYTES) : 1;
++   struct dwv_piece one = {};
++   struct dwv_piece *pieces = count > 1 ? (struct dwv_piece *)calloc(count, sizeof(*pieces)) : &one;
++   if (!pieces)
++      return kIOReturnNoMemory;
++   if (count > 1 && !bo->user_address) {   /* BoAlloc made pieces of user pages; nothing else gets here */
++      free(pieces);
++      return kIOReturnBadArgument;
++   }
++   kern_return_t kr = KERN_SUCCESS;
++   for (uint32_t i = 0; i < count && kr == KERN_SUCCESS; i++) {
++      const uint64_t offset = (uint64_t)i * DWV_PIECE_BYTES;
++      const uint64_t size = count > 1 ? MIN2(DWV_PIECE_BYTES, bo->size - offset) : bo->size;
++      kr = dwv_create_one(bo->user_address ? bo->user_address + offset : 0, size, iova + offset, permissions, &pieces[i]);
++   }
++   if (kr != KERN_SUCCESS) {
++      (void)dwv_close_pieces(pieces, count);
++      if (count > 1) {
++         os_log_error(OS_LOG_DEFAULT, "dwv: a BO of 0x%llx bytes in %u pieces could not be made: 0x%x",
++                      (unsigned long long)bo->size, count, kr);
++         free(pieces);
++      }
+       return kr;
+-   bo->kernel_handle = reply.handle;
+-   bo->resource_id = reply.resource_id;
++   }
++   bo->kernel_handle = pieces[0].kernel_handle;
++   bo->resource_id = pieces[0].resource_id;
++   bo->piece_count = count;
++   bo->pieces = count > 1 ? pieces : NULL;
+    bo->iova = iova;
+    bo->cpu_mapped = bo->user_address != 0;
+    return KERN_SUCCESS;
+ }
+ 
++/* The piece of bo holding [iova, iova + bytes) whole, or false. */
++static bool
++dwv_piece_at(const struct dwv_bo *bo, uint64_t iova, uint64_t bytes, uint32_t *resource_id, uint64_t *piece_iova)
++{
++   if (!bo->resource_id || iova < bo->iova || iova + bytes > bo->iova + bo->size)
++      return false;
++   if (bo->piece_count <= 1) {
++      *resource_id = bo->resource_id;
++      *piece_iova = bo->iova;
++      return true;
++   }
++   const uint64_t index = (iova - bo->iova) / DWV_PIECE_BYTES;
++   *piece_iova = bo->iova + index * DWV_PIECE_BYTES;
++   *resource_id = bo->pieces[index].resource_id;
++   return iova + bytes <= *piece_iova + DWV_PIECE_BYTES;
++}
+ static kern_return_t
+ dwv_submit(const NativeAdrenoAbiSubmit *req, NativeAdrenoAbiSubmitReply *reply)
+ {
+@@ -511,22 +598,24 @@
+    uint32_t nr_bos = 0;
+    for (uint32_t i = 0; i < req->buffer_count; i++) {
+       const struct dwv_bo *bo = dwv_lookup(req->buffers[i].handle);
+-      if (!bo || !bo->resource_id || req->buffers[i].iova < bo->iova ||
+-          req->buffers[i].iova + req->buffers[i].bytes > bo->iova + bo->size) {
++      uint32_t resource_id = 0;
++      uint64_t piece_iova = 0;
++      if (!bo || !dwv_piece_at(bo, req->buffers[i].iova, req->buffers[i].bytes, &resource_id, &piece_iova)) {
+          /* Turnip takes the refusal for a lost device; say which buffer of the submission it was. */
+          os_log_error(OS_LOG_DEFAULT, "dwv: submit refused: buffer %u of %u, handle %llu (%s), resource %u, bo iova 0x%llx size 0x%llx, "
+-                      "buffer iova 0x%llx bytes 0x%llx, table %u", i, req->buffer_count, (unsigned long long)req->buffers[i].handle,
+-                      bo ? "known" : "unknown", bo ? bo->resource_id : 0, bo ? (unsigned long long)bo->iova : 0ull,
+-                      bo ? (unsigned long long)bo->size : 0ull, (unsigned long long)req->buffers[i].iova,
+-                      (unsigned long long)req->buffers[i].bytes, dwv.bo_capacity);
++                      "buffer iova 0x%llx bytes 0x%llx, table %u, pieces %u", i, req->buffer_count,
++                      (unsigned long long)req->buffers[i].handle, bo ? "known" : "unknown", bo ? bo->resource_id : 0,
++                      bo ? (unsigned long long)bo->iova : 0ull, bo ? (unsigned long long)bo->size : 0ull,
++                      (unsigned long long)req->buffers[i].iova, (unsigned long long)req->buffers[i].bytes, dwv.bo_capacity,
++                      bo ? bo->piece_count : 0);
+          return kIOReturnBadArgument;
+       }
+       uint32_t index = 0;
+-      while (index < nr_bos && ccmd.bos[index].handle != bo->resource_id)
++      while (index < nr_bos && ccmd.bos[index].handle != resource_id)
+          index++;
+       if (index == nr_bos)
+-         ccmd.bos[nr_bos++] = (struct submit_bo){DWV_MSM_SUBMIT_BO_READ | DWV_MSM_SUBMIT_BO_WRITE, bo->resource_id, bo->iova};
+-      ccmd.cmds[i] = (struct submit_cmd){DWV_MSM_SUBMIT_CMD_BUF, index, (uint32_t)(req->buffers[i].iova - bo->iova),
++         ccmd.bos[nr_bos++] = (struct submit_bo){DWV_MSM_SUBMIT_BO_READ | DWV_MSM_SUBMIT_BO_WRITE, resource_id, piece_iova};
++      ccmd.cmds[i] = (struct submit_cmd){DWV_MSM_SUBMIT_CMD_BUF, index, (uint32_t)(req->buffers[i].iova - piece_iova),
+                                          (uint32_t)req->buffers[i].bytes, 0, 0, 0};
+    }
+    uint8_t packed[sizeof(ccmd)];
+@@ -558,6 +647,13 @@
+ {
+    pthread_mutex_lock(&dwv.lock);
+    struct dwv_bo *bo = dwv_lookup(handle);
++   if (bo && bo->owned_user) {   /* a BO of pieces: its CPU view is the allocation they were made of */
++      *address = (void *)(uintptr_t)bo->user_address;
++      *bytes = bo->size;
++      bo->cpu_mapped = true;
++      pthread_mutex_unlock(&dwv.lock);
++      return KERN_SUCCESS;
++   }
+    const struct droidvm_virtgpu_handle request = {bo ? bo->kernel_handle : 0, 0};
+    pthread_mutex_unlock(&dwv.lock);
+    if (!request.handle)
+@@ -629,8 +725,7 @@
+       if (out_size != sizeof(NativeAdrenoAbiParams))
+          return kIOReturnBadArgument;
+       NativeAdrenoAbiParams *params = (NativeAdrenoAbiParams *)out;
+-      *params = (NativeAdrenoAbiParams){NativeAdrenoAbiVersion, 48, 48, NativeAdrenoParamsHostImport,
+-                                        1ull << NativeAdrenoAbiMaxBoBytesShift};
++      *params = (NativeAdrenoAbiParams){NativeAdrenoAbiVersion, 48, 48, NativeAdrenoParamsHostImport, DWV_MAX_BO_BYTES};
+       return KERN_SUCCESS;
+    }
+    case NativeAdrenoMethodGetDeviceInfo: {
+@@ -698,7 +793,7 @@
+    case NativeAdrenoMethodBoAlloc: {
+       const NativeAdrenoAbiBoAlloc *req = (const NativeAdrenoAbiBoAlloc *)in;
+       if (in_size != sizeof(*req) || out_size != sizeof(NativeAdrenoAbiBoAllocReply) || !req->bytes ||
+-          (req->bytes & 4095) || req->bytes > (1ull << NativeAdrenoAbiMaxBoBytesShift)) {
++          (req->bytes & 4095) || req->bytes > DWV_MAX_BO_BYTES) {
+          kr = kIOReturnBadArgument;
+          break;
+       }
+@@ -707,14 +802,23 @@
+          kr = kIOReturnNoResources;
+          break;
+       }
+-      dwv.bos[handle] = (struct dwv_bo){.used = true, .size = req->bytes};
++      vm_address_t pages = 0;
++      if (req->bytes > DWV_PIECE_BYTES) {
++         /* zero-fill pages of this task's, wired by each piece's blob at BoMap */
++         kr = vm_allocate(mach_task_self(), &pages, req->bytes, VM_FLAGS_ANYWHERE | VM_MAKE_TAG(VM_MEMORY_IOACCELERATOR));
++         if (kr != KERN_SUCCESS) {
++            os_log_error(OS_LOG_DEFAULT, "dwv: no 0x%llx bytes of pages for a BO of pieces: 0x%x", (unsigned long long)req->bytes, kr);
++            break;
++         }
++      }
++      dwv.bos[handle] = (struct dwv_bo){.used = true, .size = req->bytes, .user_address = pages, .owned_user = pages != 0};
+       ((NativeAdrenoAbiBoAllocReply *)out)->handle = handle;
+       break;
+    }
+    case NativeAdrenoMethodBoImport: {
+       const NativeAdrenoAbiBoImport *req = (const NativeAdrenoAbiBoImport *)in;
+       if (in_size != sizeof(*req) || out_size != sizeof(NativeAdrenoAbiBoAllocReply) || !req->address || !req->bytes ||
+-          ((req->address | req->bytes) & 4095) || req->bytes > (1ull << NativeAdrenoAbiMaxBoBytesShift)) {
++          ((req->address | req->bytes) & 4095) || req->bytes > DWV_MAX_BO_BYTES) {
+          kr = kIOReturnBadArgument;
+          break;
+       }
+@@ -747,13 +851,19 @@
+          kr = kIOReturnBadArgument;
+          break;
+       }
+-      if (bo->kernel_handle) {
+-         /* The kernel lets the context's submissions finish before the pages go back. */
+-         const struct droidvm_virtgpu_handle close = {bo->kernel_handle, 0};
+-         kr = vg_call(DROIDVM_VIRTGPU_GEM_CLOSE, &close, sizeof(close), NULL, 0);
++      if (bo->piece_count > 1) {
++         kr = dwv_close_pieces(bo->pieces, bo->piece_count);
++      } else if (bo->kernel_handle) {
++         const struct dwv_piece one = {bo->kernel_handle, bo->resource_id};
++         kr = dwv_close_pieces(&one, 1);
+       }
+-      if (kr == KERN_SUCCESS)
++      if (kr == KERN_SUCCESS) {
++         /* the blobs are closed (the kernel unwired their pages once the context's submissions finished): ours go back */
++         if (bo->owned_user)
++            (void)vm_deallocate(mach_task_self(), (vm_address_t)bo->user_address, bo->size);
++         free(bo->pieces);
+          *bo = (struct dwv_bo){};
++      }
+       break;
+    }
+    case NativeAdrenoMethodSubmit:

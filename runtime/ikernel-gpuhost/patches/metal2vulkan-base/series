@@ -1,0 +1,67 @@
+4bab87218827e9e350e56895a2470362c061c0e1
+# Apply iDroid mail patches in order. Paths after the filename are excluded
+# from that patch because they changed upstream or need the local port below.
+# Local files keep the matching iDroid filename. 0014 is entirely local.
+idroid 0001-Android-a-driver-s-pipeline-compile-that-faults-fail.patch crates/metal2vulkan-runtime/src/lib.rs crates/metal2vulkan-runtime/src/pipeline.rs
+local 0001-Android-a-driver-s-pipeline-compile-that-faults-fail.patch
+# Skip 0002 - Optional pipeline dumps
+idroid 0003-A-colour-the-pass-does-not-load-begins-cleared.patch
+# Skip 0004 - Rasterization order already upstream
+# Skip 0005 - First read handled in the adaptation for 0014
+idroid 0006-Own-inputs-a-single-sample-pass-of-several-colours-l.patch crates/metal2vulkan-runtime/src/render.rs crates/metal2vulkan-runtime/src/render_pass.rs
+local 0006-Own-inputs-a-single-sample-pass-of-several-colours-l.patch
+idroid 0007-BGR10_XR-blends-through-its-first-output-s-alpha-whe.patch crates/metal2vulkan/src/pipeline/extended_blend.rs
+local 0007-BGR10_XR-blends-through-its-first-output-s-alpha-whe.patch
+idroid 0008-An-extended-range-colour-the-pass-does-not-load-clea.patch
+idroid 0009-RGB10A8_2P_XR10-s-alpha-plane-is-fetched-through-an-.patch crates/metal2vulkan-runtime/src/render.rs crates/metal2vulkan-runtime/src/render_pass.rs crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
+local 0009-RGB10A8_2P_XR10-s-alpha-plane-is-fetched-through-an-.patch
+idroid 0010-The-pipeline-cache-is-written-where-it-grew-by-a-qua.patch
+idroid 0011-Without-rasterization-order-a-draw-that-fetches-in-p.patch crates/metal2vulkan-runtime/src/render_encoder.rs crates/metal2vulkan-runtime/src/tests/fetch.rs crates/metal2vulkan-runtime/src/tests/labels.rs
+local 0011-Without-rasterization-order-a-draw-that-fetches-in-p.patch
+idroid 0012-BGR10_XR-blends-through-its-first-output-s-alpha-in-.patch crates/metal2vulkan/src/cache/mod.rs
+idroid 0013-The-two-subpass-own-inputs-form-is-Qualcomm-s-driver.patch
+local 0014-With-rasterization-order-only-the-first-in-place-rea.patch
+idroid 0015-Five-features-leave-the-floor-ARM-s-Mali-G715-and-Ma.patch crates/metal2vulkan-runtime/src/device.rs crates/metal2vulkan-runtime/src/floor.rs crates/metal2vulkan-runtime/src/tests/floor.rs crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt crates/metal2vulkan-validation/src/candidate/platform/enables/tests.rs crates/metal2vulkan-validation/src/coverage/tests.rs crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv scripts/regen-device-profiles/regen_device_profiles.py
+local 0015-Five-features-leave-the-floor-ARM-s-Mali-G715-and-Ma.patch
+idroid 0016-A-small-floor-for-a-guest-that-draws-with-less-M2V_S.patch
+idroid 0017-Uncovered-RGB10A8_2P_XR10-and-BGR10_XR-blends-are-lo.patch crates/metal2vulkan-runtime/src/render.rs crates/metal2vulkan-runtime/src/render_encoder.rs crates/metal2vulkan/src/cache/mod.rs crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs crates/metal2vulkan/src/pipeline/artifact.rs crates/metal2vulkan/src/pipeline/extended_blend.rs crates/metal2vulkan/src/tests/engine_extended_range/targets.rs docs/API.md
+local 0017-Uncovered-RGB10A8_2P_XR10-and-BGR10_XR-blends-are-lo.patch
+idroid 0018-A-single-sample-R32Float-colour-that-cannot-blend-ad.patch crates/metal2vulkan-runtime/src/floor.rs crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt crates/metal2vulkan/src/cache/mod.rs crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+local 0018-A-single-sample-R32Float-colour-that-cannot-blend-ad.patch
+idroid 0019-shaderOutputViewportIndex-leaves-the-floor-PowerVR-s.patch crates/metal2vulkan-runtime/src/tests/floor.rs crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt scripts/regen-device-profiles/regen_device_profiles.py
+local 0019-shaderOutputViewportIndex-leaves-the-floor-PowerVR-s.patch
+idroid 0020-R10Unorm_PACKED-and-RG10Unorm_PACKED-compile-pass-re.patch crates/metal2vulkan/src/cache/mod.rs crates/metal2vulkan/src/metal/format/mod.rs
+local 0020-R10Unorm_PACKED-and-RG10Unorm_PACKED-compile-pass-re.patch
+# Skip 0021 - Volatile image handling already upstream
+idroid 0022-Guard-unowned-texture-descriptors-when-the-device-la.patch crates/metal2vulkan-runtime/src/arrays.rs crates/metal2vulkan-runtime/src/floor.rs crates/metal2vulkan-runtime/src/tests/floor.rs crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt crates/metal2vulkan-validation/src/coverage/tests.rs crates/metal2vulkan/src/cache/mod.rs crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv scripts/regen-device-profiles/regen_device_profiles.py
+local 0022-Guard-unowned-texture-descriptors-when-the-device-la.patch
+idroid 0023-Allow-non-coherent-host-pointer-imports-on-aarch64-A.patch crates/metal2vulkan-runtime/src/import.rs crates/metal2vulkan-runtime/src/texture.rs
+local 0023-Allow-non-coherent-host-pointer-imports-on-aarch64-A.patch
+idroid 0024-A-Shared-block-whose-host-writes-are-announced-copie.patch crates/metal2vulkan-runtime/src/error/basis.rs crates/metal2vulkan-runtime/src/memory.rs crates/metal2vulkan/src/cache/mod.rs
+local 0024-A-Shared-block-whose-host-writes-are-announced-copie.patch
+idroid 0025-logicOp-and-dualSrcBlend-leave-the-floor.patch crates/metal2vulkan-runtime/src/floor.rs crates/metal2vulkan-runtime/src/tests/floor.rs crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv scripts/regen-device-profiles/regen_device_profiles.py
+local 0025-logicOp-and-dualSrcBlend-leave-the-floor.patch
+# Skip 0026 - Camera tests superseded
+idroid 0027-Own-inputs-use-two-subpasses-for-single-colour-passe.patch crates/metal2vulkan-runtime/src/render_pass.rs
+local 0027-Own-inputs-use-two-subpasses-for-single-colour-passe.patch
+idroid 0028-A-threadgroup-past-the-device-s-limit-runs-where-its.patch
+# Skip 0029 - Optional capability dumps
+idroid 0030-storageBuffer8BitAccess-leaves-the-floor-Adreno-6xx-.patch crates/metal2vulkan-runtime/src/floor.rs crates/metal2vulkan-validation/src/candidate/platform/enables/opened_chains.txt scripts/regen-device-profiles/regen_device_profiles.py
+local 0030-storageBuffer8BitAccess-leaves-the-floor-Adreno-6xx-.patch
+idroid 0031-Runtime-sample-render-and-compute-GPU-intervals-at-r.patch crates/metal2vulkan-runtime/src/command.rs crates/metal2vulkan-runtime/src/render_encoder.rs
+local 0031-Runtime-sample-render-and-compute-GPU-intervals-at-r.patch
+idroid 0032-Runtime-omit-final-stores-of-memoryless-colour-scrat.patch crates/metal2vulkan-runtime/README.md crates/metal2vulkan-runtime/src/render_encoder.rs crates/metal2vulkan-runtime/src/render_pass.rs
+local 0032-Runtime-omit-final-stores-of-memoryless-colour-scrat.patch
+idroid 0033-runtime-bind-the-arrays-again-after-a-write-on-Qualc.patch crates/metal2vulkan-runtime/src/arrays.rs crates/metal2vulkan-runtime/src/device.rs
+local 0033-runtime-bind-the-arrays-again-after-a-write-on-Qualc.patch
+idroid 0034-Narrow-render-pass-renderArea-from-optional-scissor-.patch crates/metal2vulkan-runtime/src/render_pass.rs crates/metal2vulkan-runtime/src/tests/labels.rs
+local 0034-Narrow-render-pass-renderArea-from-optional-scissor-.patch
+idroid 0035-Transition-full-extent-2D-color-Clear-attachments-fr.patch
+# Skip 0036 - Generated tables for the old source revision
+idroid 0037-Runtime-defer-Adreno-two-subpass-own_inputs-until-an.patch crates/metal2vulkan-runtime/src/command.rs crates/metal2vulkan-runtime/src/render.rs crates/metal2vulkan-runtime/src/render_encoder.rs crates/metal2vulkan-runtime/src/render_pass.rs crates/metal2vulkan-runtime/src/tests/labels.rs crates/metal2vulkan-runtime/src/tests/render_pass.rs
+local 0037-Runtime-defer-Adreno-two-subpass-own_inputs-until-an.patch
+idroid 0038-Runtime-omit-final-stores-of-memoryless-multisample-.patch crates/metal2vulkan-runtime/README.md
+# Skip 0039 - Framebuffer cache already upstream
+idroid 0040-Blend-extended-range-targets-through-coherent-tile-i.patch
+local 0040-Blend-extended-range-targets-through-coherent-tile-i.patch
+idroid 0041-Runtime-cache-Vulkan-format-features-per-device.patch

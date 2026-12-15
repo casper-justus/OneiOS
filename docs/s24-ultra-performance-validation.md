@@ -58,8 +58,10 @@ Adreno 750 1000 MHz during active frames/animations, releasing back to the KGSL 
 CPU clocks under `uclamp-rule=work` ramping up under load and to 0 at idle) alongside `oneios-fault-around=8`
 (Boot 15k showed 5.1M user TLB fills/30s with `fault-around=0`), `thermal-cap-uclamp-max=640`, and
 `thermal-cap-dwell-ms=30000` (keeping the 50 C case thermal safeguard without holding 43% CPU for 2 minutes).
-A matching switch/runtime pair defaults to DRM with `gpu-kgsl-ui-rb=1` and `display-drm-gpu-blit=1` if supported;
-Vulkan blit remains conditional on compatible buffers, with CPU fallback. Explicit `xnuhost.conf` or CLI settings
+A matching switch/runtime pair defaults to DRM with `gpu-kgsl-ui-rb=1` when supported. The default uses the
+parallel CPU display copy, not CPU rendering. This keeps `display-ack=send` available at the mailbox. Opt in to
+the experimental Vulkan copy with `display-drm-gpu-blit=1`; that delays the guest flush ACK even if the
+worker falls back to the CPU copy. Explicit `xnuhost.conf` or CLI settings
 (`gpu-level=deadline`, `gpu-anim-hold-ms=0`, `cpu-ui-hold-ms=100`, etc.) always override.
 
 ## Run the comparison

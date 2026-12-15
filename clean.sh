@@ -11,7 +11,10 @@
 #   release    packages and release scratch: out/release, out/package*, out/stage*
 #   logs       logs/ and out/session-logs (iOS logs pulled from the phone: keep them while you still need them)
 #   images     out/image* (the image sets: rebuilt from inputs/ by scripts/image/build.sh, which takes long)
-#   worktrees  git worktrees of this repo whose branch is merged into origin/main and that have no changes
+#   worktrees  git worktrees of this repo, wherever they are (out/, T3 Code's ~/.t3/worktrees/OneiOS, ...), with no
+#              tracked changes whose commits are safe on origin: merged into origin/main; or the branch pushed and
+#              its pull request merged; or pushed (detached: HEAD on an origin branch) and unused for 2 days.
+#              Untracked files are archived to out/worktree-archive-DATE/ first; the local branch is deleted too
 #   all        every category above except images and worktrees
 #
 # Never touched: inputs/, secrets/, external/, Firmware/, tracked files, and any directory that holds a tracked
@@ -26,7 +29,7 @@ cats=()
 for arg in "$@"; do
   case $arg in
     --yes|-y) yes=1 ;;
-    -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     build|kernel|tests|release|logs|images|worktrees) cats+=("$arg") ;;
     all) cats+=(build kernel tests release logs) ;;
     *) echo "clean.sh: unknown argument '$arg' (./clean.sh --help)" >&2; exit 2 ;;
@@ -93,22 +96,63 @@ for cat in "${cats[@]}"; do
     logs) consider logs; while read -r p; do consider "$p"; done < <(out_glob 'session-logs') ;;
     images) while read -r p; do consider "$p"; done < <(out_glob 'image*') ;;
     worktrees)
-      git fetch -q origin main 2>/dev/null || echo "  (could not fetch origin/main: using the local copy)"
+      # Every worktree of this repo wherever it lives: under out/, T3 Code's ~/.t3/worktrees/OneiOS, or elsewhere.
+      git fetch -q origin 2>/dev/null || echo "  (could not fetch origin: using the local copies)"
       git worktree prune
+      archive="$ROOT/out/worktree-archive-$(date +%Y-%m-%d)"
+      stale=$(( $(date +%s) - 2 * 86400 ))
       while read -r wt ref; do
         [ "$wt" = "$ROOT" ] && continue
-        [ "$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null)" = "$(git rev-parse --show-toplevel)" ] && continue
-        br=${ref#refs/heads/}
-        if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null | grep -v '^??' | head -n 1)" ]; then
-          echo "  keep (uncommitted changes): $wt [$br]"; continue
+        [ -d "$wt" ] || continue
+        head=$(git -C "$wt" rev-parse HEAD 2>/dev/null) || continue
+        br=${ref#refs/heads/}; [ "$ref" = detached ] && br=""
+        label=${br:-detached ${head:0:8}}
+        if [ -n "$(git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null | head -n 1)" ]; then
+          echo "  keep (uncommitted changes): $wt [$label]"; continue
         fi
-        if ! git merge-base --is-ancestor "$ref" origin/main 2>/dev/null; then
-          echo "  keep (not merged into origin/main): $wt [$br]"; continue
+        # Removable when its commits are safe elsewhere and nobody uses it: merged into origin/main; or the branch is
+        # pushed (origin/<branch> holds HEAD) and its pull request merged (squash merges are not ancestors) or it is
+        # unused for 2 days; or, detached, HEAD is on some origin branch and unused for 2 days. CLAUDE.md "Disk".
+        why=""
+        if git merge-base --is-ancestor "$head" origin/main 2>/dev/null; then
+          why=merged
+        elif [ -n "$br" ] && git merge-base --is-ancestor "$head" "origin/$br" 2>/dev/null; then
+          if command -v gh >/dev/null && [ "$(gh pr list --head "$br" --state merged --json number --jq length 2>/dev/null)" -gt 0 ] 2>/dev/null; then
+            why="pushed, pull request merged"
+          fi
+        elif [ -z "$br" ] && [ -n "$(git branch -r --contains "$head" 2>/dev/null | head -n 1)" ]; then
+          why="detached, on an origin branch"
         fi
+        if [ -z "$why" ] && [ -n "$br" ] && git merge-base --is-ancestor "$head" "origin/$br" 2>/dev/null; then why=pushed; fi
+        if [ "$why" != merged ] && [ "$why" != "pushed, pull request merged" ]; then
+          used=$(git -C "$wt" log -1 --format=%ct 2>/dev/null || echo 0)
+          idx="$(git -C "$wt" rev-parse --git-dir 2>/dev/null)/index"
+          [ -f "$idx" ] && [ "$(stat -c %Y "$idx" 2>/dev/null || stat -f %m "$idx")" -gt "$used" ] && used=$(stat -c %Y "$idx" 2>/dev/null || stat -f %m "$idx")
+          if [ -z "$why" ]; then echo "  keep (commits not on origin): $wt [$label]"; continue; fi
+          if [ "$used" -gt "$stale" ]; then echo "  keep (used in the last 2 days): $wt [$label]"; continue; fi
+          why="$why, unused 2 days"
+        fi
+        untracked=$(git -C "$wt" ls-files --others --exclude-standard | wc -l | tr -d ' ')
         kb=$(du -sk -- "$wt" 2>/dev/null | cut -f1); total=$((total + ${kb:-0}))
-        printf '  %8s  %s [%s, merged]\n' "$(human "${kb:-0}")" "$wt" "$br"
-        if [ "$yes" = 1 ]; then git worktree remove "$wt" && git branch -d "$br" >/dev/null; fi
-      done < <(git worktree list --porcelain | awk '/^worktree /{w=$2} /^branch /{print w" "$2}')
+        printf '  %8s  %s [%s, %s%s]\n' "$(human "${kb:-0}")" "$wt" "$label" "$why" \
+          "$([ "$untracked" -gt 0 ] && echo ", $untracked untracked file(s) archived first")"
+        if [ "$yes" = 1 ]; then
+          if [ "$untracked" -gt 0 ]; then
+            mkdir -p "$archive"
+            name=$(echo "${wt#"$HOME"/}" | tr '/' '-')
+            git -C "$wt" ls-files --others --exclude-standard -z | tar --null -C "$wt" -czf "$archive/$name-untracked.tgz" -T -
+            echo "$head $label" > "$archive/$name.head"
+          fi
+          git worktree remove --force "$wt"
+          # The local branch goes only when its commits are on origin (merged, or origin/<branch> holds them).
+          [ -n "$br" ] && { git branch -d "$br" >/dev/null 2>&1 || git branch -D "$br" >/dev/null; }
+        fi
+      done < <(git worktree list --porcelain | awk '/^worktree /{w=$2} /^branch /{print w" "$2} /^detached/{print w" detached"}')
+      # T3 Code's folder may hold directories git no longer knows as worktrees: report them, never remove them.
+      for d in "$HOME/.t3/worktrees/$(basename "$ROOT")"/*; do
+        [ -d "$d" ] || continue
+        git worktree list --porcelain | grep -qxF "worktree $d" || echo "  not a worktree of this repo (left alone): $d"
+      done
       ;;
   esac
 done

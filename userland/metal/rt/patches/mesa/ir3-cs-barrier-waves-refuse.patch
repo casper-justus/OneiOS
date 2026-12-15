@@ -1,0 +1,152 @@
+# ir3/Turnip: a compute shader ir3 cannot run fails its pipeline; it does not end the process.
+#
+# ir3_get_reg_independent_max_waves (src/freedreno/ir3/ir3.c) ended the process with exit(1), after a mesa_loge nobody
+# reads on iOS, for a compute shader with a workgroup barrier whose workgroup needs more waves than can run at once
+# ("... cannot be used because it's impossible to have enough concurrent waves"), and for the round-robin erratum's twin
+# ("requires forward progress but uses more than 8 waves"). All waves of a workgroup must be live at a barrier; the
+# branch stack bounds them: max_waves = min(info->max_waves, branchstack_size / branchstack). On the Adreno 830
+# (threadsize_base 64, wave_granularity 2, max_waves 16, branchstack_size 512, branchstack at most 64, no double
+# threadsize) a workgroup of N threads needs 2 * ceil(N / 128) waves, and a shader of branch stack 34-64 runs 15-8 of
+# them: every barrier shader runs at 512 threads or fewer, one of deep branches not at 513-1024, though Turnip's
+# maxComputeWorkGroupInvocations says 1024.
+#
+# zm70 (2026-12-10, S25 Ultra): cameracaptured ended so in every photograph, about 1 s into the fusion's compute
+# kernels (the plug-in's atexit line resolved to this exit), and the app got -11819.
+#
+# Now the variant is marked (ir3_shader_variant::cs_waves_unrunnable), compile_variant fails it, tu_shader_create
+# answers VK_ERROR_INVALID_SHADER_NV where it dereferenced the missing variant, and vkCreateComputePipelines fails:
+# the Metal runtime refuses the dispatch or the state with an error. One line a variant in iOS's log:
+#   ir3: compute shader NAME refused: a workgroup barrier and local size XxYxZ needs W waves, at most M can run
+#   (branchstack B, WHY)
+# Nothing changes for a shader that compiled before.
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -3,6 +3,9 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#ifdef __APPLE__
++#include <os/log.h>
++#endif
+ #include "ir3.h"
+ 
+ #include <assert.h>
+@@ -247,6 +250,35 @@
+    }
+ }
+ 
++/* OneiOS: a compute shader with a workgroup barrier whose workgroup needs more
++ * waves than can run at once. Upstream ends the process here (exit(1)); the
++ * photo fusion of iOS ended cameracaptured so (zm70). The variant is marked,
++ * its compile fails (compile_variant) and the pipeline is refused with an
++ * error; one line a variant says which shader, its local size and the limit.
++ */
++static void
++ir3_cs_waves_refused(struct ir3_shader_variant *v, unsigned waves_per_wg,
++                     unsigned max_waves, const char *why)
++{
++   if (v->cs_waves_unrunnable)
++      return;
++   v->cs_waves_unrunnable = true;
++   mesa_loge("Compute shader (%s) which has workgroup barrier cannot be used "
++             "because %s: local size %ux%ux%u needs %u waves, at most %u can "
++             "run (branchstack %u); the pipeline is refused.",
++             v->name, why, v->local_size[0], v->local_size[1],
++             v->local_size[2], waves_per_wg, max_waves, v->branchstack);
++#ifdef __APPLE__
++   os_log_error(OS_LOG_DEFAULT,
++                "ir3: compute shader %{public}s refused: a workgroup barrier "
++                "and local size %ux%ux%u needs %u waves, at most %u can run "
++                "(branchstack %u, %{public}s)",
++                v->name ? v->name : "?", v->local_size[0], v->local_size[1],
++                v->local_size[2], waves_per_wg, max_waves, v->branchstack,
++                why);
++#endif
++}
++
+ /* Get the maximum number of waves that could be used even if this shader
+  * didn't use any registers.
+  */
+@@ -292,11 +324,8 @@
+        * Blob just explodes in such case.
+        */
+       if (v->has_barrier && (max_waves < waves_per_wg)) {
+-         mesa_loge(
+-            "Compute shader (%s) which has workgroup barrier cannot be used "
+-            "because it's impossible to have enough concurrent waves.",
+-            v->name);
+-         exit(1);
++         ir3_cs_waves_refused(v, waves_per_wg, max_waves,
++                              "it's impossible to have enough concurrent waves");
+       }
+ 
+       /* Due to round_robin_errata we may be unable to support forward progress
+@@ -304,11 +333,8 @@
+        */
+       if (v->cs.round_robin_mode && compiler->info->props.round_robin_errata) {
+          if (waves_per_wg > 8 && v->has_barrier) {
+-            mesa_loge(
+-               "Compute shader (%s) requires forward progress but uses more "
+-               "than 8 waves.",
+-               v->name);
+-            exit(1);
++            ir3_cs_waves_refused(v, waves_per_wg, 8,
++                                 "it requires forward progress but uses more than 8 waves");
+          }
+          max_waves = MIN2(max_waves, 8);
+       }
+diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -462,6 +462,15 @@
+       return false;
+    }
+ 
++   /* OneiOS: set by ir3_get_reg_independent_max_waves, in the register
++    * allocation or in ir3_collect_info, where upstream ended the process.
++    */
++   if (v->cs_waves_unrunnable) {
++      mesa_loge("compile refused: more waves than can run with a barrier (%s:%s)",
++                shader->nir->info.name, shader->nir->info.label);
++      return false;
++   }
++
+    if (ir3_shader_debug & IR3_DBG_ASM_ROUNDTRIP) {
+       struct ir3_shader_variant *rt_v = create_roundtrip_variant(shader, v);
+       if (!rt_v)
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -922,6 +922,12 @@
+    /* Important for compute shader to determine max reg footprint */
+    bool has_barrier;
+ 
++   /* OneiOS: a compute shader with a barrier whose workgroup needs more
++    * waves than can run at once (ir3_get_reg_independent_max_waves): the
++    * variant fails to compile.
++    */
++   bool cs_waves_unrunnable;
++
+    /* The offset where images start in the UAV array. */
+    unsigned num_ssbos;
+ 
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3458,6 +3458,15 @@
+    shader->variant =
+       ir3_shader_create_variant(ir3_shader, ir3_key, executable_info);
+ 
++   /* OneiOS: a variant ir3 refused (a compute shader with a barrier and more
++    * waves than can run) fails the pipeline; upstream dereferences it.
++    */
++   if (!shader->variant) {
++      ir3_shader_destroy(ir3_shader);
++      vk_free(&dev->vk.alloc, shader);
++      return VK_ERROR_INVALID_SHADER_NV;
++   }
++
+    if (ir3_exceeds_safe_constlen(shader->variant)) {
+       struct ir3_shader_key safe_constlen_key = *ir3_key;
+       safe_constlen_key.safe_constlen = true;

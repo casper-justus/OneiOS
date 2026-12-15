@@ -356,26 +356,11 @@ fn streaming_controls_and_force_key_flow_end_to_end() {
     assert_eq!(g.stream_on(session, MEDIA_BUF_TYPE_VIDEO_OUTPUT_MPLANE), 0);
     assert_eq!(g.stream_on(session, MEDIA_BUF_TYPE_VIDEO_CAPTURE_MPLANE), 0);
 
-    // Backend opened with exact propagated EncoderConfig.
-    {
-        let r = rec.lock().unwrap();
-        assert_eq!(
-            r.opened,
-            [(
-                MEDIA_PIXFMT_H264,
-                MEDIA_PIXFMT_NV12,
-                128,
-                128,
-                EncoderConfig {
-                    bitrate_bps: 6_000_000,
-                    gop_frames: Some(120),
-                    fps: 60,
-                    bitrate_mode: BitrateMode::Cbr,
-                    prepend_headers: Some(true),
-                },
-            )]
-        );
-    }
+    // Nothing is opened at STREAMON (2026-12-12): the backend opens at the first picture, so a control set after
+    // STREAMON (VideoToolbox sets a session's properties after it starts it) still configures it.
+    assert!(rec.lock().unwrap().opened.is_empty(), "no backend session before the first picture");
+    let mut late = MediaV4l2Control { id: MEDIA_CID_MPEG_VIDEO_GOP_SIZE, value: 90 };
+    assert_eq!(g.ioctl(session, MEDIA_VIDIOC_S_CTRL, late.as_bytes_mut()), 0);
 
     let frame = vec![0x80u8; 128 * 128 * 3 / 2];
     g.write(out_buf, &frame);
@@ -406,6 +391,26 @@ fn streaming_controls_and_force_key_flow_end_to_end() {
 
     // Frame 1: normal (not forced)
     assert!(!queue_frame(&mut g, 1, 0));
+    // Backend opened once, at that picture, with exact propagated EncoderConfig (the control set after STREAMON too).
+    {
+        let r = rec.lock().unwrap();
+        assert_eq!(
+            r.opened,
+            [(
+                MEDIA_PIXFMT_H264,
+                MEDIA_PIXFMT_NV12,
+                128,
+                128,
+                EncoderConfig {
+                    bitrate_bps: 6_000_000,
+                    gop_frames: Some(90),
+                    fps: 60,
+                    bitrate_mode: BitrateMode::Cbr,
+                    prepend_headers: Some(true),
+                },
+            )]
+        );
+    }
     // V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME -> Frame 2 forced keyframe; Frame 3 normal again
     let mut fk = MediaV4l2Control { id: MEDIA_CID_MPEG_VIDEO_FORCE_KEY_FRAME, value: 1 };
     assert_eq!(g.ioctl(session, MEDIA_VIDIOC_S_CTRL, fk.as_bytes_mut()), 0);
@@ -420,7 +425,8 @@ fn streaming_controls_and_force_key_flow_end_to_end() {
 
     {
         let r = rec.lock().unwrap();
-        assert_eq!(r.feeds, [(1_000_000, false), (2_000_000, true), (3_000_000, false), (4_000_000, true)]);
+        // frame ids 1..4 one frame time apart at the session's 60 fps (2026-12-12: not as seconds)
+        assert_eq!(r.feeds, [(16_666, false), (33_332, true), (49_998, false), (66_664, true)]);
         assert_eq!(r.bitrates, [3_500_000]);
     }
     assert_eq!(g.close(session), Some(0));

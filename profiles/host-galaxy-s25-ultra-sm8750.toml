@@ -34,6 +34,14 @@ root = "KernelSU LKM on a locked bootloader: gone after any reboot (the return's
 # running before takeover), /dev/block/zram0 12582908 KiB (~12 GiB).
 mem_total_kb = 11379712
 zram_kb = 12582908
+# [F] SM-S938B sessions zm32-zm93 (2026-12-10/11, PR #291, hosted XNU measurements): MemTotal 11113 MiB,
+# MemAvailable at xnuhost's start 8857-9270 MiB (RbinFree + RbinCached, about 397 MiB, counted in it [inference]; the
+# camera's Rbin heap takes them), ram=auto 5120-5632 MiB with ram-session-reserve=2048M. With the Camera open a session needed
+# 2970-3216 MiB beside the guest (median, most), lowest MemAvailable 502-1003 MiB with host swap-ins at most 3.2 MB/s.
+# At the lowest: unreclaimable slab +0.9-1.1 GiB and page tables +0.4-0.6 GiB (the iOS tasks' VMAs and tables), the
+# camera provider's dma-bufs (system +385, Rbin +394 MiB) and anonymous memory (+250-450 MiB).
+ram_session_reserve = "2048M"   # Measured session setting, not a native runtime override.
+fault_around = "8"   # Hosted XNU only. See docs/s25.md for the zm92 and zm94 comparison.
 
 [cpu]
 # Snapdragon 8 Elite: 8x Oryon. [F] bridgectl cpu (SM-S938B and SM-S938U): cpu0-5 capacity 765 (384000..3532800 kHz,

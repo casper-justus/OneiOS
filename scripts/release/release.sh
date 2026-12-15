@@ -10,7 +10,7 @@
 #            metal|camera|compat` with output in OUT/guest, its work in out/metal, about 7 minutes after the first),
 #            and again for each other iOS build of METAL_TARGETS (iPhone18,2 24A446: OUT/guest-24A446, the same capture
 #            plug-in and compat shims; each plug-in build is taken from out/release-cache when its inputs are those of an earlier one:
-#            plugin_key, cached_build), then runtime/package.sh VERSION with them as lib/guest/ and lib/guest/<build>/ (METAL_DIR,
+#            plugin_key, cached_build), then oneios-tool build package --with-ikernel VERSION with them as lib/guest/ and lib/guest/<build>/ (METAL_DIR,
 #            CAMERA_DIR, REQUIRE_METAL=1, METAL_MORE_DIRS; METAL_BOOT_ADDON=1: each plug-in plus camera and the compatibility dylibs also as the boot addon kernel/gpuaddon,
 #            kernel/<build>/gpuaddon, which xnuhost gives an image made by an older runtime, issue #86) and the kernels
 #            pinned in kernel/release-kernel.txt (one line
@@ -21,9 +21,14 @@
 #            with output in OUT/guest-a56 (Mesa radeonsi, the Metal layer, the OpenGL ES layer; about
 #            10 minutes the first time, 1.5 GB), as lib/guest/OneiOSRadeonMetal.bundle and OneiOSRadeonGL.bundle beside the
 #            Adreno plug-in (METAL_AMD_DIR, REQUIRE_METAL_AMD=1), runtime.json "metal_a56";
+#            The native GPU stack requires Mesa build tools and the iOS SDK even with --no-metal,
+#            unless IKERNEL_DIR points to a complete prebuilt stack. Check scripts/release/ikernel-members.txt.
 #   apk      app/ as it is checked out (its commit must be on the fork's origin/oneios): the guest app, then
 #            ./gradlew test assembleFullDebug signed with secrets/oneios-debug.keystore, .github/scripts/check-apk.sh,
 #            and the APK's signer must be that key;
+#            the APK carries the iOSOnAnd tracker key (report:write, ONEIOS_TRACKER_KEY or ~/.oneios-tracker-key; optional,
+#            but refused without one on rogstrixlaptop and Akshays-MacBook-Air unless ONEIOS_ALLOW_NO_TRACKER_KEY=1) so reports and opt-in telemetry reach POST /api/reports
+#            and /api/telemetry instead of only the GitHub fallback;
 #   tests    .github/scripts/check-tracked-files.sh, .github/scripts/check-invariants.sh and the host tests CI runs (each in its own temporary folder).
 #   kit      the SAPD kit the phone fetches without a PC (docs/releases.md, "The SAPD kit"): `oneios-tool build kit
 #            VERSION --out FILES --work KIT`, which runs the builders the lane always ran (`build guest sapd
@@ -328,15 +333,19 @@ lane_runtime() {
     none) echo "--no-metal-amd: no A56 GPU plug-ins in this runtime" ;;
   esac
   . scripts/lib/oneios-tool.sh && oneios_tool "$ROOT"
-  env ${guest[@]+"${guest[@]}"} METAL_MORE_DIRS="$more_metal" KERNEL_MORE_DIRS="$more_kernels" OUT_DIR="$OUT/files" KERNEL_DIR="$KERNEL_DIR" "$ONEIOS_TOOL" build package "$VERSION"
+  env ${guest[@]+"${guest[@]}"} METAL_MORE_DIRS="$more_metal" KERNEL_MORE_DIRS="$more_kernels" OUT_DIR="$OUT/files" KERNEL_DIR="$KERNEL_DIR" "$ONEIOS_TOOL" build package --with-ikernel "$VERSION"
   local a=$OUT/files/oneios-runtime-$VERSION-arm64.tar.zst d=$OUT/runtime-unpacked b
   rm -rf "$d"; mkdir -p "$d"; zstd -dc "$a" | tar -x -C "$d"
   for b in bin/xnuhost bin/gpuctl; do
     if strings "$d/$b" | grep -q 'this build has no drm2kgsl'; then echo "$b was built without drm2kgsl"; return 1; fi
   done
+  while IFS= read -r b; do
+    [ -f "$d/$b" ] && { [ -s "$d/$b" ] || [[ $b == */wire-version-3 ]]; } ||
+      { echo "missing or empty native runtime member: $b" >&2; return 1; }
+  done < scripts/release/ikernel-members.txt
   runtime/package/elf-check.sh "$d"
   zstd -dc "$a" | tar -t > "$OUT/members.txt"
-  if grep -Ev '^(runtime\.json|NOTICE|LICENSE|(bin|lib|scripts)/[^/].*|kernel/([0-9A-Z]+/)?(xnu\.macho(\.build\.json)?|gpuaddon(\.cdhashes)?))$' "$OUT/members.txt"; then
+  if grep -Ev '^(runtime\.json|NOTICE|LICENSE(\.ikernel)?|(bin|lib|scripts)/[^/].*|kernel/([0-9A-Z]+/)?(xnu\.macho(\.build\.json)?|gpuaddon(\.cdhashes)?))$' "$OUT/members.txt"; then
     echo "the package has members outside the runtime's folders (above)"; return 1
   fi
   [ "$(head -n 1 "$OUT/members.txt")" = runtime.json ] || { echo "runtime.json is not the first member"; return 1; }
@@ -373,11 +382,39 @@ lane_apk() {
   local bt=$SDK/build-tools/37.0.0 src=app/app-android/app/build/outputs/apk/full/debug/app-full-debug.apk
   app/scripts/build-guest-manager.sh --debug
   rm -f "$src"
+  # The iOSOnAnd tracker key (report:write) the app files reports and opt-in telemetry with. Without it the APK
+  # silently falls back to "copy and open GitHub" and nothing reaches POST /api/reports (every APK up to v0.1.80).
+  local tracker_key=${ONEIOS_TRACKER_KEY:-}
+  [ -n "$tracker_key" ] || tracker_key=$(tr -d '[:space:]' < "$HOME/.oneios-tracker-key" 2>/dev/null || true)
+  # Optional everywhere (forks and contributors build without one), required only on the owner's release machines
+  # (the build laptop rogstrixlaptop and Akshays-MacBook-Air), whose APKs are the published ones.
+  local host; host=$(hostname -s 2>/dev/null || hostname); host=${host%.local}
+  if [ -z "$tracker_key" ]; then
+    case "$host" in
+      rogstrixlaptop | Akshays-MacBook-Air)
+        if [ "${ONEIOS_ALLOW_NO_TRACKER_KEY:-}" != 1 ]; then
+          echo "no tracker key on $host: put the report:write key in ~/.oneios-tracker-key (chmod 600) or ONEIOS_TRACKER_KEY;"
+          echo "  make one with: node cli.mjs keys-create --name 'OneOS app' --scopes report:write (iOSOnAnd, TRACKER_URL=https://hackios.appaiproxy.com)"
+          echo "  ONEIOS_ALLOW_NO_TRACKER_KEY=1 builds an APK that cannot send reports or telemetry"
+          return 1
+        fi ;;
+    esac
+    echo "apk: no tracker key: this APK offers only Copy & open GitHub, no tracker reports or telemetry"
+  fi
   local apk_workers=${JOBS:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)}
-  ( cd app/app-android && ./gradlew --no-daemon --max-workers="$apk_workers" test assembleFullDebug \
+  ( cd app/app-android && ONEIOS_TRACKER_KEY="$tracker_key" ./gradlew --no-daemon --max-workers="$apk_workers" test assembleFullDebug \
       -Pandroid.injected.signing.store.file="$KEYSTORE" -Pandroid.injected.signing.store.password=android \
       -Pandroid.injected.signing.key.alias=androiddebugkey -Pandroid.injected.signing.key.password=android )
   [ -s "$src" ] || { echo "no $src"; return 1; }
+  if [ -n "$tracker_key" ]; then
+    # grep -c reads the whole stream: grep -q would stop at the first match, unzip would die of SIGPIPE and
+    # pipefail would fail the check although the key is there (v0.1.81's first run).
+    local key_hits
+    key_hits=$(unzip -p "$src" 'classes*.dex' | grep -a -c -F "$tracker_key" || true)
+    [ "${key_hits:-0}" -gt 0 ] \
+      || { echo "the APK does not carry the tracker key (BuildConfig.ONEIOS_TRACKER_KEY is empty)"; return 1; }
+    echo "apk: tracker key ${tracker_key:0:12}... embedded (reports and telemetry go to the tracker)"
+  fi
   local badging vname vcode name signer
   badging=$("$bt/aapt2" dump badging "$src" | sed -n 1p)
   echo "$badging"

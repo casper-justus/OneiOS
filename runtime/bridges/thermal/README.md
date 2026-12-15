@@ -28,9 +28,9 @@ are 50-60 C above it. This bridge does, inside xnuhost only.
 
 | Reading | Node | Note |
 |---|---|---|
-| cpu | the hottest genuine `cpu-*` / `cpuss-*` temperature zone of `/sys/class/thermal` | millidegrees; an off sensor (-273 C) is skipped; `cpu-hw-trip-*` hardware trip pseudo-zones are excluded |
+| cpu | the hottest genuine `cpu-*`, `cpuss-*`, or Exynos `CPUCL0` / `CPUCL1` / `CPUCL2` temperature zone of `/sys/class/thermal` | millidegrees; an off sensor (-273 C) is skipped; `cpu-hw-trip-*` hardware trip pseudo-zones are excluded |
 | gpu | the hottest `gpuss-*` zone | |
-| ddr, xo | `ddr`, `xo-therm` | |
+| ddr, xo | `ddr` (Exynos: `MIF`), `xo-therm` | |
 | soc | the hottest of cpu, gpu, ddr, with the zone's name | |
 | ap (board) | `/sys/class/sec/sec-ap-thermistor/temperature` | tenths; Samsung's board thermistor by the SoC |
 | battery | `/sys/class/power_supply/battery/temp` | tenths |
@@ -272,3 +272,34 @@ thermalctl top -i 10        # in a session: xnuhost's busiest threads and the bu
 "CPU% phone" is all eight cores (800 = all busy), "xnuhost" its own threads, "session" every process in xnuhost's mount
 namespace (iOS's processes). "battery mA" is the battery’s net current, not the phone’s draw on USB power. Like the periodic runtime log, it uses
 the battery bridge’s sticky µA detection or the `ONEIOS_BATTERY_CURRENT_UNIT=u|m` override.
+
+### S25 Ultra load accounting
+
+Environment-backed sessions on SM-S938 or pa3q read process CPU deltas at the existing load interval.
+SM8750 alone does not select this path. The `processes:` line separates xnuhost, descendants of the hosted
+task factory, helpers, kernel workers and other host programs. A native session without that factory cannot
+attribute guest CPU by hosted task PID. The `busy threads:` line samples threads of busy processes across
+intervals. PID and start time identify a process even when a worker changes its name.
+
+The clocks line adds `ceiling now N MHz` when a readable policy limit is below 95% of its maximum.
+This reports the combined cpufreq limit without attributing it to a specific governor or changing it.
+Sensor selection, dwell, throttling and listener APIs are unchanged. Host fixtures cover profile selection,
+process grouping, thread deltas, clock limits and missing files. Native phone validation is pending.
+
+### Native S24 Ultra enclosure warning
+
+On SM-S928, native iKernel reports heavy pressure when the SoC alone
+reaches the trapping level and both case and battery sensors are readable.
+A case or battery trapping event is reported immediately, even if the SoC
+already raised the host level. Missing readings or an explicit
+`ONEIOS_THERMAL_SOC` retain the aggregate level. The raw log, background
+backoff, emergency cap and kernel thermal controls are unchanged.
+
+Host tests cover the warning transitions. Boot 48 ran this build on SM-S928B.
+Its initial heavy report at a 42.3 °C case and 95.0 °C SoC did not exercise
+the SoC-only trapping threshold.
+
+For short frame benchmarks the worker emits `thermal: sample-ms` with
+the monotonic observation time, case and SoC in degrees Celsius. It uses
+the existing sensor pass at most once every five seconds. A dash means
+the reading was unavailable. Spikes between readings may be missed.

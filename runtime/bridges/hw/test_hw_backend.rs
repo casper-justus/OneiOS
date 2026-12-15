@@ -51,7 +51,7 @@ fn host_device() {
     // variables a bridge (or the audio helper, which inherits them) reads. The S24 Ultra's entry holds no environment
     // default: its bridges behave as today.
     let t = host_table();
-    assert!(t.len() == 14 && t[0].name == "galaxy-s24-ultra");
+    assert_eq!(t.first().map(|e| e.name), Some("galaxy-s24-ultra"));
     for (i, e) in t.iter().enumerate() {
         assert!(!e.name.is_empty() && !e.label.is_empty() && !e.models.is_empty());
         assert!(std::ptr::eq(host_find(e.name).unwrap(), e));
@@ -99,6 +99,7 @@ fn host_device() {
                     | "cpu-pin"
                     | "wifi-cell-if-no-wifi"
                     | "cell-iradio"
+                    | "ipsw-profile"
             );
             assert!(device_key || key.starts_with("hw-backend"), "{c}");
         }
@@ -170,8 +171,20 @@ fn host_device() {
     assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[12]) && host_find("pixel").is_none());
     assert_eq!(
         host_names(),
-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a17, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus"
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a17, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7"
     );
+    for (model, dev, soc, want) in [
+        ("SM-S916B", "dm2q", "SM8550", "galaxy-s23-plus"),
+        ("SM-S918B", "dm3q", "SM8550", "galaxy-s23-ultra"),
+        ("SM-F731B", "b5q", "SM8550", "galaxy-flip5"),
+        ("SM-F766B", "b7r", "SM8750", "galaxy-flip7"),
+        ("SM-F946B", "q5q", "SM8550", "galaxy-fold5"),
+        ("SM-F956B", "q6q", "SM8650", "galaxy-fold6"),
+        ("SM-F966B", "q7q", "SM8750", "galaxy-fold7"),
+    ] {
+        let p = phone(&tmp, want, model, dev, "", soc, "QTI");
+        assert_eq!(detect(&p, &empty), (want, format!("matched by ro.product.model={model}")));
+    }
 
     // Each known phone by its model (the phone gates' properties).
     let p = phone(&tmp, "s24u", "SM-S928B", "e3q", "pineapple", "SM8650", "QTI");
@@ -210,6 +223,10 @@ fn host_device() {
         ("a55-225", "SM-A556E", "a55x", "s5e8845", "s5e8845", "Samsung", "galaxy-a55"),
         ("mia3", "Mi A3", "laurel_sprout", "trinket", "SM6125", "QTI", "xiaomi-mi-a3"),
         ("flip6", "SM-F741B", "b6q", "pineapple", "SM8650", "QTI", "galaxy-flip6"),
+        ("a35", "SM-A356B", "a35x", "s5e8835", "s5e8835", "Samsung", "galaxy-a35"),
+        ("a35-other", "SM-A356E", "a35x", "s5e8835", "s5e8835", "Samsung", "unknown"),
+        ("a35-a54", "SM-A546B", "a54x", "s5e8835", "s5e8835", "Samsung", "unknown"),
+        ("a35-model-only", "SM-A356B", "", "", "", "Samsung", "unknown"),
         ("s22-plus", "SM-S906U1", "g0q", "taro", "SM8450", "QTI", "galaxy-s22-plus"),
         ("s22-plus-exynos", "SM-S906B", "g0s", "s5e9925", "s5e9925", "Samsung", "unknown"),
         ("s22-other-device", "SM-S908U", "b0q", "taro", "SM8450", "QTI", "unknown"),

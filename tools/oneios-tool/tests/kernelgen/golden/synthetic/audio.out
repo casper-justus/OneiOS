@@ -550,7 +550,10 @@ void oneiosMicGain(int16_t *s, uint32_t n) {
             if (a->scalarOutputCount >= 1) { a->scalarOutput[0] = v; a->scalarOutputCount = 1; }
             return kIOReturnSuccess;
         }
-        if (!device->speakerEngine() || a->scalarInputCount < 2 || a->scalarInput[0] != OneiosVolumeID) return kIOReturnBadArgument;
+        if (!device->speakerEngine() || a->scalarInputCount < 2 || a->scalarInput[0] != OneiosVolumeID) {
+            droidvm_audio_bad_selectors = droidvm_audio_bad_selectors + 1;   // OneiOS (fix-audio-volume-set): refused, and COUNTED
+            return kIOReturnBadArgument;
+        }
         const uint32_t v = device->oneiosSetVolume(a->scalarInput[1], this);
         if (a->scalarOutputCount >= 1) { a->scalarOutput[0] = v; a->scalarOutputCount = 1; }
         return kIOReturnSuccess;
@@ -571,10 +574,19 @@ void oneiosMicGain(int16_t *s, uint32_t n) {
             else droidvm_audio_late = droidvm_audio_late + 1;
         } else oneiosWait(deadline);
 // (before anchor 39)
-    case 8: {                                              // SetMultiControlValue: the Mic's data sources (OneiOS)
+    case 8: {                                              // SetMultiControlValue: the speaker's volume or the Mic's data sources (OneiOS)
         const uint32_t *in = static_cast<const uint32_t *>(a->structureInput);
-        if (!device->isInput || !in || a->structureInputSize < 4 || a->structureInputSize % 4 || in[0] != OneiosMicSourceID)
-            return kIOReturnBadArgument;
+        if (!in || a->structureInputSize < 4 || a->structureInputSize % 4) return kIOReturnBadArgument;
+        if (!device->isInput) {   // OneiOS (fix-audio-volume-set): the Speaker's volume in the list form too
+            if (!device->speakerEngine() || in[0] != OneiosVolumeID || a->structureInputSize < 8) return kIOReturnBadArgument;
+            const uint32_t v = device->oneiosSetVolume(in[1], this);
+            if (a->structureOutput && a->structureOutputSize >= sizeof(uint32_t)) {
+                static_cast<uint32_t *>(a->structureOutput)[0] = v;
+                a->structureOutputSize = 4;
+            }
+            return kIOReturnSuccess;
+        }
+        if (in[0] != OneiosMicSourceID) return kIOReturnBadArgument;
         const uint32_t n = device->oneiosSetMicSources(in + 1, a->structureInputSize / 4 - 1, this);
         if (uint32_t *out = static_cast<uint32_t *>(a->structureOutput)) {
             const uint32_t room = a->structureOutputSize / 4, k = n < room ? n : room;

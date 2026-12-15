@@ -443,6 +443,11 @@ impl ThermalClass {
     }
 }
 
+/// Live Exynos CPU temperature labels. Do not accept arbitrary CPUCL prefixes.
+pub(crate) fn is_exynos_cpu_cluster(kind: &str) -> bool {
+    ["CPUCL0", "CPUCL1", "CPUCL2"].iter().any(|name| kind.eq_ignore_ascii_case(name))
+}
+
 /// Classifies a Linux `/sys/class/thermal/thermal_zone*/type` string into a [`ThermalClass`].
 ///
 /// Explicitly excludes hardware trip / virtual-trip / BCL / limit pseudo-zones (such as SM8850's `cpu-hw-trip-*`
@@ -545,6 +550,7 @@ pub fn classify_thermal_zone(kind: &str) -> Option<ThermalClass> {
 
     // CPU zones (Qualcomm cpu-*/cpuss-*, Tensor/Exynos BIG/MID/LITTLE, MediaTek mtkts_cpu*/mtkts_ap*, generic cpu*)
     if lower == "cpu"
+        || is_exynos_cpu_cluster(&lower)
         || lower == "big"
         || lower == "mid"
         || lower == "little"

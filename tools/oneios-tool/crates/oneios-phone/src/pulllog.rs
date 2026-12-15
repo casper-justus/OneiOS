@@ -7,6 +7,11 @@
 //!
 //! Works beside an open session: the store is then being written, and `ioslog` reads its newest checkpoint that
 //! passes the reader's checks (it says so); what iOS logged in the last seconds may not be in it yet.
+//!
+//! `--native` streams only current iKernel takeover files to a private host archive for local decoding.
+
+mod native;
+pub use native::pull as pull_native;
 
 use crate::adb::{plain, Adb, BUSYBOX, STAGE};
 use crate::pull::ioslog_health;

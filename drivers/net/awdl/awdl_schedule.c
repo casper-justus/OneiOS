@@ -103,6 +103,8 @@ static struct awdl_chan legal_stand_in(uint16_t legal, uint8_t channel)
 static void reset_search(struct awdl_core *c, uint64_t now)
 {
     c->switch_search_pass = 0;
+    c->switch_search_part = 0;
+    c->switch_station_busy = 0;
     c->switch_next_search = now + SWITCH_AWDL_SEARCH_US;
 }
 
@@ -121,6 +123,34 @@ static int search_moves(const struct awdl_core *c)
     const uint16_t mask = c->switch_legal_channels;
     return searching(c) && ((mask & (mask - 1u)) ||
                             (c->infra_mhz && mask != social_bit(awdl_chan_of_freq(c->infra_mhz).number)));
+}
+
+// Native Wonder tunes synchronously. With only a wildcard registration and no peers,
+// it can visit each phase once in a two-cycle pass instead of visiting the same four
+// phases twice. Keep the original pass deadline so an active client can take over
+// the current sweep immediately. Part 0 uses the normal, repeated sequence.
+static int split_search(const struct awdl_core *c)
+{
+    if (!c->switch_wildcard_only || c->switch_traffic_active || c->txq_count)
+        return 0;
+    const uint16_t home = social_bit(awdl_chan_of_freq(c->infra_mhz).number);
+    if (!(home & c->switch_legal_channels & 6u))
+        return 0;
+    // Peer reception ends a split directly. Only scan the table when entering one.
+    if (!c->switch_search_part)
+        for (unsigned i = 0; i < AWDL_MAX_PEERS; ++i)
+            if (c->peers[i].used)
+                return 0;
+    return 1;
+}
+
+void switch_awdl_sched_wildcard(struct awdl_core *c, int only, uint64_t now)
+{
+    if (c->switch_wildcard_only == (only != 0))
+        return;
+    c->switch_wildcard_only = (uint8_t)(only != 0);
+    if (c->running)
+        awdl_sched_deadline(c, now);
 }
 
 static void search_away(struct awdl_core *c, const uint8_t channels[3], unsigned count)
@@ -198,10 +228,21 @@ static void search_sequence(struct awdl_core *c, struct awdl_chan home)
     }
     const uint8_t channel = channels[c->switch_search_pass % count];
     const struct awdl_chan listen = {channel, awdl_opclass_20mhz(channel)};
-    // With a station, a visiting channel gets one EAW in four. Moving that EAW on each sweep covers every peer phase.
-    const unsigned offset = (c->switch_search_pass / count) % 4u;
+    // The usual four slots are offset + {0,4,8,12}. Split passes alternate the
+    // two pairs eight slots apart, retaining every phase on each legal channel.
+    const unsigned round = c->switch_search_pass / count;
+    unsigned step = c->switch_search_part ? 8u : 4u;
+    unsigned offset = round % 4u + (c->switch_search_part == 2 ? 4u : 0u);
+    // During a station transfer, native wildcard discovery visits one slot of
+    // each pair. The next four rounds visit the complementary slots. Busy and
+    // idle passes share a clock, so changes of load cannot starve a phase.
+    if (c->switch_search_part && c->switch_station_busy) {
+        step = AWDL_SEQ_SLOTS;
+        if (round & 4u)
+            offset += 8u;
+    }
     for (unsigned i = 0; i < AWDL_SEQ_SLOTS; ++i)
-        c->cfg.seq[i] = !c->infra_mhz || i % 4 == offset ? listen : home;
+        c->cfg.seq[i] = !c->infra_mhz || i % step == offset ? listen : home;
 }
 
 static int usable_timing(const struct awdl_core *c, const struct awdl_peer *p, uint64_t now)
@@ -465,8 +506,12 @@ void switch_awdl_sched_peer_timing(struct awdl_core *c, const struct awdl_peer *
     const int discovery_changed = want_discovery != c->switch_discovery_active;
     const uint8_t want_data = (uint8_t)any_active_data_peer(c, now);
     const int data_changed = want_data != c->switch_data_active;
-    if (!timed_changed && !discovery_changed && !data_changed)
+    // Even an untimed peer needs both visits as soon as we hear its first frame.
+    const int end_split = p && c->switch_search_part;
+    if (!timed_changed && !discovery_changed && !data_changed && !end_split)
         return;
+    if (end_split)
+        c->switch_search_part = 0;
     if (timed_changed) {
         c->switch_timed_peer = (uint8_t)timed;
         reset_search(c, now);
@@ -514,11 +559,22 @@ void awdl_sched_deadline(struct awdl_core *c, uint64_t now)
                 reason = "discovery idle";
         }
     }
-    if (search_moves(c) && now >= c->switch_next_search) {
+    const int moves = search_moves(c);
+    const int split = moves && split_search(c);
+    // Activation may be partway through an EAW. Switching pairs partway through
+    // the same slot next cycle would retune briefly for the previous pair.
+    if (split && !c->switch_search_part)
+        c->switch_next_search = awdl_eaw_start(c, c->switch_next_search);
+    if (moves && now >= c->switch_next_search) {
         const uint64_t passes = 1 + (now - c->switch_next_search) / SWITCH_AWDL_SEARCH_US;
         c->switch_next_search += passes * SWITCH_AWDL_SEARCH_US;
         // Both split-band searches and the channel-6 sweep repeat within 48 passes.
         c->switch_search_pass = (uint8_t)((c->switch_search_pass + passes) % 48u);
+        changed = 1;
+    }
+    const uint8_t part = !split ? 0 : now < c->switch_next_search - AWDL_SEQ_US ? 1 : 2;
+    if (c->switch_search_part != part) {
+        c->switch_search_part = part;
         changed = 1;
     }
     if (changed) {
@@ -536,6 +592,8 @@ uint64_t awdl_sched_next(const struct awdl_core *c)
     if (c->cfg.offload_af)
         return UINT64_MAX;
     uint64_t next = search_moves(c) ? c->switch_next_search : UINT64_MAX;
+    if (next != UINT64_MAX && c->switch_search_part == 1)
+        next -= AWDL_SEQ_US;
     if (c->switch_data_active) {
         uint64_t data_end = 0;
         for (unsigned i = 0; i < AWDL_MAX_PEERS; ++i) {

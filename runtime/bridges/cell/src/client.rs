@@ -15,7 +15,7 @@ use onebridges::hal::aidl::{self, Connection, Parcel, Reader};
 use onebridges::hal::{self, SERVICE_MANAGER, SM_GET_SERVICE};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 // Local binder object cookies for each callback interface (slot offset added so slot1 & slot2 stay distinct).
@@ -612,6 +612,31 @@ impl Handles {
     }
 }
 
+// The looper owns its callback, so the callback must never keep its Connection alive.
+// Holding the slot during an ACK also lets close wait out that ACK before releasing its handle.
+struct AckConnection<T>(Mutex<Weak<T>>);
+
+impl<T> AckConnection<T> {
+    fn new() -> Self {
+        Self(Mutex::new(Weak::new()))
+    }
+
+    fn set(&self, connection: &Arc<T>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(connection);
+    }
+
+    fn with(&self, f: impl FnOnce(&T)) {
+        let slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(conn) = slot.upgrade() {
+            f(&conn);
+        }
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Weak::new();
+    }
+}
+
 /// Active AIDL `IRadio*` v2 client for one logical slot (`slot1` or `slot2`).
 ///
 /// Only open inside a session (when `com.android.phone` is stopped) or against a fake binder HAL in tests:
@@ -619,6 +644,7 @@ impl Handles {
 pub struct RadioClient {
     slot: RadioSlot,
     conn: Arc<Connection>,
+    ack: Arc<AckConnection<Connection>>,
     handles: Arc<Mutex<Handles>>,
     dispatcher: Arc<RadioDispatcher>,
     serial: AtomicI32,
@@ -630,11 +656,11 @@ impl RadioClient {
     pub fn open(device: Option<&str>, slot: RadioSlot) -> Result<RadioClient, RadioClientError> {
         let dispatcher = RadioDispatcher::new(slot);
         let handles: Arc<Mutex<Handles>> = Arc::default();
-        let conn_slot: Arc<Mutex<Option<Arc<Connection>>>> = Arc::default();
+        let ack = Arc::new(AckConnection::<Connection>::new());
 
         let disp_cb = Arc::clone(&dispatcher);
         let handles_cb = Arc::clone(&handles);
-        let conn_cb = Arc::clone(&conn_slot);
+        let ack_cb = Arc::clone(&ack);
         let disp_death = Arc::clone(&dispatcher);
 
         let conn = Connection::open(
@@ -642,12 +668,20 @@ impl RadioClient {
             Some(Box::new(move |obj, code, _one_way, r| {
                 let (reply, ack_domain) = disp_cb.dispatch(obj, code, r)?;
                 if let Some(domain) = ack_domain {
-                    let h = handles_cb.lock().unwrap_or_else(PoisonError::into_inner).get(domain);
-                    let c = conn_cb.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                    if let (Some(handle), Some(conn)) = (h, c) {
-                        let _ = conn.oneway(handle, domain.ack_code(), &encode_response_ack(domain.descriptor()));
-                        disp_cb.record_ack_sent();
-                    }
+                    ack_cb.with(|conn| {
+                        let handle = handles_cb.lock().unwrap_or_else(PoisonError::into_inner).get(domain);
+                        // An incoming call can be dispatched during a synchronous transaction. Use the binder
+                        // directly, since Connection's call lock may be held by that same transaction.
+                        if let Some(handle) = handle {
+                            if conn
+                                .binder()
+                                .oneway(handle, domain.ack_code(), &encode_response_ack(domain.descriptor()))
+                                .is_ok()
+                            {
+                                disp_cb.record_ack_sent();
+                            }
+                        }
+                    });
                 }
                 Ok(reply)
             })),
@@ -660,7 +694,7 @@ impl RadioClient {
             RadioClientError::BinderOpen(format!("{path}: {}", onebridges::hal::binder::strerror(e.errno())))
         })?;
         let conn = Arc::new(conn);
-        *conn_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&conn));
+        ack.set(&conn);
 
         let bind_one = |domain: RadioDomain, resp_base: u64, ind_base: u64| -> Option<u32> {
             let desc = domain.descriptor();
@@ -693,6 +727,7 @@ impl RadioClient {
             data: bind_one(RadioDomain::Data, OBJ_DATA_RESP, OBJ_DATA_IND),
         };
         if bound.modem.is_none() && bound.sim.is_none() && bound.network.is_none() && bound.data.is_none() {
+            ack.clear();
             return Err(RadioClientError::ServiceMissing(format!(
                 "no android.hardware.radio.*/{} AIDL service registered",
                 slot.suffix()
@@ -703,6 +738,7 @@ impl RadioClient {
         Ok(RadioClient {
             slot,
             conn,
+            ack,
             handles,
             dispatcher,
             serial: AtomicI32::new(1),
@@ -866,12 +902,13 @@ impl RadioClient {
         self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).clear();
 
         // 2. Detach callbacks on every bound domain and release remote handles.
-        let mut h = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+        self.ack.clear();
+        let h = std::mem::take(&mut *self.handles.lock().unwrap_or_else(PoisonError::into_inner));
         for (domain, slot_handle) in [
-            (RadioDomain::Modem, h.modem.take()),
-            (RadioDomain::Sim, h.sim.take()),
-            (RadioDomain::Network, h.network.take()),
-            (RadioDomain::Data, h.data.take()),
+            (RadioDomain::Modem, h.modem),
+            (RadioDomain::Sim, h.sim),
+            (RadioDomain::Network, h.network),
+            (RadioDomain::Data, h.data),
         ] {
             if let Some(handle) = slot_handle {
                 let clear = encode_set_response_functions(domain.descriptor(), None, None);
@@ -885,5 +922,28 @@ impl RadioClient {
 impl Drop for RadioClient {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ack_callback_neither_owns_nor_uses_a_retired_connection() {
+        let ack = Arc::new(AckConnection::new());
+        let callback = ack.clone();
+        let owner = Arc::new(42);
+        ack.set(&owner);
+        callback.with(|connection| assert_eq!(*connection, 42));
+        assert_eq!(Arc::strong_count(&owner), 1, "the looper must not keep the connection alive");
+
+        ack.clear(); // explicit close or the post-Binder failure path in open
+        callback.with(|_| panic!("ACK on a detached connection"));
+        ack.set(&owner);
+        let connection = Arc::downgrade(&owner);
+        drop(owner);
+        assert!(connection.upgrade().is_none());
+        callback.with(|_| panic!("ACK after owner drop"));
     }
 }

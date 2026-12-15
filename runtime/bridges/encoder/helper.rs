@@ -112,9 +112,14 @@ fn decode_sink(link: &Link, id: u32) -> DecodeSink {
         DecEvent::Format(l) => {
             send(&link, EncMsg { a: l.width, b: l.height, c: l.stride, ..EncMsg::new(DEC_MSG_FORMAT, id) }, &[]);
         }
-        DecEvent::Frame { index, bytes, pts, error, decode_us } => {
+        DecEvent::Frame { index, bytes, pts, error, decode_us, wait_us, place_us } => {
             let m = EncMsg { a: index, b: bytes, c: u32::from(error), pts, ..EncMsg::new(DEC_MSG_FRAME, id) };
-            send(&link, m, &decode_us.to_le_bytes());
+            // decode, wait, place (rt-spam3: 12 bytes; a device before it reads the first 4)
+            let mut times = [0u8; 12];
+            for (i, t) in [decode_us, wait_us, place_us].into_iter().enumerate() {
+                times[4 * i..4 * i + 4].copy_from_slice(&t.to_le_bytes());
+            }
+            send(&link, m, &times);
         }
         DecEvent::Eos => send(&link, EncMsg::new(ENC_MSG_EOS, id), &[]),
     })
@@ -138,19 +143,37 @@ fn send_coded(link: &Link, id: u32, p: &Polled, coded: &[u8]) {
     send(link, EncMsg { pts: p.pts_us, a: flags, ..EncMsg::new(ENC_MSG_CODED, id) }, &coded[..p.bytes]);
 }
 
-/// After a feed: every coded unit the session has ready (an error, or nothing more, ends it; so does an eos).
-fn after_feed(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) {
+/// After a feed: every coded unit the session has ready (an error, or nothing more, ends it; so does an eos). The
+/// units sent.
+fn after_feed(link: &Link, id: u32, enc: &mut dyn Session, coded: &mut [u8]) -> u64 {
+    let mut sent = 0;
     while let Ok(p) = enc.poll(coded) {
         if p.bytes == 0 && !p.eos {
             break;
         }
         if p.bytes > 0 {
             send_coded(link, id, &p, coded);
+            sent += 1;
         }
         if p.eos {
             break;
         }
     }
+    sent
+}
+
+/// The first and the longest wait (ms) for a message while a session has frames fed and not yet coded: each wait that
+/// ends with no message looks for their units ([`after_feed`]), and doubles while none came out. Until 2026-12-12 the
+/// helper looked only after the next feed, so units a codec gave after the feeds stopped waited for a feed that never
+/// came: zm153's 1080p movie, frames in 9, coded 0 for good (VideoToolbox holds each frame until its unit is back, and
+/// the capture graph's 11 buffers ran out: no feed, no preview).
+const OUT_WAIT_MS: [i32; 2] = [2, 64];
+
+/// Whether the link has a message within `ms` (poll(2); an error counts as one, for the read to see).
+fn message_within(fd: i32, ms: i32) -> bool {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: one pollfd of ours, for the call.
+    unsafe { libc::poll(&mut p, 1, ms) != 0 }
 }
 
 /// After a drain: every coded unit, then the EOS message once the drain's end came, or after about 2 s of nothing
@@ -418,7 +441,8 @@ pub fn main() -> i32 {
     #[cfg(target_os = "android")]
     let threads = (!stub_wanted()).then(binder_threads);
     let backend = backend();
-    let mut sessions: Vec<(u32, Box<dyn Session>)> = Vec::with_capacity(HELPER_SESSIONS);
+    // each session: its id, its codec, its frames fed and not yet coded
+    let mut sessions: Vec<(u32, Box<dyn Session>, u64)> = Vec::with_capacity(HELPER_SESSIONS);
     let mut coded = vec![0u8; CODED_CAP];
     let mut payload = Vec::new();
     let hello = EncMsg { a: ENC_LINK_VERSION, ..EncMsg::new(ENC_MSG_HELLO, 0) };
@@ -443,12 +467,25 @@ pub fn main() -> i32 {
         let (watch, link) = (Arc::clone(&watch), Arc::clone(&link));
         let _ = std::thread::Builder::new().name("watchdog".into()).spawn(move || watch.run(&link));
     }
-    while let Ok(m) = EncMsg::receive(&mut reader) {
+    let mut wait_ms = OUT_WAIT_MS[0];
+    loop {
+        if sessions.iter().any(|s| s.2 > 0) && !message_within(reader.as_raw_fd(), wait_ms) {
+            let mut out = 0;
+            for (id, enc, waiting) in sessions.iter_mut().filter(|s| s.2 > 0) {
+                let sent = after_feed(&link, *id, enc.as_mut(), &mut coded);
+                *waiting = waiting.saturating_sub(sent);
+                out += sent;
+            }
+            wait_ms = if out != 0 { OUT_WAIT_MS[0] } else { (wait_ms * 2).min(OUT_WAIT_MS[1]) };
+            continue;
+        }
+        wait_ms = OUT_WAIT_MS[0];
+        let Ok(m) = EncMsg::receive(&mut reader) else { break };
         payload.resize(m.len as usize, 0);
         if reader.read_exact(&mut payload).is_err() {
             break;
         }
-        let slot = sessions.iter().position(|(id, _)| *id == m.session);
+        let slot = sessions.iter().position(|(id, _, _)| *id == m.session);
         let decoder = decoders.iter().position(|(id, _)| *id == m.session);
         match (m.type_, slot) {
             (ENC_MSG_OPEN, _) => {
@@ -467,23 +504,31 @@ pub fn main() -> i32 {
                 }
                 let (ok, coding) = enc.as_ref().map_or((false, 0), |e| (true, e.coding() as u32));
                 if let Some(enc) = enc {
-                    sessions.push((m.session, enc));
+                    sessions.push((m.session, enc, 0));
                 }
                 send(&link, EncMsg { a: u32::from(ok), b: coding, ..EncMsg::new(ENC_MSG_OPEN_REPLY, m.session) }, &[]);
             }
             (ENC_MSG_FEED, Some(i)) => {
-                let enc = &mut sessions[i].1;
-                let _ = enc.feed(&payload, m.pts, m.a & 1 != 0);
-                after_feed(&link, m.session, enc.as_mut(), &mut coded); // whatever came out
+                let (_, enc, waiting) = &mut sessions[i];
+                let restarts = crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+                let fed = enc.feed(&payload, m.pts, m.a & 1 != 0);
+                if crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed) != restarts {
+                    // once a movie: the codec flushed after its drain (zm110: it took no frame after the first stop)
+                    let how = if fed.is_ok() { "coding again from a key frame" } else { "its first frame refused" };
+                    say(&link, false, &format!("session {}: flushed after its drain, {how}", m.session));
+                }
+                let sent = after_feed(&link, m.session, enc.as_mut(), &mut coded); // whatever came out
+                *waiting = (*waiting + u64::from(fed.is_ok())).saturating_sub(sent);
             }
             (ENC_MSG_SET_BITRATE, Some(i)) => {
                 let enc = &mut sessions[i].1;
                 let _ = enc.set_bitrate(m.a);
             }
             (ENC_MSG_DRAIN, Some(i)) => {
-                let enc = &mut sessions[i].1;
+                let (_, enc, waiting) = &mut sessions[i];
                 let _ = enc.drain();
                 after_drain(&link, m.session, enc.as_mut(), &mut coded);
+                *waiting = 0; // the drain took every unit there was
             }
             (ENC_MSG_CLOSE, Some(i)) => drop(sessions.swap_remove(i)),
             // the decoder (2026-11-24)

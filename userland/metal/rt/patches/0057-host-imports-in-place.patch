@@ -1,0 +1,645 @@
+# A texture over a buffer in host memory's one import lies in place (OneiOS, docs/gpu.md 5.1
+# "Textures over surfaces in place"). Every texture over an IOSurface's plane or a no-copy buffer
+# was an image of its own and a copy in and back at each submission (`OverCause::HostMemory`):
+# Vulkan makes an image for imported memory undefined and gives host memory no release an acquire
+# could match, so rt had no rule that keeps the bytes. zm113: 72 MiB of such images in
+# cameracaptured and up to 216 MiB in backboardd beside the surfaces themselves, and their copies
+# at every submission (GT cp).
+#
+# `DeviceOptions::host_imports_in_place` (false, the default: as before) is the consumer's
+# statement that its driver keeps the bytes: a linear image is its memory's bytes in every layout
+# and a layout move writes nothing (Mesa's Turnip; the old runtime laid such textures in place on
+# it). Then `check_over` answers `Laid::Host` for a buffer in a host import: the image is made for
+# `HOST_ALLOCATION_EXT`, bound in the import at the texture's place, and moved home (general) from
+# the preinitialized layout with no acquire. The fits `make` already checks stay: the device's
+# row pitch, a render target's reach, the memory alignment, and the counted copy where one fails.
+# Two more ways in, for host imports alone:
+# - where the device's linear image lays its rows at another pitch, an image in the linear DRM
+#   format modifier with the texture's own row pitch (`VkImageDrmFormatModifierExplicitCreateInfoEXT`,
+#   asked of the modifier's external query first, `modifier_extent`; Turnip takes any pitch of whole
+#   64 bytes there, an IOSurface's row alignment, where its own linear pitch is whole 64 texels);
+# - a texture that is no render target whose image passes the import's end by the padding of its
+#   last rows alone (`ends_with_its_rows`: Turnip rounds a linear image's rows up to 4 for its
+#   attachment blits) lies in place: an IOSurface's last plane ends with its rows.
+# Two-plane (YCbCr) textures stay converted images. A texture in place writes the buffer's bytes
+# as rt already tracks for one in a block of its own (`in_place_span`), so a converted image over
+# the same surface still takes its copy in after such a write.
+#
+# A render target (or a texture of no stated usage) lies in place only with
+# `DeviceOptions::host_render_targets_in_place` too (false, the default): a pass in place writes
+# the host's bytes while it runs, and another process that reads the surface before the pass's
+# command buffer completed would see it half drawn, where the copy back wrote them once it ended.
+#
+# Tests: every_device_holds_a_texture_over_a_host_import_in_place_where_the_consumer_says_so (a
+# device: lavapipe in place at the device's pitch; Intel ANV also at another pitch through the
+# explicit layout), a_linear_image_ends_with_its_rows_up_to_its_last_rows_padding.
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index a97c032..5a3b23b 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -423,6 +423,10 @@ pub(crate) struct Core {
+     pub(crate) fence_waiter: bool,
+     /// [`DeviceOptions::observer_threads_cap`] (rt patch 0055).
+     pub(crate) observer_threads_cap: u32,
++    /// [`DeviceOptions::host_imports_in_place`] (rt patch 0057).
++    pub(crate) host_imports_in_place: bool,
++    /// [`DeviceOptions::host_render_targets_in_place`] (rt patch 0057).
++    pub(crate) host_render_targets_in_place: bool,
+     /// The compiled kernels by content, which every compute pipeline state of a content shares.
+     pub(crate) kernels: KernelMap,
+     /// The runtime's own kernels made so far (`crate::own`).
+@@ -586,6 +590,30 @@ pub struct DeviceOptions {
+     /// larger threadgroup is still taken up to the translator's answer, as before: the cap
+     /// changes what a client that asks is told, not what one that does not ask may do.
+     pub observer_threads_cap: u32,
++    /// OneiOS (rt patch 0057): a texture over a buffer in host memory's one import
++    /// ([`Device::import_host_memory`]) lies in place, as one over a block of the runtime's own
++    /// does, where the device's linear image takes it ([`Buffer::new_texture`]): the image is
++    /// made for the host allocation (`VkExternalMemoryImageCreateInfo`), so undefined, bound in
++    /// the import at the texture's place, and moved home, to general, from the preinitialized
++    /// layout, with no acquire. Vulkan gives no rule that keeps the bytes through that move (an
++    /// image for imported memory is made undefined, and the host shares the memory with no
++    /// release an acquire could match), so the consumer sets this only for a driver that keeps
++    /// them: one whose linear images are their memory's bytes in every layout and whose layout
++    /// moves write nothing (Mesa's Turnip). Then no image of its own stands between the bytes
++    /// and the shaders, and no copy in or back is made
++    /// ([`Metrics::over_copies_host_memory`](crate::Metrics::over_copies_host_memory) stays for
++    /// the textures the linear image does not take: another pitch, an offset off its alignment,
++    /// a render target past its rows). False, the default: every such texture is the counted
++    /// copy, as before the patch. OneiOS zm113: the copies of the textures over IOSurfaces were
++    /// 72 MiB in cameracaptured and up to 216 MiB in backboardd beside the surfaces themselves.
++    pub host_imports_in_place: bool,
++    /// OneiOS (rt patch 0057): with [`host_imports_in_place`](Self::host_imports_in_place), a
++    /// render target over a host import (and a texture of no stated usage) lies in place too. A
++    /// pass then writes the host's bytes as it runs, not at the copy back after it: whoever else
++    /// reads those bytes (another process's device) sees a pass that is still drawing where it
++    /// reads before the pass's command buffer completed. False, the default: such a texture is
++    /// the counted copy, written back once its pass ended, as before the patch.
++    pub host_render_targets_in_place: bool,
+     /// OneiOS (rt patch 0051): a texture placed in a Shared heap is refused (`Gap::HeapTexture`),
+     /// as before the patch. False, the default: it lies in the heap's Shared block where the
+     /// image takes that memory type (`Device::new_heap_texture`). The off switch of the patch.
+@@ -1078,6 +1106,8 @@ impl Device {
+             surface_copies_kept: options.surface_copies_kept,
+             fence_waiter: options.fence_waiter,
+             observer_threads_cap: options.observer_threads_cap,
++            host_imports_in_place: options.host_imports_in_place,
++            host_render_targets_in_place: options.host_render_targets_in_place,
+             kernels: KernelMap::new(),
+             own: crate::own::OwnKernels::default(),
+             ycbcr: crate::ycbcr::YcbcrPipeline::default(),
+diff --git a/crates/metal2vulkan-runtime/src/tests/over_causes.rs b/crates/metal2vulkan-runtime/src/tests/over_causes.rs
+index 56a22dd..145f50e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/over_causes.rs
++++ b/crates/metal2vulkan-runtime/src/tests/over_causes.rs
+@@ -409,4 +409,226 @@ mod on_device {
+             println!("over causes: {name}: {found:?}");
+         });
+     }
++
++    /// OneiOS (rt patch 0057, `DeviceOptions::host_imports_in_place`): a texture over host
++    /// memory's import at the device's own linear pitch lies in place. A read of it counts no
++    /// copy and shows the bytes the host wrote after the texture was made, the first read and
++    /// every later one (no image of its own stands between the bytes and the device); a blit
++    /// into it lands in the host's bytes with no copy back; and one whose rows lie past the
++    /// device's pitch is still the counted copy, for its pitch. Without the option the first is
++    /// the counted copy for host memory, as before (`every_device_counts_each_textures_copies_
++    /// under_its_cause`).
++    #[test]
++    fn every_device_holds_a_texture_over_a_host_import_in_place_where_the_consumer_says_so() {
++        let options = || crate::DeviceOptions {
++            host_imports_in_place: true,
++            ..crate::DeviceOptions::default()
++        };
++        use crate::tests::command::on_device::each_device_with;
++        each_device_with("a host import in place", options, |name, _, device| {
++            let Some((_, alignment)) = device.core().imports.host.as_ref() else {
++                println!("{name}: no host memory import");
++                return;
++            };
++            let alignment = *alignment;
++            let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let pitch = ROW.next_multiple_of(answer);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let first = IndexClass::Texture.range().start;
++            (device.grant_indices(IndexClass::Texture, first, 3)).expect("a grant");
++            let height = 4u32;
++            let rows = u64::from(height) * (pitch + answer);
++            let len = (2 * rows).next_multiple_of(alignment);
++            let (pointer, mapping) = host_memory(len, alignment);
++            let (release, released) = releasing();
++            // SAFETY: the memory is the test's, allocated until it frees it after the import's
++            // release.
++            let (import, _) = unsafe { device.import_host_memory(pointer, len, release) }
++                .unwrap_or_else(|error| panic!("{name}: an import: {error}"));
++            let imported = (device.new_buffer(import.id, 0, len, None)).expect("a buffer");
++            let usage = TextureUsage::SHADER_READ;
++            let texture = over(name, &imported, (height, usage), first, (0, pitch));
++            let lavapipe = cfg!(m2v_cpu_icd);
++            if lavapipe {
++                assert!(texture.copied_over().is_none(), "{name}: in place");
++            }
++            let in_place = texture.copied_over().is_none();
++            // The host's bytes of the texture's rows, packed.
++            let host_rows = |pitch: u64, at: u64| -> Vec<u8> {
++                (0..u64::from(height))
++                    .flat_map(|row| {
++                        let start = (at + row * pitch) as usize;
++                        // SAFETY: the rows lie inside the test's allocation.
++                        (0..ROW as usize)
++                            .map(move |i| unsafe { pointer.add(start + i).read_volatile() })
++                    })
++                    .collect()
++            };
++            let bytes = ROW * u64::from(height);
++            let out_block = (device.take_block(MemoryClass::Shared, bytes))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let out = (device.new_buffer(out_block.id, 0, bytes, None)).expect("a buffer");
++            let layout = BufferLayout {
++                offset: 0,
++                bytes_per_row: ROW,
++                bytes_per_image: 0,
++            };
++            let read = |what: &str, texture: &Texture| -> Vec<u8> {
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
++                (encoder.copy_from_texture_to_buffer(
++                    texture,
++                    TexturePlace::default(),
++                    [WIDTH, height, 1],
++                    &out,
++                    layout,
++                ))
++                .unwrap_or_else(|error| panic!("{name}: {what}: {error}"));
++                encoder.end_encoding();
++                command_buffer.commit().expect("a commit");
++                finished(name, &command_buffer);
++                assert_eq!(command_buffer.error(), None, "{name}: {what}");
++                let contents = out.contents().expect("host bytes");
++                // SAFETY: the buffer holds `bytes` bytes, and its one writer completed.
++                unsafe { std::slice::from_raw_parts(contents.as_ptr(), bytes as usize) }.to_vec()
++            };
++            let before = device.counters().metrics();
++            assert_eq!(
++                read("the first read", &texture),
++                host_rows(pitch, 0),
++                "{name}"
++            );
++            // The host writes new bytes; with no announcement, the next read shows them.
++            for at in 0..(u64::from(height) * pitch) as usize {
++                // SAFETY: inside the test's allocation; no command reads it meanwhile.
++                unsafe { pointer.add(at).write_volatile((at * 13 + 5) as u8) };
++            }
++            assert_eq!(
++                read("after the host's write", &texture),
++                host_rows(pitch, 0),
++                "{name}"
++            );
++            let after = device.counters().metrics();
++            if in_place {
++                assert_eq!(
++                    (
++                        after.over_copies - before.over_copies,
++                        moved(&before, &after)
++                    ),
++                    (0, moved(&before, &before)),
++                    "{name}: a texture in place copies nothing"
++                );
++            }
++            // A blit into the texture writes the host's bytes.
++            let source_block = (device.take_block(MemoryClass::Shared, bytes))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let source = (device.new_buffer(source_block.id, 0, bytes, None)).expect("a buffer");
++            let wrote: Vec<u8> = (0..bytes).map(|i| (i * 3 + 1) as u8).collect();
++            let contents = source.contents().expect("host bytes");
++            // SAFETY: the buffer holds `bytes` bytes, and no command reads them meanwhile.
++            unsafe {
++                contents
++                    .as_ptr()
++                    .copy_from_nonoverlapping(wrote.as_ptr(), wrote.len())
++            };
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
++            (encoder.copy_from_buffer(
++                &source,
++                layout,
++                [WIDTH, height, 1],
++                &texture,
++                TexturePlace::default(),
++            ))
++            .unwrap_or_else(|error| panic!("{name}: a write of the texture: {error}"));
++            encoder.end_encoding();
++            command_buffer.commit().expect("a commit");
++            finished(name, &command_buffer);
++            assert_eq!(
++                command_buffer.error(),
++                None,
++                "{name}: a write of the texture"
++            );
++            assert_eq!(
++                host_rows(pitch, 0),
++                wrote,
++                "{name}: the write in the host's bytes"
++            );
++            if in_place {
++                let written = device.counters().metrics();
++                assert_eq!(
++                    written.over_copies - after.over_copies,
++                    0,
++                    "{name}: no copy back from a texture in place"
++                );
++            }
++            // Rows past the device's pitch: the counted copy, for its pitch.
++            let past = over(
++                name,
++                &imported,
++                (height, usage),
++                first + 1,
++                (rows, pitch + answer),
++            );
++            let cause = past.copied_over().map(|(_, copy)| copy.kind.cause);
++            if lavapipe {
++                assert_eq!(cause, Some(OverCause::Pitch), "{name}: past the pitch");
++            }
++            assert_eq!(
++                read("past the pitch", &past),
++                host_rows(pitch + answer, rows),
++                "{name}"
++            );
++            let modifiers = device.core().exports.modifiers;
++            // A render target stays the counted copy for host memory: the consumer did not say
++            // render targets lie in place (`DeviceOptions::host_render_targets_in_place`).
++            let render = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
++            let target = over(name, &imported, (height, render), first + 2, (0, pitch));
++            let target_cause = target.copied_over().map(|(_, copy)| copy.kind.cause);
++            assert_eq!(target_cause, Some(OverCause::HostMemory), "{name}: a render target");
++            drop(target);
++            println!(
++                "host import in place: {name}: in place {in_place}, past the pitch {cause:?} \
++                 (modifiers {modifiers})"
++            );
++            drop((texture, past, imported, import, out, source));
++            (device.release_block(out_block)).unwrap_or_else(|error| panic!("{name}: {error}"));
++            (device.release_block(source_block)).unwrap_or_else(|error| panic!("{name}: {error}"));
++            wait_until(&device, "the release", || released.load(Ordering::SeqCst));
++            free(mapping);
++        });
++    }
++}
++
++/// rt 0057: a linear image passes its own rows by its last rows' padding alone where its
++/// subresource ends within its rows rounded up to 4 and its memory within that rounded up to its
++/// alignment (Turnip's 825-row chroma plane of a 2304 by 1650 camera surface: 828 rows); one a
++/// row past that, or whose memory is a page past it, does not.
++#[test]
++fn a_linear_image_ends_with_its_rows_up_to_its_last_rows_padding() {
++    use crate::texture::ends_with_its_rows;
++    let pitch = 2304;
++    assert!(ends_with_its_rows(
++        825,
++        pitch,
++        (828 * pitch, 828 * pitch, 64)
++    ));
++    assert!(ends_with_its_rows(
++        825,
++        pitch,
++        (825 * pitch, 825 * pitch, 64)
++    ));
++    assert!(ends_with_its_rows(4, 100, (400, 448, 64)));
++    assert!(!ends_with_its_rows(
++        825,
++        pitch,
++        (829 * pitch, 829 * pitch, 64)
++    ));
++    assert!(!ends_with_its_rows(
++        825,
++        pitch,
++        (828 * pitch, 828 * pitch + 4096, 64)
++    ));
++    assert!(!ends_with_its_rows(4, 100, (400, 512, 64)));
+ }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 7ade4f0..28a23c1 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1775,6 +1775,11 @@ impl Device {
+                         let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+                         (memory_type, Some(handle))
+                     }
++                    // OneiOS (rt patch 0057): made for the host allocation, with no acquire.
++                    Some(Laid::Host { memory_type }) => {
++                        let handle = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
++                        (memory_type, Some(handle))
++                    }
+                     _ => (core.memory_type(class), None),
+                 };
+                 let rows = u64::from(d.height) * bytes_per_row;
+@@ -1787,6 +1792,7 @@ impl Device {
+                     base: memory.base(),
+                     memory_type,
+                     handle,
++                    explicit: false,
+                     block_len: memory.len,
+                     at: at + offset,
+                     bytes_per_row,
+@@ -1800,7 +1806,40 @@ impl Device {
+         };
+         // SAFETY: the device is live, and `plan` was checked against its image format query; a
+         // heap's or a buffer's block is the device's, and the texture holds it.
++        let retry = match (&bind, laid) {
++            // OneiOS (rt patch 0057): over a host import, the image of an explicit layout at the
++            // texture's own rows, where the device's linear image lays them at another pitch.
++            (
++                &Bind::InPlace {
++                    memory,
++                    base,
++                    memory_type,
++                    handle,
++                    block_len,
++                    at,
++                    bytes_per_row,
++                    reach,
++                    ..
++                },
++                Some(Laid::Host { .. }),
++            ) if core.exports.modifiers => Some(Bind::InPlace {
++                memory,
++                base,
++                memory_type,
++                handle,
++                explicit: true,
++                block_len,
++                at,
++                bytes_per_row,
++                reach,
++            }),
++            _ => None,
++        };
+         let mut made = unsafe { make(core, &d, &shape, &plan, bind) };
++        if let (Err(Unmade::Unfit(OverCause::Pitch)), Some(explicit)) = (&made, retry) {
++            // SAFETY: as above.
++            made = unsafe { make(core, &d, &shape, &plan, explicit) };
++        }
+         // Where the device's linear image does not take the texture's layout, an image of its own
+         // that the submissions copy the bytes into and back.
+         if let (Err(Unmade::Unfit(cause)), Some(named)) = (&made, &mut named) {
+@@ -2364,6 +2403,23 @@ fn check_over(
+                 memory_type,
+             }),
+         ) if core.exports.foreign => Laid::DmaBuf { memory_type },
++        // OneiOS (rt patch 0057): over host memory's one import, in place, where the consumer
++        // states its device keeps the bytes of an image made for such an import through the move
++        // from the layout it is made in (`DeviceOptions::host_imports_in_place`).
++        // A render target (or a texture of no stated usage, which may be one) only where the
++        // consumer says so too (`DeviceOptions::host_render_targets_in_place`).
++        (
++            None,
++            Some(Own::Import {
++                handle: ImportHandle::HostMemory,
++                memory_type,
++            }),
++        ) if core.host_imports_in_place
++            && (core.host_render_targets_in_place
++                || !(d.usage.contains(TextureUsage::RENDER_TARGET) || d.usage.is_empty())) =>
++        {
++            Laid::Host { memory_type }
++        }
+         (None, Some(own)) => return Ok(Err(memory_cause(own))),
+     };
+     let spilled = copy.is_none() && block.memory.spilled();
+@@ -2407,6 +2463,7 @@ fn check_over(
+         // A dma-buf's linear image is asked of its external query for the handle.
+         Err(match laid {
+             Laid::DmaBuf { .. } => OverCause::DmaBuf,
++            Laid::Host { .. } => OverCause::HostMemory,
+             Laid::Own => OverCause::Linear,
+         })
+     } else if !features {
+@@ -2445,6 +2502,13 @@ enum Laid {
+     /// is made for the dma-buf, undefined, and its move home acquires the bytes from the foreign
+     /// queue family, preinitialized ([`Image::homing`]).
+     DmaBuf { memory_type: u32 },
++    /// OneiOS (rt patch 0057): host memory's one import (`Device::import_host_memory`), in its
++    /// memory type, on a device the consumer states keeps the bytes
++    /// ([`DeviceOptions::host_imports_in_place`](crate::DeviceOptions::host_imports_in_place)):
++    /// the image is made for the host allocation, undefined, and its move home names the
++    /// preinitialized layout, the layout of linear bytes the host wrote, with no acquire (the
++    /// host shares the memory; there is no other side to release it).
++    Host { memory_type: u32 },
+ }
+ 
+ impl Laid {
+@@ -2453,6 +2517,7 @@ impl Laid {
+         match self {
+             Laid::Own => None,
+             Laid::DmaBuf { .. } => Some(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
++            Laid::Host { .. } => Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT),
+         }
+     }
+ }
+@@ -2586,6 +2651,60 @@ fn linear_extent(
+     binds.then_some(max)
+ }
+ 
++/// OneiOS (rt patch 0057): whether the device makes an image of `plan`'s format and linear usage
++/// of `shape` in the linear DRM format modifier for memory of the import `handle`, bound at any
++/// place of it (importable, compatible, not dedicated only), at `shape`'s extent: asked before
++/// an image of an explicit layout is made over a host import (`Bind::InPlace`'s `explicit`).
++fn modifier_extent(
++    core: &Core,
++    shape: &Shape,
++    plan: &Plan,
++    handle: vk::ExternalMemoryHandleTypeFlags,
++) -> bool {
++    if !core.exports.modifiers {
++        return false;
++    }
++    let mut list = plan.format_list();
++    let mut modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
++        .drm_format_modifier(0)
++        .sharing_mode(vk::SharingMode::EXCLUSIVE);
++    let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle);
++    let mut info = vk::PhysicalDeviceImageFormatInfo2::default()
++        .format(plan.format)
++        .ty(shape.image_type)
++        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
++        .usage(plan.linear_usage())
++        .flags(plan.flags(shape))
++        .push_next(&mut modifier)
++        .push_next(&mut external);
++    if !plan.view_formats.is_empty() {
++        info = info.push_next(&mut list);
++    }
++    let mut answer = vk::ExternalImageFormatProperties::default();
++    let mut properties = vk::ImageFormatProperties2::default().push_next(&mut answer);
++    // SAFETY: the physical device is the instance's, which is Vulkan 1.3, and the modifier
++    // extension and the handle's are enabled (`Exports::modifiers`; the import was made).
++    let asked = unsafe {
++        (core.instance.vk()).get_physical_device_image_format_properties2(
++            core.physical,
++            &info,
++            &mut properties,
++        )
++    };
++    if asked.is_err() {
++        return false;
++    }
++    let max = properties.image_format_properties.max_extent;
++    let memory = answer.external_memory_properties;
++    let features = memory.external_memory_features;
++    let [width, height, _] = shape.extent;
++    features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
++        && !features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)
++        && memory.compatible_handle_types.contains(handle)
++        && width <= max.width
++        && height <= max.height
++}
++
+ /// The smallest power of two from `texel` (a texel's bytes, rounded up to one) to 4,096 at which
+ /// every `(row, pitch)`, a linear image's row bytes and the pitch the device lays it at, has its
+ /// pitch at the row rounded up to it; `None` where none has. A device that lays a row at the row
+@@ -2614,6 +2733,22 @@ pub(crate) fn in_reach(size: u64, reach: Option<u64>) -> bool {
+     reach.is_none_or(|reach| size <= reach)
+ }
+ 
++/// OneiOS (rt patch 0057): whether a linear image of `height` rows `bytes_per_row` apart, whose
++/// subresource the device advertises as `size` bytes and whose memory as `memory` bytes at
++/// `alignment`, passes its own rows by the padding of its last rows alone: its rows rounded up to
++/// 4 (Turnip lays a linear image's last level so, for its attachment blits' 16 by 4 blocks), and
++/// that rounded up to its memory alignment. Such an image over a host import, of a texture that
++/// is no render target, lies in place where its rows end in the import
++/// (`DeviceOptions::host_imports_in_place`).
++pub(crate) fn ends_with_its_rows(
++    height: u32,
++    bytes_per_row: u64,
++    (size, memory, alignment): (u64, u64, u64),
++) -> bool {
++    let padded = u64::from(height.next_multiple_of(4)) * bytes_per_row;
++    size <= padded && memory <= padded.next_multiple_of(alignment.max(1))
++}
++
+ /// The row pitch, the subresource's size and the memory alignment of a linear image of `d`,
+ /// `shape` and `plan`, where the device makes one: the image is made, read and destroyed, never
+ /// bound.
+@@ -3432,6 +3567,10 @@ enum Bind {
+         base: u64,
+         memory_type: u32,
+         handle: Option<vk::ExternalMemoryHandleTypeFlags>,
++        /// OneiOS (rt patch 0057): made in the linear DRM format modifier with its one plane's
++        /// rows laid `bytes_per_row` apart (`VkImageDrmFormatModifierExplicitCreateInfoEXT`),
++        /// for a host import whose rows the device's own linear image does not lay so.
++        explicit: bool,
+         block_len: u64,
+         at: u64,
+         bytes_per_row: u64,
+@@ -3530,11 +3669,44 @@ impl Made {
+         let mut list = plan.format_list();
+         let info = image_info(d, shape, plan, &mut list);
+         let mut external = vk::ExternalMemoryImageCreateInfo::default();
++        // OneiOS (rt patch 0057): the explicit layout of a host import's image, its one plane's
++        // rows at the texture's own pitch.
++        let explicit_rows = match bind {
++            Bind::InPlace {
++                explicit: true,
++                bytes_per_row,
++                ..
++            } => Some(bytes_per_row),
++            _ => None,
++        };
++        let layouts = [vk::SubresourceLayout {
++            offset: 0,
++            size: 0,
++            row_pitch: explicit_rows.unwrap_or(0),
++            array_pitch: 0,
++            depth_pitch: 0,
++        }];
++        let mut explicit_layout = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
++            .drm_format_modifier(0)
++            .plane_layouts(&layouts);
++        if let (Some(_), Bind::InPlace { handle, .. }) = (explicit_rows, &bind) {
++            // The device makes such an image for the import: asked of its modifier query.
++            let asked = handle.is_some_and(|handle| modifier_extent(core, shape, plan, handle));
++            if !asked {
++                return Err(Unmade::Unfit(OverCause::Pitch));
++            }
++        }
+         let info = match bind {
+             Bind::InPlace { handle, .. } => {
+-                let info = info
+-                    .tiling(vk::ImageTiling::LINEAR)
+-                    .usage(plan.linear_usage());
++                let info = match explicit_rows {
++                    Some(_) => info
++                        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
++                        .usage(plan.linear_usage())
++                        .push_next(&mut explicit_layout),
++                    None => info
++                        .tiling(vk::ImageTiling::LINEAR)
++                        .usage(plan.linear_usage()),
++                };
+                 match handle {
+                     // Made for the import's handle (`VUID-vkBindImageMemory-memory-02989`), so
+                     // undefined (`VUID-VkImageCreateInfo-pNext-01443`).
+@@ -3550,8 +3722,12 @@ impl Made {
+         };
+         let started = crate::host_time();
+         // SAFETY: the caller's contract: the device makes such an image.
+-        let image =
+-            unsafe { device.create_image(&info, None) }.map_err(Error::vulkan("vkCreateImage"))?;
++        let image = match (unsafe { device.create_image(&info, None) }, explicit_rows) {
++            (Ok(image), _) => image,
++            // The device refuses the explicit layout (rows it does not lay): the counted copy.
++            (Err(_), Some(_)) => return Err(Unmade::Unfit(OverCause::Pitch)),
++            (Err(result), None) => return Err(Error::vulkan("vkCreateImage")(result).into()),
++        };
+         let created = crate::host_time() - started;
+         self.image = Some(image);
+         let mut dedicated = vk::MemoryDedicatedRequirements::default();
+@@ -3580,7 +3756,8 @@ impl Made {
+             memory,
+             base,
+             memory_type,
+-            handle: _,
++            handle,
++            explicit,
+             block_len,
+             at,
+             bytes_per_row,
+@@ -3588,17 +3765,32 @@ impl Made {
+         } = bind
+         {
+             let color = vk::ImageSubresource {
+-                aspect_mask: vk::ImageAspectFlags::COLOR,
++                // An image of a DRM format modifier names its memory plane.
++                aspect_mask: match explicit {
++                    true => vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
++                    false => vk::ImageAspectFlags::COLOR,
++                },
+                 mip_level: 0,
+                 array_layer: 0,
+             };
+             // SAFETY: the image is the device's, linear, of one level and layer of a color format.
+             let layout = unsafe { device.get_image_subresource_layout(image, color) };
++            // OneiOS (rt patch 0057): over a host import, a texture that is no render target
++            // lies in place where its own rows end in the import and the image's size passes
++            // them by the padding of its last rows alone (a device that rounds a linear image's
++            // rows up to 4 for its attachment blits, which such a texture never takes): an
++            // IOSurface's last plane ends with its rows. The consumer's option states the device
++            // reads and writes the texels alone (`DeviceOptions::host_imports_in_place`).
++            let host = handle == Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
++            let needs = (layout.size, requirements.size, requirements.alignment);
++            let own_rows =
++                host && reach.is_none() && ends_with_its_rows(d.height, bytes_per_row, needs);
+             let memory_fits = dedicated.requires_dedicated_allocation == vk::FALSE
+                 && bits & (1 << memory_type) != 0
+-                && at
+-                    .checked_add(requirements.size)
+-                    .is_some_and(|end| end <= block_len);
++                && (own_rows
++                    || at
++                        .checked_add(requirements.size)
++                        .is_some_and(|end| end <= block_len));
+             let unfit = if layout.offset != 0 || layout.row_pitch != bytes_per_row {
+                 Some(OverCause::Pitch)
+             } else if !in_reach(layout.size, reach) {

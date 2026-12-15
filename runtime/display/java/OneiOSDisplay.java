@@ -44,8 +44,14 @@ public final class OneiOSDisplay {
             // The helper connects again instead of leaving: before 2026-11-25 it left, xnuhost found "no helper
             // connected within 10 s", and iOS ran on with nothing showing it (phone, v0.1.30, a new 27.2.1 image).
             // The return to One UI kills this process (oneios_return.sh); without that, nOpen's wait ends it.
+            // Only a session (--session DIR) has an xnuhost that restarts in place. With --socket PATH (displayctl test,
+            // the app's display check) the socket closing is the end: before 2026-12-13 the helper connected again
+            // and waited, displayctl ended it after 3 s and reported FAILED on a display that had shown every frame
+            // (issue #289, Galaxy S26: 496 frames in 5 s, then "did not leave within 3 s").
+            boolean session = false;
+            for (String a : args) if (a.equals("--session")) session = true;
             code = run(args);
-            for (int again = 1; code == CLOSED && again <= RECONNECTS; again++) {
+            for (int again = 1; session && code == CLOSED && again <= RECONNECTS; again++) {
                 log("xnuhost closed the socket without a stop: connecting again (" + again + " of " + RECONNECTS + "; a guest restart in place)");
                 code = run(args);
             }

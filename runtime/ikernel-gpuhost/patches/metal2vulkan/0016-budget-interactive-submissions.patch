@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 11:00:00 +0530
+Subject: [PATCH] Keep group estimates inside half a 120 Hz display period
+
+A 16 ms group can block a ready display for two full refresh intervals.
+Keep individual command buffers intact and re-evaluate at submit time.
+---
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 17aa916..45507e4 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -102,12 +102,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+ pub(crate) const GROUP: usize = 16;
+
+ /// The most expected GPU run, in nanoseconds, of the command buffers one group holds, summed, and
+-/// of a queue's submissions behind its oldest not seen complete ([`room`]): 16 ms, the owner's
+-/// line for an intolerable wait. Each command buffer's
++/// of a queue’s submissions behind its oldest not seen complete. Allow half a 120 Hz
++/// frame for one group, leaving room for the display submission. Each command buffer’s
+ /// expected run is its queue's (`QueueInner::expected_run`), from the GPU times of the queue's
+ /// command buffers as they retire. Command buffers each within the driver's job timeout may pass
+ /// it summed in one job.
+-pub(crate) const GROUP_RUN: u64 = 16_000_000;
++pub(crate) const GROUP_RUN: u64 = 4_000_000;
+
+ /// The most command buffers that join one group while none of their queue's retires with its GPU
+ /// times: they join on an expected run no completion has updated, so a program whose command
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index 10e521c..ec71d54 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -159,10 +159,10 @@ fn a_stage_span_lands_in_its_power_of_two_bucket() {
+ #[test]
+ fn a_command_buffer_joins_a_group_only_within_the_bound_tested_again_at_the_send() {
+     let ms = 1_000_000;
+-    assert!(joins(10 * ms, 1, Some(ms)), "within the bound");
+-    assert!(joins(10 * ms, 1, Some(GROUP_RUN - 10 * ms)), "at the bound");
++    assert!(joins(2 * ms, 1, Some(ms)), "within the bound");
++    assert!(joins(2 * ms, 1, Some(GROUP_RUN - 2 * ms)), "at the bound");
+     assert!(
+-        !joins(10 * ms, 1, Some(GROUP_RUN - 10 * ms + 1)),
++        !joins(2 * ms, 1, Some(GROUP_RUN - 2 * ms + 1)),
+         "past it: alone"
+     );
+     assert!(!joins(0, 0, None), "an unknown run: alone");

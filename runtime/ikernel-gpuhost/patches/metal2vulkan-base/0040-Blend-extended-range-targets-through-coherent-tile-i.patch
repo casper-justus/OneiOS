@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Mon, 14 Dec 2026 21:40:26 -0800
+Subject: [PATCH] Blend extended-range targets through coherent tile images
+
+Adapted from tiann/iDroid 4bab87218827e9e350e56895a2470362c061c0e1
+gpu/patches/metal2vulkan/0040-Blend-extended-range-targets-through-coherent-tile-i.patch
+---
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 812b7512f56be03b5f5781dfc93df1d3342b3b6c..8b4bf236a2a83a45af80fb899d5f9b75dd78bf1c 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5870,15 +5870,6 @@ impl RenderCommandEncoder {
+                         .expect("an encoder holds its command buffer's recording until it ends")
+                         .count(Metric::AttachmentLoopReads);
+                 }
+-                if self.in_place.reads() {
+-                    if self.core.tile_image_color_read {
+-                        // A tile-image read is coherent: in rasterization order after the colour
+-                        // writes of every earlier fragment, so no barrier goes before it.
+-                        self.building().count(Metric::AttachmentInPlaceReads);
+-                    } else {
+-                        self.in_place_ordered()?;
+-                    }
+-                }
+             }
+             None => self.clear_attachment_reads(),
+         }

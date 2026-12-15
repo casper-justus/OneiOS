@@ -587,7 +587,6 @@ fn set_switches(config: &Config) {
         Encoder10::Nv12 => oneencoder::switches::TenBit::Nv12,
     };
     oneencoder::switches::set(ten, config.encoder_warmup);
-    oneencoder::switches::set_decoder(config.decoder == crate::config::Decoder::Auto, config.decoder_codecs);
     crate::virtio_gpu::set_blob_entries(config.gpu_blob_entries);
     crate::cpu::UCLAMP_ALL.store(config.uclamp_rule == crate::config::UclampRule::All, Ordering::Relaxed);
     crate::cpu::TIMER_COALESCE.store(config.timer_coalesce, Ordering::Relaxed);
@@ -644,6 +643,10 @@ fn ro_bind(paths: &[String]) -> i32 {
 /// The program (main.c's main): the exit code.
 pub fn main() -> i32 {
     let argv: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if argv.get(1).map(String::as_str) == Some("--volume-hold") {
+        return crate::volume_hold::main(&argv[2..]);
+    }
     // --prop-wait: the OneOS stop loop's wait on Android's properties (propwait.rs), before anything of a session.
     if argv.get(1).map(String::as_str) == Some("--prop-wait") {
         return crate::propwait::main(&argv[2..]);
@@ -697,11 +700,36 @@ pub fn main() -> i32 {
     let app = std::env::var(crate::imageset::APP_VERSION_ENV).ok();
     logi!(
         "{}",
-        VERSIONS.get_or_init(|| crate::imageset::versions_line(&config.runtime, &config.image, app.as_deref()))
+        VERSIONS.get_or_init(|| {
+            let versions = crate::imageset::versions_line(&config.runtime, &config.image, app.as_deref());
+            format!("{versions}, engine {}", config.engine)
+        })
     );
+    oneencoder::switches::set_decoder(config.decoder == config::Decoder::Auto, config.decoder_codecs);
+    // engine=ikernel (`--mode ikernel`): no XNU, no vCPUs, no guest RAM; xnuhost supervises ikernel and bridges the
+    // phone's drivers to it (ikernel_host/run.rs). Nothing of the hosted machine below runs.
+    if config.engine == config::Engine::Ikernel {
+        session_file("xnuhost.pid", &format!("{}\n", std::process::id()));
+        let exit = crate::ikernel_host::session_main(&config);
+        if let Some(versions) = VERSIONS.get() {
+            logi!("{versions}");
+        }
+        return exit;
+    }
     // The switches (docs/switches.md): one line with each one's value, and each set where it acts, once, before any
     // device or bridge starts.
     logi!("{}", config.switches_line());
+    logi!(
+        "performance switches: display={} display-drm-gpu-blit={} gpu-level={} gpu-anim-hold-ms={} \
+         ram-session-reserve-mib={} thermal-cap-dwell-ms={} thermal-cap-uclamp-max={}",
+        config.display,
+        u8::from(config.display_drm_gpu_blit),
+        config.gpu_level,
+        config.gpu_anim_hold_ms,
+        config.ram_session_reserve >> 20,
+        config.thermal_cap_dwell_ms,
+        config.thermal_cap_uclamp_max.map_or_else(|| "off".to_owned(), |n| n.to_string()),
+    );
     set_switches(&config);
     // virtio's health lines (docs/booter.md 2.9b)
     xh_core::virtio::set_log(true);
