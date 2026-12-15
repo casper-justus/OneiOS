@@ -219,6 +219,8 @@ jobs:
             -Doneios-panfrost-screen=true -Doneios-libdrm-dir="$PWD/wd/libdrm" \
             -Dllvm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=enabled -Dgbm=disabled -Degl=disabled \
             -Dshader-cache=enabled -Dmesa-clc=system -Dprecomp-compiler=system -Dvideo-codecs= -Dvalgrind=disabled
+          # the tree may come from the cache, configured before these options existed: force them every run
+          meson configure wd/build-ios -Doneios-air-screen=panfrost -Doneios-panfrost-screen=true
       - name: Build the AIR library
         env:
           IOS_SDK: ${{ github.workspace }}/sdks/iPhoneOS16.5.sdk
