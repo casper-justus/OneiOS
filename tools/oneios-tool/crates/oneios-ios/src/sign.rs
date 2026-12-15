@@ -232,14 +232,15 @@ pub fn allocator(repo: &Path) -> Result<PathBuf> {
 }
 
 /// Sign `path` in place.
-/// The arm64e ABI version in a Mach-O header: iOS 14+ dyld wants ABI v2
-/// (`CPU_SUBTYPE_ARM64E_ABI_VERSION_2`, `0x81000002`) and calls anything else `arm64e.old`.
-/// Upstream clang stamps objects with ABI v1 (`0x80000002`) and ld64 then ignores the
-/// version (bit 0x80 is its "compatible" marker), so the linked binary ends up with no ABI
-/// bits at all (`cpusubtype` 2) and the plug-in is refused by dyld on the guest:
-/// `mach-o file, but is an incompatible architecture (have 'arm64e.old', need 'arm64e')`.
-/// Set it here, before the signature covers the header. A kernel ABI (bit 0x40) is left alone.
-fn arm64e_abi_v2(data: &mut [u8]) {
+/// The arm64e ABI version in a Mach-O header. dyld's own table (mach_o/Architecture.cpp) is the
+/// authority: the accepted `arm64e` is `CPU_SUBTYPE_ARM64E | 0x80000000` (`0x80000002`);
+/// `0x81000002` is named `arm64e.v1` and marked "future ABI version not supported", and plain
+/// `0x2` is `arm64e.old`. Upstream clang stamps objects with `0x80000002` but ld64 ignores it
+/// (bit 0x80 is its "compatible" marker), so the linked binary ends up with no ABI bits at all
+/// and dyld refuses the plug-in: `mach-o file, but is an incompatible architecture (have
+/// 'arm64e.old', need 'arm64e')`. Set it here, before the signature covers the header.
+/// A kernel ABI (bit 0x40) is left alone.
+fn arm64e_abi(data: &mut [u8]) {
     const CPU_TYPE_ARM64: u32 = 0x0100_000C;
     const CPU_SUBTYPE_ARM64E: u32 = 2;
     const ABI_MASK: u32 = 0x00FF_FFFF;
@@ -252,10 +253,10 @@ fn arm64e_abi_v2(data: &mut [u8]) {
     if cputype != CPU_TYPE_ARM64 || subtype & ABI_MASK != CPU_SUBTYPE_ARM64E {
         return;
     }
-    if subtype & (0x80 | 0x40) != 0 {
-        return; // an ABI version is already stamped, or it is the kernel's
+    if subtype & 0x40 != 0 {
+        return; // the kernel's ABI: not ours to guess
     }
-    let fixed = subtype | 0x8100_0000; // ptrauth flag | ABI v2 | ARM64E
+    let fixed = subtype | 0x8000_0000; // the ABI version dyld names `arm64e`
     data[8..12].copy_from_slice(&fixed.to_le_bytes());
 }
 
@@ -305,7 +306,7 @@ pub fn sign(path: &str, identifier: &str, entitlements: Option<&[u8]>, allocate:
             bail!("{} exited with {status}", allocate.display());
         }
         out = std::fs::read(&tmp)?;
-        arm64e_abi_v2(&mut out);
+        arm64e_abi(&mut out);
         let m = MachO::parse(&out)?;
         let (offset, size) = m.signature().ok_or_else(|| anyhow!("codesign_allocate made no LC_CODE_SIGNATURE"))?;
         let (sig, cd) = signature(&out, identifier, entitlements)?;
@@ -405,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn arm64e_abi_v2_only_touches_a_bare_user_arm64e() {
+    fn arm64e_abi_stamps_the_version_dyld_accepts() {
         let header = |subtype: u32| {
             let mut h = vec![0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01];
             h.extend(subtype.to_le_bytes());
@@ -413,22 +414,26 @@ mod tests {
             h
         };
         let subtype = |h: &[u8]| u32::from_le_bytes(h[8..12].try_into().unwrap());
-        // the ld64 output: no ABI bits -> v2, user
+        // the ld64 output: no ABI bits -> `arm64e`
         let mut h = header(2);
-        arm64e_abi_v2(&mut h);
-        assert_eq!(subtype(&h), 0x8100_0002);
-        // a stamped ABI version is kept (clang's object value included)
-        let mut h = header(0x8000_0002);
-        arm64e_abi_v2(&mut h);
+        arm64e_abi(&mut h);
         assert_eq!(subtype(&h), 0x8000_0002);
+        // clang's object value is already the accepted one, and stays
+        let mut h = header(0x8000_0002);
+        arm64e_abi(&mut h);
+        assert_eq!(subtype(&h), 0x8000_0002);
+        // an already stamped version keeps its bits (0x81000002 is dyld's arm64e.v1)
+        let mut h = header(0x8100_0002);
+        arm64e_abi(&mut h);
+        assert_eq!(subtype(&h), 0x8100_0002, "a stamped version keeps its bits");
         // the kernel's ABI bit is not ours to guess
         let mut h = header(0x8000_0042);
-        arm64e_abi_v2(&mut h);
+        arm64e_abi(&mut h);
         assert_eq!(subtype(&h), 0x8000_0042);
         // not arm64e: untouched
         let mut h = header(2);
         h[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
-        arm64e_abi_v2(&mut h);
+        arm64e_abi(&mut h);
         assert_eq!(subtype(&h), 2);
     }
 }
