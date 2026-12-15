@@ -247,8 +247,8 @@ jobs:
           scripts/setup/get-references.sh virglrenderer XnuPrelink
           test -f external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c || { echo "virglrenderer checkout has no drm2kgsl"; exit 1; }
           test -d external/XnuPrelink/fixtures || { echo "XnuPrelink checkout has no fixtures"; exit 1; }
-      - name: Test boot add-on release verification
-        run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-ios --lib addon::tests::release_
+      - name: Test the iOS tooling (boot add-on release verification, signing)
+        run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-ios --lib
       - name: Test native phone benchmark tooling
         run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib benchmark::tests
       - name: Host tests (ELF check, kernel, runtime, drivers, userland)
