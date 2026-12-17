@@ -489,6 +489,8 @@ plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files,
   packages with `IKERNEL_DIR="$PWD/out/ikernel" oneios-tool build package --with-ikernel <version>`, verifies `drm2kgsl`,
   `runtime/package/elf-check.sh`, archive members, and `.github/scripts/check-phone-tool.sh <version>`, and uploads the
   `oneios-runtime` artifact (`.tar.zst`, `.sha256`, `.runtime.json`, `oneios-tool-<version>-android-arm64`).
+  The package test extracts `NOTICE` to a file before checking its APSL text, so an early `grep` exit cannot make
+  `pipefail` report a missing notice when the archive contains it.
   Both the runtime job and publish job reject missing kernels, Adreno/camera bundles, GPU addons, and A56 Metal/GL.
   Both also check every native file in `scripts/release/ikernel-members.txt` against the manifest size and SHA-256.
   The local release script checks the same member list after extraction, including the empty wire marker.

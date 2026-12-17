@@ -180,7 +180,10 @@ mv "$T/extra/kernel/xnu.macho" "$T/extra/kernel/xnu.macho.build.json" "$T/k/"
 KERNEL_DIR=$T/k "${PACKAGE[@]}" $V > "$T/log" 2>&1 || { cat "$T/log"; fail "package with a kernel"; }
 zstd -dc "$P" | tar -xO runtime.json > "$T/m.json"
 [ "$("${J[@]}" get "$T/m.json" kernel.build_id)/$("${J[@]}" get "$T/m.json" kernel.path)" = test-1/kernel/xnu.macho ] || fail "kernel not in the manifest"
-zstd -dc "$P" | tar -xO NOTICE | grep -q 'Apple Public Source License' || fail "no APSL notice"
+# Extract the whole notice before grepping it: piping NOTICE straight into `grep -q` can let
+# grep's early exit close the pipe and make pipefail report a false "no APSL notice".
+zstd -dc "$P" | tar -xO NOTICE > "$T/notice" || { cat "$T/notice"; fail "the package's NOTICE"; }
+grep -q 'Apple Public Source License' "$T/notice" || fail "no APSL notice"
 ok "own kernel accepted, APSL notice present"
 # 4b. Another iOS build's kernel (KERNEL_MORE_DIRS): kernel/<build>/, both in runtime.json "kernels", "kernel" the default's
 rm -rf "$T/extra" "$OUT_DIR" "$T/k2"; mkdir -p "$T/k2" "$T/extra/kernel"
