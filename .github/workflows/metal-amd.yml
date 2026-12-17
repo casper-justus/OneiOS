@@ -54,7 +54,7 @@ jobs:
             ${{ github.workspace }}/wd/mesa
             ${{ github.workspace }}/wd/clc-build
             ${{ github.workspace }}/wd/build-ios
-          key: mesa-tree-v5-${{ runner.os }}-${{ hashFiles('userland/metal-amd/patches/mesa/*.patch', 'userland/metal-amd/air/*.c', 'userland/metal-amd/air/*.h', 'userland/metal-amd/air/meson.build', '.github/workflows/metal-amd.yml', 'userland/metal-amd/air/build.sh') }}
+          key: mesa-tree-v6-${{ runner.os }}-${{ hashFiles('userland/metal-amd/patches/mesa/*.patch', 'userland/metal-amd/air/*.c', 'userland/metal-amd/air/*.h', 'userland/metal-amd/air/meson.build', '.github/workflows/metal-amd.yml', 'userland/metal-amd/air/build.sh') }}
       - name: Host tools
         run: |
           sudo apt-get update -qq
@@ -138,12 +138,18 @@ jobs:
             done
             mkdir -p wd/mesa/src/compiler/air
             cp userland/metal-amd/air/*.c userland/metal-amd/air/*.h userland/metal-amd/air/meson.build wd/mesa/src/compiler/air/
-            # 5010's AIR sources are the canonical copy above. Its Mesa-side Panfrost target
-            # duplicates 0009, so apply only its meson.options hunk; 0009 owns the target.
-            awk '/^diff --git a\/meson.options/,/^diff --git a\/src\/compiler\/air\/air_to_nir.c/' \
-              userland/metal-amd/patches/mesa/5010-air-panfrost-screen.patch | sed '$d' > wd/options.patch
-            git -C wd/mesa apply "$PWD/wd/options.patch"
+            # 5010's AIR sources are the canonical copy above. Its oneios-panfrost target
+            # duplicates 0009, so 0009 owns that target. The air-metal target hunk is
+            # nevertheless required: it defines ONEIOS_AIR_PANFROST and compiles
+            # oneios_panfrost_screen_create into libOneiOSRadeonAir.
+            awk '/^diff --git / {
+              keep = ($3 == "a/meson.options" || $3 == "a/src/gallium/targets/air-metal/meson.build")
+            } keep' \
+              userland/metal-amd/patches/mesa/5010-air-panfrost-screen.patch > wd/5010-mesa-side.patch
+            git -C wd/mesa apply "$PWD/wd/5010-mesa-side.patch"
             grep -c "panfrost" wd/mesa/meson.options
+            grep -q "ONEIOS_AIR_PANFROST=1" wd/mesa/src/gallium/targets/air-metal/meson.build
+            grep -q "oneios_panfrost_screen_create" wd/mesa/src/gallium/targets/air-metal/meson.build
           fi
       - name: libdrm headers (the Mesa wrap's pin)
         run: |
