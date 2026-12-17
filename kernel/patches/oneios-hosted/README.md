@@ -3207,9 +3207,26 @@ stackshot's copy and IONVRAM's size check all take the new size from the header.
 oneios_boot_line_length = BOOT_LINE_LENGTH`, which nothing in the kernel reads. xnuhost (`runtime/xnuhost/src/session/board.rs`)
 looks the symbol up in the collection and asks the loader for the 4096-byte layout (`BootRequest::long_boot_args`).
 Without the symbol (an older kernel) it keeps the 1024-byte layout and `config::fit_old_kernel` drops labels from the
-end of the last `oneios-disable-jobs-add=` list until the line fits (docs/booter.md 1). 0125's `more[512]` and 0093's
-`labels[1024]` still bound that list: the S25 Ultra's list is 185 bytes, and the default list plus it is about 0.8 KiB.
+end of the last `oneios-disable-jobs-add=` list until the line fits (docs/booter.md 1). 0125's `more[512]` still bounds
+that input; 0093's `labels[1024]` bounded the combined list until 0134 raised it to 2048 bytes. The S25 Ultra's list
+is 185 bytes; the A17's 444-byte addition needs the larger combined buffer.
 
 **Tested:** `git apply --check` against xnu-12377.121.6's `boot.h` and `pe_bootargs.c`, which no earlier patch in
 the UniXNU or hosted series touches; host tests (`runtime/host-tests.sh`: loader layouts at 608, 1024 and 4096,
 `config::tests::old_kernel_line`; `kernel/tests/host.sh`). **Not built into a kernel yet, not booted.**
+
+## 0134-disable-jobs-list-2048.patch (the final disable list has 2 KiB, 2026-12-18)
+
+**Why.** The Galaxy A17's requested launchd-job trim is 39 labels: 0093/0094's 21-label default is 588
+bytes, and 0125's 18 added labels are 444 bytes. The comma and terminating NUL bring the combined
+list to 1034 bytes. 0093's final `labels[1024]` therefore stopped at `com.apple.analyticsd` and
+silently omitted `com.apple.tipsd`; the phone's log said that the added list was accepted even
+though one label had not fit.
+
+**What.** The final disable-list buffer in `oneios_jobs_disable()` is 2048 bytes. The default list,
+0125's additive rule, the explicit `oneios-disable-jobs=` replacement and the telemetry switch do
+not change. 0125's 512-byte input remains enough for the A17's 444-byte addition.
+
+**Tested:** `kernel/tests/host.sh` builds 0125's helper and checks both the old 1024-byte result
+(17 labels; `tipsd` absent) and 0134's 2048-byte result (all 18 additions; 39 labels, 1033 bytes
+plus NUL). The hosted kernel build and A17 phone boot are pending.

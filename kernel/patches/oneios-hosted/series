@@ -755,3 +755,8 @@
 0131-cellular-messages-migration.patch
 # Exact RB_HALT in the final hosted VFS sweep may retain its verified read-only root until the host exits.
 0132-verified-root-poweroff.patch
+# 0134 (2026-12-18, Galaxy A17): the final launchd-job disable list is 2 KiB. The A17's requested
+# 39-label list (0093/0094's 588-byte default plus 0125's 444-byte additions) needs 1034 bytes with
+# its comma and NUL, so labels[1024] silently omitted the last label, com.apple.tipsd. The list's
+# meaning and 0125's whole-label rule are unchanged. README.md, "0134".
+0134-disable-jobs-list-2048.patch

@@ -694,6 +694,13 @@ ok "0121 + OB_CH_OSLOG: wire constants, root-only /dev/oneios-oslog, and bin/one
 # Hosted 0125's oneios-disable-jobs-add: oneios_jobs_list_add as the patch adds it, with kernel/patches/oneios-hosted/tests.
 grep -q '^0125-disable-jobs-add\.patch$' kernel/patches/oneios-hosted/series ||
   fail "0125 must stand in the series"
+# Hosted 0134 gives the final disable list 2048 bytes: the A17's 39-label list needs 1034
+# bytes with its comma and NUL, so labels[1024] silently omitted its last label.
+p0134=kernel/patches/oneios-hosted/0134-disable-jobs-list-2048.patch
+grep -q '^0134-disable-jobs-list-2048\.patch$' kernel/patches/oneios-hosted/series ||
+  fail "0134 must stand in the series"
+grep -qF $'+\tstatic char labels[2048];' "$p0134" ||
+  fail "0134 must give oneios_jobs_disable's final label list 2048 bytes"
 if command -v "${CC:-cc}" > /dev/null; then
   t=$(mktemp -d)
   awk '/^\+oneios_jobs_list_add\(/ { print prev; on = 1 } on { print } on && /^\+}/ { exit } { prev = $0 }' \
@@ -702,7 +709,7 @@ if command -v "${CC:-cc}" > /dev/null; then
   "${CC:-cc}" -std=c11 -Wall -Wextra -I "$t" kernel/patches/oneios-hosted/tests/test_jobs_add.c -o "$t/test" || fail "0125: build"
   "$t/test" || fail "0125: add"
   rm -rf "$t"
-  ok "0125: oneios-disable-jobs-add appends whole labels to the disable list"
+  ok "0125/0134: oneios-disable-jobs-add appends whole labels; the A17's 39-label list fits"
 else
   echo "skipped: 0125's list (no ${CC:-cc})"
 fi

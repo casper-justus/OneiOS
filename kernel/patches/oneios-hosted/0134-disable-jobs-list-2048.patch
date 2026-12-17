@@ -1,0 +1,15 @@
+# OneiOS hosted (0134): the final launchd-job disable list has room for a phone's added labels.
+#
+# The Galaxy A17's requested list is 39 labels: 0093/0094's 21-label default (588 bytes),
+# then 0125's 18 added labels (444 bytes). With the comma and the terminating NUL the
+# combined list needs 1034 bytes, so 0093's labels[1024] silently left the final label
+# (com.apple.tipsd) out. The buffer is 2048 bytes; the list's meaning and 0125's
+# whole-label rule do not change.
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9909,3 +9909,3 @@ oneios_jobs_disable(void)
+-	static char labels[1024];                                               /* 0093: the default is 0.6 KiB */
++	static char labels[2048];                                               /* 0093: the default is 0.6 KiB; 0134: room for added labels */
+ 	strlcpy(labels, oneios_jobs_disable_default, sizeof(labels));
+ 	if (oneios_telemetry_jobs() && oneios_jobs_telemetry() != NULL) {      /* 0096 */
