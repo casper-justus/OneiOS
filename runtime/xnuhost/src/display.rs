@@ -670,6 +670,7 @@ struct Drm {
     present: Present,
     /// Primary plane + property IDs for `Present::Atomic` (`None` when atomic is unavailable).
     atomic: Option<kms::AtomicTarget>,
+    hdr: Option<kms::hdr::Output>,
     w: u32,
     h: u32,
     stride: u32,
@@ -815,6 +816,15 @@ pub fn get() -> Option<Frame> {
 /// Always false for DRM, headless-by-design (`none`), and unit tests where no SHM display helper was disconnected.
 pub fn is_headless() -> bool {
     DISPLAY.get().is_some_and(|d| d.backend == DisplayBackend::Shm && d.headless.load(Ordering::Acquire))
+}
+
+/// Whether the normal LFD policy at DRM initialization allows a variable range.
+/// Unknown without a valid result. This is not a measurement of physical refresh.
+pub fn panel_vrr_active() -> Option<bool> {
+    DISPLAY
+        .get()
+        .and_then(|d| d.drm.as_ref())
+        .and_then(|drm| drm.lock().unwrap_or_else(|e| e.into_inner()).panel_vrr.as_ref()?.variable)
 }
 
 impl Client {
@@ -1296,6 +1306,7 @@ mod kms {
     //! The few KMS ioctls of the DRM back end (drm/drm_mode.h's structures, by hand).
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use xh_core::ioctl::{io, ioctl};
+    pub(super) mod hdr;
 
     const fn iow(nr: u8, size: usize) -> u32 {
         xh_core::ioctl::iow(b'd', nr, size)
@@ -1304,7 +1315,9 @@ mod kms {
         xh_core::ioctl::iowr(b'd', nr, size)
     }
     pub const SET_CLIENT_CAP: u32 = iow(0x0d, std::mem::size_of::<SetClientCap>());
+    const GEM_CLOSE: u32 = iow(0x09, std::mem::size_of::<GemClose>());
     const PRIME_HANDLE_TO_FD: u32 = iowr(0x2d, std::mem::size_of::<PrimeHandle>());
+    const PRIME_FD_TO_HANDLE: u32 = iowr(0x2e, std::mem::size_of::<PrimeHandle>());
     pub const SET_MASTER: u32 = io(b'd', 0x1e);
     pub const DROP_MASTER: u32 = io(b'd', 0x1f);
     pub const GETRESOURCES: u32 = iowr(0xa0, std::mem::size_of::<CardRes>());
@@ -1315,12 +1328,14 @@ mod kms {
     pub const SETPROPERTY: u32 = iowr(0xab, std::mem::size_of::<ConnectorSetProperty>());
     pub const GETPROPBLOB: u32 = iowr(0xac, std::mem::size_of::<GetBlob>());
     pub const ADDFB: u32 = iowr(0xae, std::mem::size_of::<FbCmd>());
+    const RMFB: u32 = iowr(0xaf, std::mem::size_of::<u32>());
     pub const PAGE_FLIP: u32 = iowr(0xb0, std::mem::size_of::<PageFlip>());
     pub const DIRTYFB: u32 = iowr(0xb1, std::mem::size_of::<FbDirty>());
     pub const CREATE_DUMB: u32 = iowr(0xb2, std::mem::size_of::<CreateDumb>());
     pub const MAP_DUMB: u32 = iowr(0xb3, std::mem::size_of::<MapDumb>());
     pub const GETPLANERESOURCES: u32 = iowr(0xb5, std::mem::size_of::<PlaneRes>());
     pub const GETPLANE: u32 = iowr(0xb6, std::mem::size_of::<GetPlane>());
+    const ADDFB2: u32 = iowr(0xb8, std::mem::size_of::<FbCmd2>());
     pub const OBJ_GETPROPERTIES: u32 = iowr(0xb9, std::mem::size_of::<ObjGetProperties>());
     pub const ATOMIC: u32 = iowr(0xbc, std::mem::size_of::<Atomic>());
     pub const CREATEPROPBLOB: u32 = iowr(0xbd, std::mem::size_of::<CreateBlob>());
@@ -1334,6 +1349,11 @@ mod kms {
     pub const PLANE_TYPE_PRIMARY: u64 = 1;
     /// `DRM_FORMAT_XRGB8888` (`"XR24"`), the format created by `DRM_IOCTL_MODE_ADDFB` with `bpp = 32, depth = 24`.
     pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+    /// `DRM_FORMAT_ABGR8888` (`"AB24"`, bytes R, G, B, A) and `DRM_FORMAT_XBGR8888` (`"XB24"`, same memory layout).
+    pub const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241;
+    pub const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258;
+    pub const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
+    pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
     pub const ATOMIC_TEST_ONLY: u32 = 0x0100;
     pub const ATOMIC_NONBLOCK: u32 = 0x0200;
     pub const ATOMIC_ALLOW_MODESET: u32 = 0x0400;
@@ -1646,6 +1666,25 @@ mod kms {
     pub struct DestroyBlob {
         pub blob_id: u32,
     }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct GemClose {
+        pub handle: u32,
+        pub pad: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct FbCmd2 {
+        pub fb_id: u32,
+        pub width: u32,
+        pub height: u32,
+        pub pixel_format: u32,
+        pub flags: u32,
+        pub handles: [u32; 4],
+        pub pitches: [u32; 4],
+        pub offsets: [u32; 4],
+        pub modifier: [u64; 4],
+    }
     // drm_mode.h's sizes
     const _: () = assert!(std::mem::size_of::<CardRes>() == 64 && std::mem::size_of::<ModeInfo>() == 68);
     const _: () = assert!(std::mem::size_of::<Connector>() == 80 && std::mem::size_of::<Encoder>() == 20);
@@ -1659,6 +1698,7 @@ mod kms {
     const _: () = assert!(std::mem::size_of::<GetBlob>() == 16);
     const _: () = assert!(std::mem::size_of::<CreateBlob>() == 16 && std::mem::size_of::<DestroyBlob>() == 4);
     const _: () = assert!(std::mem::size_of::<PropEnum>() == 40);
+    const _: () = assert!(std::mem::size_of::<GemClose>() == 8 && std::mem::size_of::<FbCmd2>() == 104);
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(std::mem::size_of::<ObjGetProperties>() == 32);
 
@@ -2131,6 +2171,9 @@ mod kms {
 
     /// Reads a DRM property blob (such as Qualcomm's `"capabilities"` text blob) via `DRM_IOCTL_MODE_GETPROPBLOB`.
     fn read_prop_blob(raw: RawFd, blob_id: u32) -> Option<String> {
+        read_blob(raw, blob_id).map(|buf| String::from_utf8_lossy(&buf).into_owned())
+    }
+    fn read_blob(raw: RawFd, blob_id: u32) -> Option<Vec<u8>> {
         if blob_id == 0 {
             return None;
         }
@@ -2144,7 +2187,8 @@ mod kms {
             return None;
         }
         let len = (req.length as usize).min(buf.len());
-        Some(String::from_utf8_lossy(&buf[..len]).into_owned())
+        buf.truncate(len);
+        Some(buf)
     }
 
     fn find_prop(props: &[PropEntry], obj_label: &str, want: &str) -> Result<u32, String> {
@@ -2355,9 +2399,343 @@ mod kms {
         AtomicFenceKind::PageFlipEvent { crtc, active_prop: crtc_active }
     }
 
-    fn test_modeset_arrays(raw: RawFd, arrays: &mut ModesetArrays) -> bool {
+    // Disable only the selected CRTC and its attached planes.
+    fn crtc_reset_arrays(
+        connector: u32,
+        crtc: u32,
+        (conn_crtc, active, mode): (u32, u32, u32),
+        planes: &[(u32, u32, u32, u32)],
+    ) -> ModesetArrays {
+        let mut a = ModesetArrays {
+            objs: vec![connector, crtc],
+            count_props: vec![1, 2],
+            props: vec![conn_crtc, active, mode],
+            values: vec![0, 0, 0],
+        };
+        for &(plane, bound_crtc, fb_prop, crtc_prop) in planes {
+            if bound_crtc == crtc {
+                a.objs.push(plane);
+                a.count_props.push(2);
+                a.props.extend_from_slice(&[fb_prop, crtc_prop]);
+                a.values.extend_from_slice(&[0, 0]);
+            }
+        }
+        a
+    }
+
+    #[test]
+    fn crtc_reset_leaves_other_crtcs_and_unused_planes_untouched() {
+        let a = crtc_reset_arrays(
+            70,
+            210,
+            (11, 12, 13),
+            &[(161, 210, 17, 18), (186, 210, 27, 28), (190, 211, 37, 38), (191, 0, 47, 48)],
+        );
+
+        assert_eq!(a.objs, vec![70, 210, 161, 186]);
+        assert_eq!(a.count_props, vec![1, 2, 2, 2]);
+        assert_eq!(a.props, vec![11, 12, 13, 17, 18, 27, 28]);
+        assert_eq!(a.values, vec![0; 7]);
+    }
+
+    // Activate the mode before attaching any planes.
+    fn mode_only_arrays(
+        connector: u32,
+        crtc: u32,
+        (conn_crtc, active, mode): (u32, u32, u32),
+        frame_trigger: Option<(u32, u64, u64)>,
+        blob: u32,
+    ) -> ModesetArrays {
+        let mut a = ModesetArrays {
+            objs: vec![connector, crtc],
+            count_props: vec![1, 2],
+            props: vec![conn_crtc],
+            values: vec![u64::from(crtc)],
+        };
+
+        if let Some((id, _, value)) = frame_trigger {
+            a.props.push(id);
+            a.values.push(value);
+            a.count_props[0] += 1;
+        }
+
+        a.props.extend_from_slice(&[active, mode]);
+        a.values.extend_from_slice(&[1, u64::from(blob)]);
+
+        a
+    }
+
+    #[test]
+    fn mode_only_activates_crtc_without_attaching_planes() {
+        let a = mode_only_arrays(70, 210, (11, 12, 13), None, 500);
+
+        assert_eq!(a.objs, vec![70, 210]);
+        assert_eq!(a.count_props, vec![1, 2]);
+        assert_eq!(a.props, vec![11, 12, 13]);
+        assert_eq!(a.values, vec![210, 1, 500]);
+
+        let b = mode_only_arrays(70, 210, (11, 12, 13), Some((14, 2, 0)), 500);
+
+        assert_eq!(b.objs, vec![70, 210]);
+        assert_eq!(b.count_props, vec![2, 2]);
+        assert_eq!(b.props, vec![11, 14, 12, 13]);
+        assert_eq!(b.values, vec![210, 0, 1, 500]);
+    }
+
+    pub fn prepare_active_crtc_mode(
+        raw: RawFd,
+        connector: u32,
+        crtc: u32,
+        p: &AtomicModesetProps,
+        mode: &ModeInfo,
+    ) -> Result<String, String> {
+        let mut blob = CreateBlob {
+            data: mode as *const ModeInfo as u64,
+            length: std::mem::size_of::<ModeInfo>() as u32,
+            blob_id: 0,
+        };
+
+        if !call(raw, CREATEPROPBLOB, &mut blob) || blob.blob_id == 0 {
+            return Err(format!("mode-only CREATEPROPBLOB: {}", std::io::Error::last_os_error()));
+        }
+
+        let result = (|| -> Result<String, String> {
+            let mut a = mode_only_arrays(
+                connector,
+                crtc,
+                (p.conn_crtc_id, p.crtc_active, p.crtc_mode_id),
+                p.conn_frame_trigger,
+                blob.blob_id,
+            );
+
+            if !test_modeset_arrays(raw, &mut a) {
+                return Err(format!("mode-only TEST_ONLY: {}", std::io::Error::last_os_error()));
+            }
+
+            let mut req = Atomic {
+                flags: ATOMIC_ALLOW_MODESET,
+                count_objs: a.objs.len() as u32,
+                objs_ptr: a.objs.as_mut_ptr() as u64,
+                count_props_ptr: a.count_props.as_mut_ptr() as u64,
+                props_ptr: a.props.as_mut_ptr() as u64,
+                prop_values_ptr: a.values.as_mut_ptr() as u64,
+                reserved: 0,
+                user_data: 0,
+            };
+
+            if !call(raw, ATOMIC, &mut req) {
+                return Err(format!("mode-only commit: {}", std::io::Error::last_os_error()));
+            }
+
+            let cp = object_props(raw, crtc, OBJECT_CRTC);
+
+            let active = find_prop_opt(&cp, "ACTIVE").map(|(_, v)| v);
+
+            let mode_id = find_prop_opt(&cp, "MODE_ID").map(|(_, v)| v);
+
+            let connector_props = object_props(raw, connector, OBJECT_CONNECTOR);
+
+            let bound = find_prop_opt(&connector_props, "CRTC_ID").map(|(_, v)| v);
+
+            let mut state = Crtc { crtc_id: crtc, ..Default::default() };
+
+            let getcrtc = iowr(0xa1, std::mem::size_of::<Crtc>());
+
+            let got = call(raw, getcrtc, &mut state);
+
+            let note = format!(
+                "ACTIVE={active:?} MODE_ID={mode_id:?} \
+                 connector_CRTC_ID={bound:?} \
+                 GETCRTC={got} mode_valid={} mode={}x{}",
+                state.mode_valid, state.mode.hdisplay, state.mode.vdisplay
+            );
+
+            if active != Some(1)
+                || mode_id != Some(u64::from(blob.blob_id))
+                || bound != Some(u64::from(crtc))
+                || !got
+                || state.mode_valid == 0
+                || state.mode.hdisplay != mode.hdisplay
+                || state.mode.vdisplay != mode.vdisplay
+            {
+                return Err(format!("mode-only readback mismatch: {note}"));
+            }
+
+            Ok(note)
+        })();
+
+        let mut destroy = DestroyBlob { blob_id: blob.blob_id };
+
+        let _ = call(raw, DESTROYPROPBLOB, &mut destroy);
+
+        result
+    }
+
+    pub enum Recovery<T> {
+        Unsafe(String),
+        Legacy(String),
+        Active(T),
+    }
+
+    // SETCRTC also changes connector routing. Only allow it after verifying exclusive ownership.
+    pub fn recover_modeset<T>(
+        ownership: Result<u32, String>,
+        retry: impl FnOnce(u32) -> Result<T, String>,
+    ) -> Recovery<T> {
+        match ownership {
+            Err(why) => Recovery::Unsafe(why),
+            Ok(prop) => match retry(prop) {
+                Ok(props) => Recovery::Active(props),
+                Err(why) => Recovery::Legacy(why),
+            },
+        }
+    }
+
+    #[test]
+    fn recovery_preserves_legacy_fallback_only_for_exclusive_crtc() {
+        let failed = recover_modeset::<()>(Ok(11), |_| Err("plane-only TEST_ONLY".into()));
+        assert!(matches!(failed, Recovery::Legacy(why) if why == "plane-only TEST_ONLY"));
+        let shared = recover_modeset::<()>(Err("shared".into()), |_| panic!("must not touch shared CRTC"));
+        assert!(matches!(shared, Recovery::Unsafe(_)));
+        assert!(matches!(recover_modeset(Ok(11), Ok), Recovery::Active(11)));
+    }
+
+    pub fn exclusive_crtc_property(raw: RawFd, connector: u32, crtc: u32, connectors: &[u32]) -> Result<u32, String> {
+        enable_atomic_caps(raw)?;
+
+        let conn_props = object_props(raw, connector, OBJECT_CONNECTOR);
+        let (conn_crtc, attached) = find_prop_opt(&conn_props, "CRTC_ID").ok_or("reset: missing connector CRTC_ID")?;
+
+        if attached != 0 && attached != u64::from(crtc) {
+            return Err("reset: connector belongs to another CRTC".into());
+        }
+
+        for &other in connectors {
+            if other == connector {
+                continue;
+            }
+
+            let props = object_props(raw, other, OBJECT_CONNECTOR);
+            let (_, bound) = find_prop_opt(&props, "CRTC_ID").ok_or("reset: cannot verify another connector")?;
+
+            if bound == u64::from(crtc) {
+                return Err("reset: CRTC shared by another connector".into());
+            }
+        }
+        Ok(conn_crtc)
+    }
+
+    pub fn reset_crtc_for_modeset(
+        raw: RawFd,
+        connector: u32,
+        crtc: u32,
+        crtc_idx: usize,
+        conn_crtc: u32,
+    ) -> Result<(), String> {
+        let props = object_props(raw, crtc, OBJECT_CRTC);
+        let active = find_prop(&props, "reset CRTC", "ACTIVE")?;
+        let mode = find_prop(&props, "reset CRTC", "MODE_ID")?;
+
+        let (candidates, plane_props) = discover_planes(raw, crtc_idx)?;
+        let mut planes = Vec::new();
+
+        for p in candidates.iter().filter(|p| p.crtc_id == crtc) {
+            let (_, props) = plane_props
+                .iter()
+                .find(|(id, _)| *id == p.plane_id)
+                .ok_or("reset: missing attached plane properties")?;
+
+            planes.push((
+                p.plane_id,
+                p.crtc_id,
+                find_prop(props, "reset plane", "FB_ID")?,
+                find_prop(props, "reset plane", "CRTC_ID")?,
+            ));
+        }
+
+        let mut a = crtc_reset_arrays(connector, crtc, (conn_crtc, active, mode), &planes);
+
+        if !test_modeset_arrays(raw, &mut a) {
+            return Err(format!("reset TEST_ONLY: {}", std::io::Error::last_os_error()));
+        }
+
         let mut req = Atomic {
-            flags: ATOMIC_TEST_ONLY | ATOMIC_ALLOW_MODESET,
+            flags: ATOMIC_ALLOW_MODESET,
+            count_objs: a.objs.len() as u32,
+            objs_ptr: a.objs.as_mut_ptr() as u64,
+            count_props_ptr: a.count_props.as_mut_ptr() as u64,
+            props_ptr: a.props.as_mut_ptr() as u64,
+            prop_values_ptr: a.values.as_mut_ptr() as u64,
+            reserved: 0,
+            user_data: 0,
+        };
+
+        if !call(raw, ATOMIC, &mut req) {
+            return Err(format!("reset commit: {}", std::io::Error::last_os_error()));
+        }
+
+        Ok(())
+    }
+
+    fn strip_modeset_objects(a: &mut ModesetArrays) {
+        let n = (a.count_props[0] + a.count_props[1]) as usize;
+        drop(a.objs.drain(..2));
+        drop(a.count_props.drain(..2));
+        drop(a.props.drain(..n));
+        drop(a.values.drain(..n));
+    }
+
+    #[test]
+    fn plane_attach_excludes_connector_and_crtc_properties() {
+        let mut a = ModesetArrays {
+            objs: vec![70, 210, 100, 161],
+            count_props: vec![1, 2, 2, 2],
+            props: vec![11, 12, 13, 20, 21, 30, 31],
+            values: vec![210, 1, 500, 71, 210, 71, 210],
+        };
+
+        strip_modeset_objects(&mut a);
+
+        assert_eq!(a.objs, vec![100, 161]);
+        assert_eq!(a.count_props, vec![2, 2]);
+        assert_eq!(a.props, vec![20, 21, 30, 31]);
+        assert_eq!(a.values, vec![71, 210, 71, 210]);
+    }
+
+    pub fn atomic_plane_attach(
+        raw: RawFd,
+        connector: u32,
+        crtc: u32,
+        p: &AtomicModesetProps,
+        mode: &ModeInfo,
+        fb: u32,
+        src: (u32, u32),
+    ) -> Result<(), (String, Option<i32>)> {
+        let mut arrays =
+            build_modeset_arrays(connector, crtc, p, 0, fb, mode.hdisplay as u32, mode.vdisplay as u32, src);
+
+        strip_modeset_objects(&mut arrays);
+
+        if !submit_arrays(raw, &mut arrays, ATOMIC_TEST_ONLY) {
+            let e = std::io::Error::last_os_error();
+            return Err((format!("plane-only TEST_ONLY: {e}"), e.raw_os_error()));
+        }
+
+        if !submit_arrays(raw, &mut arrays, 0) {
+            let e = std::io::Error::last_os_error();
+            return Err((format!("plane-only commit: {e}"), e.raw_os_error()));
+        }
+
+        Ok(())
+    }
+
+    fn test_modeset_arrays(raw: RawFd, arrays: &mut ModesetArrays) -> bool {
+        submit_arrays(raw, arrays, ATOMIC_TEST_ONLY | ATOMIC_ALLOW_MODESET)
+    }
+
+    fn submit_arrays(raw: RawFd, arrays: &mut ModesetArrays, flags: u32) -> bool {
+        let mut req = Atomic {
+            flags,
             count_objs: arrays.objs.len() as u32,
             objs_ptr: arrays.objs.as_mut_ptr() as u64,
             count_props_ptr: arrays.count_props.as_mut_ptr() as u64,
@@ -2387,6 +2765,18 @@ mod kms {
         mode: &ModeInfo,
         initial_fb: u32,
         src: (u32, u32),
+    ) -> Result<(AtomicModesetProps, PlaneProps, Option<String>), String> {
+        probe_atomic_modeset_path(raw, connector, (crtc, crtc_idx), mode, initial_fb, src, false)
+    }
+
+    pub fn probe_atomic_modeset_path(
+        raw: RawFd,
+        connector: u32,
+        (crtc, crtc_idx): (u32, usize),
+        mode: &ModeInfo,
+        initial_fb: u32,
+        src: (u32, u32),
+        planes_only: bool,
     ) -> Result<(AtomicModesetProps, PlaneProps, Option<String>), String> {
         enable_atomic_caps(raw)?;
         let conn_label = format!("connector {connector}");
@@ -2444,7 +2834,7 @@ mod kms {
                     length: std::mem::size_of::<ModeInfo>() as u32,
                     blob_id: 0,
                 };
-                if call(raw, CREATEPROPBLOB, &mut blob) && blob.blob_id != 0 {
+                if planes_only || (call(raw, CREATEPROPBLOB, &mut blob) && blob.blob_id != 0) {
                     let mut last_err: Option<std::io::Error> = None;
                     'search: for partner_id in partners {
                         let Some((_, partner_raw)) = plane_props_list.iter().find(|(id, _)| *id == partner_id) else {
@@ -2466,15 +2856,23 @@ mod kms {
                             cand.target.split_plane = Some((right_p.plane, right_p.fb_id));
                             let mut arrays =
                                 build_modeset_arrays(connector, crtc, &cand, blob.blob_id, initial_fb, w, h, src);
-                            if test_modeset_arrays(raw, &mut arrays) {
+                            let valid = if planes_only {
+                                strip_modeset_objects(&mut arrays);
+                                submit_arrays(raw, &mut arrays, ATOMIC_TEST_ONLY)
+                            } else {
+                                test_modeset_arrays(raw, &mut arrays)
+                            };
+                            if valid {
                                 base = cand;
                                 break 'search;
                             }
                             last_err = Some(std::io::Error::last_os_error());
                         }
                     }
-                    let mut destroy = DestroyBlob { blob_id: blob.blob_id };
-                    let _ = call(raw, DESTROYPROPBLOB, &mut destroy);
+                    if blob.blob_id != 0 {
+                        let mut destroy = DestroyBlob { blob_id: blob.blob_id };
+                        let _ = call(raw, DESTROYPROPBLOB, &mut destroy);
+                    }
                     if base.right.is_none() {
                         let err_s = last_err.map_or_else(|| "none".into(), |e| e.to_string());
                         split_note = Some(format!(
@@ -2501,13 +2899,25 @@ mod kms {
         fb: u32,
         src: (u32, u32),
     ) -> Result<(), String> {
+        atomic_modeset_with_errno(raw, connector, crtc, p, mode, fb, src).map_err(|(message, _)| message)
+    }
+
+    pub fn atomic_modeset_with_errno(
+        raw: RawFd,
+        connector: u32,
+        crtc: u32,
+        p: &AtomicModesetProps,
+        mode: &ModeInfo,
+        fb: u32,
+        src: (u32, u32),
+    ) -> Result<(), (String, Option<i32>)> {
         let mut blob = CreateBlob {
             data: mode as *const ModeInfo as u64,
             length: std::mem::size_of::<ModeInfo>() as u32,
             blob_id: 0,
         };
         if !call(raw, CREATEPROPBLOB, &mut blob) || blob.blob_id == 0 {
-            return Err(format!("CREATEPROPBLOB('{}'): {}", mode_name(mode), std::io::Error::last_os_error()));
+            return Err((format!("CREATEPROPBLOB('{}'): {}", mode_name(mode), std::io::Error::last_os_error()), None));
         }
         let mut arrays =
             build_modeset_arrays(connector, crtc, p, blob.blob_id, fb, mode.hdisplay as u32, mode.vdisplay as u32, src);
@@ -2526,20 +2936,27 @@ mod kms {
         let mut destroy = DestroyBlob { blob_id: blob.blob_id };
         let _ = call(raw, DESTROYPROPBLOB, &mut destroy);
         if let Some(e) = err {
-            return Err(format!("ATOMIC(ALLOW_MODESET, '{}'): {e}", mode_name(mode)));
+            return Err((format!("ATOMIC(ALLOW_MODESET, '{}'): {e}", mode_name(mode)), e.raw_os_error()));
         }
         Ok(())
     }
 
-    /// Sanity-checks a no-op `ATOMIC_TEST_ONLY` commit on `target.plane` (and `target.split_plane`, if any) with
-    /// `FB_ID = fb`. Does not pass a fence pointer since `TEST_ONLY` must not allocate sync_file descriptors.
-    pub fn test_atomic_flip(raw: RawFd, target: AtomicTarget, fb: u32) -> Result<(), String> {
-        let (count, mut objs, mut counts, mut props, mut vals) = match target.split_plane {
+    /// Builds the `FB_ID` object/property arrays for an `ATOMIC_TEST_ONLY` check across `target.plane` (and
+    /// `target.split_plane` when dual-SSPP `LM_SPLIT` is active). Does not attach a fence pointer since `TEST_ONLY`
+    /// must not allocate sync_file descriptors.
+    pub fn build_test_only_flip_arrays(target: AtomicTarget, fb: u32) -> (u32, [u32; 2], [u32; 2], [u32; 2], [u64; 2]) {
+        match target.split_plane {
             Some((r_plane, r_fb_prop)) => {
                 (2u32, [target.plane, r_plane], [1u32, 1u32], [target.fb_prop, r_fb_prop], [fb as u64, fb as u64])
             }
             None => (1u32, [target.plane, 0], [1u32, 0], [target.fb_prop, 0], [fb as u64, 0]),
-        };
+        }
+    }
+
+    /// Runs `DRM_MODE_ATOMIC_TEST_ONLY` across `target.plane` (and `target.split_plane`, if any) with `FB_ID = fb`,
+    /// returning the raw OS error on rejection so callers can distinguish `EBUSY` from permanent modifier rejection.
+    pub fn test_atomic_flip_io(raw: RawFd, target: AtomicTarget, fb: u32) -> std::io::Result<()> {
+        let (count, mut objs, mut counts, mut props, mut vals) = build_test_only_flip_arrays(target, fb);
         let mut test = Atomic {
             flags: ATOMIC_TEST_ONLY,
             count_objs: count,
@@ -2551,9 +2968,15 @@ mod kms {
             user_data: 0,
         };
         if !call(raw, ATOMIC, &mut test) {
-            return Err(format!("ATOMIC(TEST_ONLY) plane {}: {}", target.plane, std::io::Error::last_os_error()));
+            return Err(std::io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Sanity-checks a no-op `ATOMIC_TEST_ONLY` commit on `target.plane` (and `target.split_plane`, if any) with
+    /// `FB_ID = fb`. Does not pass a fence pointer since `TEST_ONLY` must not allocate sync_file descriptors.
+    pub fn test_atomic_flip(raw: RawFd, target: AtomicTarget, fb: u32) -> Result<(), String> {
+        test_atomic_flip_io(raw, target, fb).map_err(|e| format!("ATOMIC(TEST_ONLY) plane {}: {e}", target.plane))
     }
 
     #[repr(C)]
@@ -2573,6 +2996,247 @@ mod kms {
         }
         // SAFETY: PRIME_HANDLE_TO_FD returned a new DMA-BUF descriptor.
         Ok(unsafe { OwnedFd::from_raw_fd(prime.fd) })
+    }
+
+    /// A DMA-BUF imported into DRM (`PRIME_FD_TO_HANDLE` + `ADDFB2`), cached per buffer id by the scanout link.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ImportedFb {
+        pub fb_id: u32,
+        pub handle: u32,
+        pub fourcc: u32,
+        pub modifier: u64,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_addfb2(
+        raw: RawFd,
+        handle: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+        offset: u32,
+        pixel_format: u32,
+        modifier: u64,
+    ) -> std::io::Result<u32> {
+        let has_mod = modifier != DRM_FORMAT_MOD_LINEAR;
+        let mut cmd = FbCmd2 {
+            fb_id: 0,
+            width,
+            height,
+            pixel_format,
+            flags: if has_mod { DRM_MODE_FB_MODIFIERS } else { 0 },
+            handles: [handle, 0, 0, 0],
+            pitches: [stride, 0, 0, 0],
+            offsets: [offset, 0, 0, 0],
+            modifier: [if has_mod { modifier } else { 0 }, 0, 0, 0],
+        };
+        if !call(raw, ADDFB2, &mut cmd) {
+            return Err(std::io::Error::last_os_error());
+        }
+        if cmd.fb_id == 0 {
+            return Err(std::io::Error::other("DRM ADDFB2 returned fb_id 0"));
+        }
+        Ok(cmd.fb_id)
+    }
+
+    /// Imports a DMA-BUF fd as a DRM framebuffer (`PRIME_FD_TO_HANDLE` + `ADDFB2` with modifier when non-linear).
+    /// Prefers opaque `DRM_FORMAT_XBGR8888` (`XB24`) for full-screen `ABGR8888` (`AB24`) primary scanout buffers
+    /// so zero-alpha regions (status bar / notch / rounded corners) never blend against the mixer background,
+    /// falling back to `DRM_FORMAT_ABGR8888` if the driver rejects `XB24`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_framebuffer(
+        raw: RawFd,
+        dmabuf_fd: RawFd,
+        width: u32,
+        height: u32,
+        stride: u32,
+        offset: u32,
+        fourcc: u32,
+        modifier: u64,
+    ) -> std::io::Result<ImportedFb> {
+        let mut prime = PrimeHandle { handle: 0, flags: 0, fd: dmabuf_fd };
+        if !call(raw, PRIME_FD_TO_HANDLE, &mut prime) {
+            return Err(std::io::Error::last_os_error());
+        }
+        let handle = prime.handle;
+        let primary_fourcc = if fourcc == DRM_FORMAT_ABGR8888 { DRM_FORMAT_XBGR8888 } else { fourcc };
+        let mut actual_fourcc = primary_fourcc;
+        let fb_res = try_addfb2(raw, handle, width, height, stride, offset, primary_fourcc, modifier).or_else(|e| {
+            if primary_fourcc != fourcc {
+                actual_fourcc = fourcc;
+                try_addfb2(raw, handle, width, height, stride, offset, fourcc, modifier).map_err(|_| e)
+            } else {
+                Err(e)
+            }
+        });
+        match fb_res {
+            Ok(fb_id) => Ok(ImportedFb { fb_id, handle, fourcc: actual_fourcc, modifier }),
+            Err(e) => {
+                let mut close = GemClose { handle, pad: 0 };
+                let _ = call(raw, GEM_CLOSE, &mut close);
+                Err(e)
+            }
+        }
+    }
+
+    /// Destroys an imported DRM framebuffer (`RMFB`) and closes its GEM handle (`GEM_CLOSE`).
+    pub fn destroy_framebuffer(raw: RawFd, fb_id: u32, handle: u32) {
+        if fb_id != 0 {
+            let mut id = fb_id;
+            let _ = call(raw, RMFB, &mut id);
+        }
+        if handle != 0 {
+            let mut close = GemClose { handle, pad: 0 };
+            let _ = call(raw, GEM_CLOSE, &mut close);
+        }
+    }
+
+    /// Selects the plane acquire-fence property ID and name from a plane's property list:
+    /// prefers Qualcomm `msm_drm`'s `"input_fence"` (which `sde_plane_wait_input_fence` actually waits on when
+    /// both `"input_fence"` and mainline boilerplate `"IN_FENCE_FD"` are exposed, matching `/vendor/lib64/libsdedrm.so`),
+    /// falling back to standard DRM `"IN_FENCE_FD"` on non-Qualcomm drivers.
+    pub fn find_in_fence_prop(props: &[(u32, u64, String)]) -> Option<(u32, &'static str)> {
+        find_prop_opt(props, "input_fence")
+            .map(|(id, _)| (id, "input_fence"))
+            .or_else(|| find_prop_opt(props, "IN_FENCE_FD").map(|(id, _)| (id, "IN_FENCE_FD")))
+    }
+
+    /// Resolves the plane acquire-fence property ID and name (`IN_FENCE_FD` on mainline DRM, `input_fence` on
+    /// Qualcomm `msm_drm`), if the driver exposes either.
+    pub fn plane_in_fence_prop(raw: RawFd, plane: u32) -> Option<(u32, &'static str)> {
+        let props = object_props(raw, plane, OBJECT_PLANE);
+        find_in_fence_prop(&props)
+    }
+
+    /// Flat stack-allocated arrays for an atomic flip that optionally carries `IN_FENCE_FD` on the primary (and
+    /// dual-SSPP split) plane(s) plus the CRTC/connector out-fence pointer.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct InFenceFlipArrays {
+        pub count_objs: usize,
+        pub objs: [u32; 4],
+        pub count_props: [u32; 4],
+        pub props: [u32; 8],
+        pub values: [u64; 8],
+    }
+
+    /// Builds atomic flip arrays with optional plane `IN_FENCE_FD` (only attached when `in_fence_fd >= 0` and the
+    /// plane exposes `IN_FENCE_FD`) and the target's out-fence / active property.
+    pub fn build_in_fence_flip_arrays(
+        target: AtomicTarget,
+        fb: u32,
+        in_fence_fd: Option<RawFd>,
+        in_fence_props: (Option<u32>, Option<u32>),
+        fence_ptr: u64,
+    ) -> InFenceFlipArrays {
+        let mut out =
+            InFenceFlipArrays { count_objs: 0, objs: [0; 4], count_props: [0; 4], props: [0; 8], values: [0; 8] };
+        let mut p_idx = 0usize;
+        let valid_in = in_fence_fd.filter(|&fd| fd >= 0);
+
+        // Primary (or left-half) plane
+        out.objs[out.count_objs] = target.plane;
+        out.props[p_idx] = target.fb_prop;
+        out.values[p_idx] = fb as u64;
+        p_idx += 1;
+        let mut c0 = 1u32;
+        if let (Some(fd), Some(prop)) = (valid_in, in_fence_props.0) {
+            out.props[p_idx] = prop;
+            out.values[p_idx] = fd as i64 as u64;
+            p_idx += 1;
+            c0 += 1;
+        }
+        out.count_props[out.count_objs] = c0;
+        out.count_objs += 1;
+
+        // Optional right-half physical SSPP plane (Qualcomm 2-LM src_split)
+        if let Some((r_plane, r_fb_prop)) = target.split_plane {
+            out.objs[out.count_objs] = r_plane;
+            out.props[p_idx] = r_fb_prop;
+            out.values[p_idx] = fb as u64;
+            p_idx += 1;
+            let mut c1 = 1u32;
+            if let (Some(fd), Some(r_prop)) = (valid_in, in_fence_props.1) {
+                out.props[p_idx] = r_prop;
+                out.values[p_idx] = fd as i64 as u64;
+                p_idx += 1;
+                c1 += 1;
+            }
+            out.count_props[out.count_objs] = c1;
+            out.count_objs += 1;
+        }
+
+        // Completion fence / active property
+        let (fence_obj, fence_prop, fence_val) = match target.fence {
+            AtomicFenceKind::CrtcSdeOutputFence { crtc, prop } => (crtc, prop, fence_ptr),
+            AtomicFenceKind::ConnRetireFence { connector, prop } => (connector, prop, fence_ptr),
+            AtomicFenceKind::CrtcOutFence { crtc, prop } => (crtc, prop, fence_ptr),
+            AtomicFenceKind::PageFlipEvent { crtc, active_prop } => (crtc, active_prop, 1),
+        };
+        out.objs[out.count_objs] = fence_obj;
+        out.props[p_idx] = fence_prop;
+        out.values[p_idx] = fence_val;
+        out.count_props[out.count_objs] = 1;
+        out.count_objs += 1;
+        out
+    }
+
+    /// Submits a non-blocking atomic flip for an imported DMA-BUF framebuffer with an optional acquire `IN_FENCE_FD`
+    /// and returns the commit's out-fence `sync_file` when the target provides one.
+    pub fn atomic_flip_in_fence(
+        raw: RawFd,
+        target: AtomicTarget,
+        fb: u32,
+        in_fence_fd: Option<RawFd>,
+        in_fence_props: (Option<u32>, Option<u32>),
+        output: &mut Option<hdr::Output>,
+        transfer: u32,
+    ) -> Result<Option<OwnedFd>, std::io::Error> {
+        let mut fence_slot: i64 = -1;
+        let wants_fence = target.uses_fence();
+        let fence_ptr = if wants_fence { (&mut fence_slot as *mut i64) as u64 } else { 0 };
+        let mut arrays = build_in_fence_flip_arrays(target, fb, in_fence_fd, in_fence_props, fence_ptr);
+        let flags = match target.fence {
+            AtomicFenceKind::CrtcSdeOutputFence { .. } | AtomicFenceKind::ConnRetireFence { .. } => {
+                ATOMIC_ALLOW_MODESET | ATOMIC_NONBLOCK
+            }
+            AtomicFenceKind::CrtcOutFence { .. } | AtomicFenceKind::PageFlipEvent { .. } => ATOMIC_NONBLOCK,
+        };
+        let mut req = Atomic {
+            flags,
+            count_objs: arrays.count_objs as u32,
+            objs_ptr: arrays.objs.as_mut_ptr() as u64,
+            count_props_ptr: arrays.count_props.as_mut_ptr() as u64,
+            props_ptr: arrays.props.as_mut_ptr() as u64,
+            prop_values_ptr: arrays.values.as_mut_ptr() as u64,
+            reserved: 0,
+            user_data: 0,
+        };
+        if let Some(state) = output.as_mut().filter(|s| s.active != transfer) {
+            hdr::transition(raw, *state, transfer, &mut arrays, false)?;
+            state.active = transfer;
+            xh_core::logi!(
+                "display: KMS color committed fb={} transfer={}",
+                fb,
+                match transfer {
+                    2 => "BT2020 PQ",
+                    4 => "BT2020 HLG",
+                    _ => "SDR restored",
+                }
+            );
+        } else if output.is_none() && transfer != 0 {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        } else if !call(raw, ATOMIC, &mut req) {
+            return Err(std::io::Error::last_os_error());
+        }
+        if !wants_fence {
+            return Ok(None);
+        }
+        let fd = fence_slot as i32;
+        if fd < 0 {
+            return Ok(None);
+        }
+        // SAFETY: `fd` is a newly created sync_file descriptor returned by `DRM_IOCTL_MODE_ATOMIC`.
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
     /// Enables `UNIVERSAL_PLANES` + `ATOMIC`, locates the active primary plane and completion fence after a legacy
@@ -2970,15 +3634,8 @@ fn panel_native(treble: bool) -> Option<PanelMode> {
     None
 }
 
-/// Samsung LTPO panel VRR / LFD integration (`/sys/class/lcd/panel/{vrr,vrr_lfd}`).
-///
-/// On Samsung Galaxy S24 Ultra (`display=drm` in `1440x3120x120xcmdHS` command mode), the DDIC runs hardware LTPO LFD
-/// (`1.0hz ~ 120.0hz`) automatically whenever the host stops submitting frames while iOS runs fixed 120 Hz
-/// (`sheng-vsync-fixed=1`, instant ~8 ms touch-to-frame response). On DRM init this reads and logs `vrr` and `vrr_lfd`
-/// (silent no-op on non-Samsung devices). In `auto` mode (`ONEIOS_DISPLAY_VRR=auto`, the default; `off` disables
-/// writes), if `client=disp` in `vrr_lfd` was left stuck capped by One UI (`fix`, `min_div`, or `max_div` non-zero),
-/// it clears that cap so DDIC hardware LFD scales 1..120 Hz freely and restores the exact prior state on exit.
-/// Strictly read-only on unknown formats or non-Samsung panels; never touches `/sys/power`.
+/// Samsung LTPO policy. On SM-S928, vrr_show reports the mode and vrr_lfd_show calls
+/// ss_get_lfd_div for each scope. Neither measures the panel's internal refresh cadence.
 mod panel_vrr {
     use std::path::{Path, PathBuf};
     use xh_core::{loge, logi};
@@ -2987,17 +3644,16 @@ mod panel_vrr {
 
     const DEFAULT_DIR: &str = "/sys/class/lcd/panel";
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(super) struct LfdClient {
-        pub scope: String,
-        pub fix: u32,
-        pub min_div: u32,
-        pub max_div: u32,
+    struct LfdClient {
+        fix: u32,
+        min_div: u32,
+        max_div: u32,
     }
 
     pub(super) struct PanelVrr {
         lfd_path: PathBuf,
         restore: Option<String>,
+        pub(super) variable: Option<bool>,
     }
 
     /// Whether host-side Samsung LTPO LFD uncap is enabled (`ONEIOS_DISPLAY_VRR=auto|off`, default `auto`; also
@@ -3025,11 +3681,14 @@ mod panel_vrr {
     pub(super) fn parse_vrr(text: &str) -> Option<(u32, u32)> {
         let mut it = text.split_whitespace();
         let hz = it.next()?.parse::<u32>().ok()?;
-        let mode = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        (hz > 0).then_some((hz, mode))
+        let mode = match it.next() {
+            Some(s) => s.parse::<u32>().ok()?,
+            None => 0,
+        };
+        (hz > 0 && it.next().is_none()).then_some((hz, mode))
     }
 
-    /// Reads the panel's current VRR refresh rate in Hz from `/sys/class/lcd/panel/vrr`, or `None` on non-Samsung
+    /// Reads the configured panel mode in Hz from `/sys/class/lcd/panel/vrr`, or `None` on non-Samsung
     /// panels / unreadable sysfs.
     pub(super) fn read_vrr_hz() -> Option<u32> {
         read_vrr_hz_at(Path::new(DEFAULT_DIR))
@@ -3040,56 +3699,44 @@ mod panel_vrr {
         parse_vrr(&raw).map(|(hz, _)| hz)
     }
 
-    /// Whether `current_vrr_hz` (from `/sys/class/lcd/panel/vrr`) is strictly below `target_hz`, indicating the panel
-    /// DDIC stayed at a lower VRR rate after an initial modeset and needs an alternate-rate bounce commit.
+    /// Retry a modeset if the configured VRR mode is still below the target.
     pub(super) fn needs_modeset_bounce(current_vrr_hz: Option<u32>, target_hz: u32) -> bool {
         matches!(current_vrr_hz, Some(hz) if hz > 0 && target_hz > 0 && hz < target_hz)
     }
 
-    /// Extracts the summary line (e.g. `scope=normal: LFD freq: 1.0hz ~ 120.0hz, div: 240 ~ 2`) from `vrr_lfd`.
+    /// AOD dimming keeps the normal mode. LPM and HMD limits belong to separate scopes.
     pub(super) fn parse_lfd_summary(text: &str) -> Option<String> {
-        let line = text
-            .lines()
-            .map(str::trim)
-            .find(|l| l.contains("LFD freq:"))
-            .or_else(|| text.lines().map(str::trim).find(|l| l.starts_with("scope=normal")))
-            .or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()))?;
-        Some(line.to_owned())
+        let results = text.split_once("[result]").map_or(text, |(_, rows)| rows);
+        let mut normal = results.lines().map(str::trim).filter(|l| l.starts_with("scope=normal: LFD freq: "));
+        let line = normal.next()?;
+        normal.next().is_none().then(|| line.to_owned())
     }
 
-    /// Parses the `client=disp` row in Samsung `mcd_panel` `vrr_lfd` output, if present and well-formed.
-    pub(super) fn parse_lfd_disp_client(text: &str) -> Option<LfdClient> {
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let tokens: Vec<&str> =
-                line.split(|c: char| c.is_whitespace() || c == ',' || c == ':').filter(|t| !t.is_empty()).collect();
-            let is_disp = tokens.contains(&"client=disp") || tokens.first() == Some(&"disp");
-            if !is_disp {
-                continue;
-            }
-            let mut scope = "normal";
-            let mut fix = None;
-            let mut min_div = None;
-            let mut max_div = None;
-            for tok in tokens {
-                if let Some((k, v)) = tok.split_once('=') {
-                    match k {
-                        "scope" if v == "normal" || v == "all" => scope = v,
-                        "fix" => fix = v.parse::<u32>().ok(),
-                        "min_div" => min_div = v.parse::<u32>().ok(),
-                        "max_div" => max_div = v.parse::<u32>().ok(),
-                        _ => {}
-                    }
-                }
-            }
-            if let (Some(fix), Some(min_div), Some(max_div)) = (fix, min_div, max_div) {
-                return Some(LfdClient { scope: scope.to_owned(), fix, min_div, max_div });
-            }
+    fn variable_range(line: &str) -> Option<bool> {
+        let (freq, div) = line.strip_prefix("scope=normal: LFD freq: ")?.split_once(", div: ")?;
+        let (low, high) = freq.strip_suffix("hz")?.split_once("hz ~ ")?;
+        let (low, high) = (low.parse::<f32>().ok()?, high.parse::<f32>().ok()?);
+        let (slow, fast) = div.split_once(" ~ ")?;
+        let (slow, fast) = (slow.parse::<u32>().ok()?, fast.parse::<u32>().ok()?);
+        (low > 0.0 && low <= high && high.is_finite() && fast > 0 && fast <= slow && (low < high) == (fast < slow))
+            .then_some(low < high)
+    }
+
+    /// Only the legacy inline, normal-scope divider ABI can be restored by our command.
+    /// Samsung's S928 block format uses min=/max= instead. Never reinterpret it or
+    /// fall back to normal for an unknown, missing, LPM, HMD or all-scope request.
+    fn parse_lfd_disp_client(text: &str) -> Option<LfdClient> {
+        if text.contains("[result]") || text.contains("- client:") {
+            return None;
         }
-        None
+        let mut rows = text.lines().map(str::trim).filter(|line| line.starts_with("client=disp"));
+        let row = rows.next()?.strip_prefix("client=disp, scope=normal: fix=")?;
+        if rows.next().is_some() {
+            return None;
+        }
+        let (fix, div) = row.split_once(", scalability=0, min_div=")?;
+        let (min_div, max_div) = div.split_once(", max_div=")?;
+        Some(LfdClient { fix: fix.parse().ok()?, min_div: min_div.parse().ok()?, max_div: max_div.parse().ok()? })
     }
 
     impl PanelVrr {
@@ -3104,25 +3751,28 @@ mod panel_vrr {
             if vrr_raw.is_none() && lfd_raw.is_none() {
                 return None; // non-Samsung panel: silent no-op
             }
-            let vrr_desc = match vrr_raw.as_deref().and_then(parse_vrr) {
+            let mode = vrr_raw.as_deref().and_then(parse_vrr);
+            let vrr_desc = match mode {
                 Some((hz, mode)) => format!("{} Hz (mode {})", hz, mode),
                 None => vrr_raw.as_deref().map_or_else(|| "none".into(), |s| s.trim().to_owned()),
             };
-            let lfd_desc = lfd_raw.as_deref().and_then(parse_lfd_summary).unwrap_or_else(|| "none".into());
+            let lfd_desc =
+                lfd_raw.as_deref().and_then(parse_lfd_summary).unwrap_or_else(|| "normal LFD unknown".into());
+            let variable = mode.and_then(|_| variable_range(&lfd_desc));
             let mode_str = if auto { "auto" } else { "off" };
             let mut restore = None;
-            if auto {
+            if auto && variable.is_some() {
                 if let Some(disp) = lfd_raw.as_deref().and_then(parse_lfd_disp_client) {
                     if disp.fix != 0 || disp.min_div != 0 || disp.max_div != 0 {
-                        let unlock = format!("client=disp scope={} fix=0 min_div=0 max_div=0\n", disp.scope);
+                        let unlock = "client=disp scope=normal fix=0 min_div=0 max_div=0\n";
                         let orig = format!(
-                            "client=disp scope={} fix={} min_div={} max_div={}\n",
-                            disp.scope, disp.fix, disp.min_div, disp.max_div
+                            "client=disp scope=normal fix={} min_div={} max_div={}\n",
+                            disp.fix, disp.min_div, disp.max_div
                         );
                         match std::fs::write(&lfd_path, unlock.as_bytes()) {
                             Ok(()) => {
                                 logi!(
-                                    "display: panel VRR: {}; {}; display-vrr=auto (cleared client=disp cap fix={} min_div={} max_div={}; will restore on exit)",
+                                    "display: panel VRR: {}; {}; display-vrr=auto (requested client=disp uncap fix={} min_div={} max_div={}; will restore on exit)",
                                     vrr_desc,
                                     lfd_desc,
                                     disp.fix,
@@ -3140,17 +3790,19 @@ mod panel_vrr {
                                 );
                             }
                         }
-                        return Some(PanelVrr { lfd_path, restore });
+                        // A successful store invalidates the original range.
+                        let variable = if restore.is_some() { None } else { variable };
+                        return Some(PanelVrr { lfd_path, restore, variable });
                     }
                 }
             }
             logi!(
-                "display: panel VRR: {}; {} (display-vrr={}, hardware LTPO LFD active)",
+                "display: panel VRR: {}; {} (display-vrr={}, policy only, physical refresh unknown)",
                 vrr_desc,
                 lfd_desc,
                 mode_str
             );
-            Some(PanelVrr { lfd_path, restore })
+            Some(PanelVrr { lfd_path, restore, variable })
         }
 
         pub(super) fn restore(&mut self) {
@@ -3163,6 +3815,43 @@ mod panel_vrr {
             }
         }
     }
+}
+
+#[test]
+fn samsung_normal_lfd_policy_is_distinct_from_other_scopes_and_scan_rate() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("xnuhost-lfd-policy-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("vrr"), "120 1\n").unwrap();
+    let path = dir.join("vrr_lfd");
+    let normal = "scope=normal: LFD freq: 1.0hz ~ 120.0hz, div: 240 ~ 2";
+    let other = "scope=lpm: LFD freq: 1.0hz ~ 30.0hz, div: 30 ~ 1\nscope=hmd: LFD freq: 10.0hz ~ 120.0hz, div: 24 ~ 2";
+    let clients = "- client: disp\nscope=normal: \n- client: aod\nscope=normal: scalability=6 \n[result]";
+    let check = |text: &str, expected| {
+        fs::write(&path, text).unwrap();
+        let mut panel = panel_vrr::PanelVrr::init_at(&dir, true).unwrap();
+        assert_eq!(panel.variable, expected, "{text}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        panel.restore();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    };
+    check(&format!("{clients}\n{normal}\n{other}"), Some(true));
+    check(&format!("{clients}\n{other}\n{normal}"), Some(true));
+    check(&format!("{clients}\n{other}"), None);
+    check(&format!("{normal}\n{normal}"), None);
+    check("scope=normal: LFD freq: 120.0hz ~ 120.0hz, div: 2 ~ 2", Some(false));
+    check("scope=normal: LFD freq: 120.0hz ~ 1.0hz, div: 2 ~ 240", None);
+    let cap = "client=disp, scope=normal: fix=3, scalability=0, min_div=2, max_div=4";
+    for scope in ["lpm", "hmd", "all", "unknown"] {
+        check(&format!("{normal}\n{}", cap.replace("normal", scope)), Some(true));
+    }
+    check(&format!("{normal}\n{cap}\n{cap}"), Some(true));
+    check(&format!("{clients}\n{normal}\n{cap}"), Some(true));
+    check(&format!("{normal}\n{}", cap.replace("scalability=0", "scalability=6")), Some(true));
+    fs::write(dir.join("vrr"), "30 malformed").unwrap();
+    check(&format!("{normal}\n{cap}"), None);
+    assert_eq!(panel_vrr::read_vrr_hz_at(&dir), None);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// The optional SDE crop is centered on the same pixels as the normal copy path, so a
@@ -3338,21 +4027,23 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                 if let Some(ref note) = split_note {
                     logi!("display: KMS dual-SSPP split skipped ({note}); using single plane {}", primary_plane.plane);
                 }
-                let mut modeset_res = kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
-                if let Err(ref why) = modeset_res {
+                let mut modeset_res =
+                    kms::atomic_modeset_with_errno(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
+                if let Err((ref why, _)) = modeset_res {
                     if ms_props.right.is_some() {
                         logi!(
                             "display: KMS dual-SSPP atomic modeset failed ({why}); retrying single plane {}",
                             primary_plane.plane
                         );
                         ms_props = ms_props.without_split(primary_plane);
-                        modeset_res = kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
+                        modeset_res =
+                            kms::atomic_modeset_with_errno(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
                     }
                 }
                 // The SDE may refuse to scale a smaller frame up (or a driver without the scaler): the panel keeps its
                 // mode and the frame is centred in the buffer, exactly as before.
                 if modeset_res.is_err() && src != (mode.hdisplay as u32, mode.vdisplay as u32) {
-                    let why = modeset_res.as_ref().err().cloned().unwrap_or_default();
+                    let why = modeset_res.as_ref().err().map(|(why, _)| why.clone()).unwrap_or_default();
                     loge!(
                         "display: the SDE refused to scale {}x{} to {}x{} ({why}); the frame is centred instead",
                         src.0,
@@ -3361,7 +4052,62 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                         mode.vdisplay
                     );
                     src = (w, h);
-                    modeset_res = kms::atomic_modeset(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
+                    modeset_res =
+                        kms::atomic_modeset_with_errno(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
+                }
+
+                // SM8850 may validate planes against a zero-sized adjusted
+                // CRTC mode after Android releases the display. Force one
+                // complete disable/re-enable cycle, then rediscover planes.
+                if c.engine == config::Engine::Ikernel
+                    && c.host.as_ref().is_some_and(|h| h.0.name == "galaxy-s26-ultra")
+                    && matches!(&modeset_res, Err((_, Some(libc::E2BIG))))
+                {
+                    logi!("display: SM8850 KMS E2BIG: resetting CRTC {crtc}");
+
+                    if res.count_connectors as usize > connectors.len() {
+                        loge!("display: cannot safely reset: connector list truncated");
+                        return Err(());
+                    }
+
+                    let ownership = kms::exclusive_crtc_property(
+                        raw,
+                        *connector,
+                        crtc,
+                        &connectors[..res.count_connectors as usize],
+                    );
+                    match kms::recover_modeset(ownership, |conn_crtc| {
+                        kms::reset_crtc_for_modeset(raw, *connector, crtc, crtc_idx, conn_crtc)?;
+                        logi!("display: SM8850 CRTC reset committed");
+                        let note = kms::prepare_active_crtc_mode(raw, *connector, crtc, &ms_props, &mode)?;
+                        logi!("display: SM8850 mode-only committed: {note}");
+                        let (props, _, note) = kms::probe_atomic_modeset_path(
+                            raw,
+                            *connector,
+                            (crtc, crtc_idx),
+                            &mode,
+                            bufs[0].fb,
+                            src,
+                            true,
+                        )?;
+                        if let Some(note) = note {
+                            logi!("display: post-reset split probe: {note}");
+                        }
+                        kms::atomic_plane_attach(raw, *connector, crtc, &props, &mode, bufs[0].fb, src)
+                            .map_err(|(why, _)| why)?;
+                        Ok(props)
+                    }) {
+                        kms::Recovery::Unsafe(why) => {
+                            loge!("display: cannot safely reset CRTC: {why}");
+                            return Err(());
+                        }
+                        kms::Recovery::Legacy(why) => modeset_res = Err((format!("SM8850 recovery: {why}"), None)),
+                        kms::Recovery::Active(props) => {
+                            ms_props = props;
+                            modeset_res = Ok(());
+                            logi!("display: SM8850 V3 KMS recovery succeeded");
+                        }
+                    }
                 }
                 match modeset_res {
                     Ok(()) => {
@@ -3460,7 +4206,7 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                             Err(why) => atomic_err = Some(why),
                         }
                     }
-                    Err(why) => {
+                    Err((why, _)) => {
                         logi!("display: KMS atomic modeset failed ({why}); falling back to legacy SETCRTC");
                         atomic_err = Some(why);
                     }
@@ -3566,7 +4312,15 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         let (w, h) = (mode.hdisplay as u32, mode.vdisplay as u32);
         let mut chain = Chain::new(bufs.len(), w, h);
         chain.set_max_inflight(max_inflight);
+        let hdr = if c.engine == config::Engine::Ikernel && c.ikernel.hdr && present == Present::Atomic {
+            let output = atomic.and_then(|t| kms::hdr::Output::discover(raw, *connector, t));
+            logi!("display: KMS HDR connector={} AB30 transfer mask={:#x}", connector, output.map_or(0, |s| s.caps));
+            output
+        } else {
+            None
+        };
         return Ok(Drm {
+            hdr,
             fd,
             crtc,
             connector: *connector,
@@ -4427,6 +5181,347 @@ fn copy_frame(src: &Frame, dst: &Frame, (x, y, w, h): Rect) -> bool {
     true
 }
 
+/// Re-exported imported DMA-BUF framebuffer handle for zero-copy KMS scanout (`ikernel_host::scanout_link`).
+pub use kms::ImportedFb;
+
+type InFenceCacheEntry = (u32, (Option<u32>, Option<u32>));
+
+/// Cached `(primary_plane_id, left_in_fence_prop, right_in_fence_prop)` probed once for zero-copy dma-buf flips.
+static IN_FENCE_CACHE: Mutex<Option<InFenceCacheEntry>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModifierCacheKey {
+    plane: u32,
+    split_plane: Option<u32>,
+    modifier: u64,
+}
+
+#[derive(Debug)]
+enum ModifierCheck {
+    /// Linear modifier or previously accepted by cached `ATOMIC_TEST_ONLY`.
+    Allowed,
+    /// First time this non-linear modifier passed `ATOMIC_TEST_ONLY` across the active plane(s); log once.
+    NewlyAccepted,
+    /// Previously rejected by cached `ATOMIC_TEST_ONLY` (already logged).
+    CachedRejected,
+    /// First time this non-linear modifier failed `ATOMIC_TEST_ONLY` (cached now); log once.
+    NewlyRejected(std::io::Error),
+    /// Transient `EBUSY` (not cached so the next import can retry).
+    Busy(std::io::Error),
+}
+
+/// Per-modifier `DRM_MODE_ATOMIC_TEST_ONLY` pass/fail cache keyed by active plane configuration (including dual-SSPP
+/// split planes `L` and `R`). Non-linear modifiers (e.g. Qualcomm UBWC `0x0500_0000_0000_0001`) are validated once
+/// before any commit so unsupported modifiers fail cleanly back to linear (`0x0`) without ever producing a black frame.
+#[derive(Default)]
+struct ModifierTestCache {
+    entries: Vec<(ModifierCacheKey, bool)>,
+}
+
+impl ModifierTestCache {
+    const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    fn key(target: kms::AtomicTarget, modifier: u64) -> ModifierCacheKey {
+        ModifierCacheKey { plane: target.plane, split_plane: target.split_plane.map(|(rp, _)| rp), modifier }
+    }
+
+    fn cached(&self, target: kms::AtomicTarget, modifier: u64) -> Option<bool> {
+        if modifier == kms::DRM_FORMAT_MOD_LINEAR {
+            return Some(true);
+        }
+        let key = Self::key(target, modifier);
+        self.entries.iter().find(|(k, _)| *k == key).map(|(_, ok)| *ok)
+    }
+
+    fn validate_with<F>(&mut self, target: kms::AtomicTarget, modifier: u64, probe: F) -> ModifierCheck
+    where
+        F: FnOnce() -> std::io::Result<()>,
+    {
+        if modifier == kms::DRM_FORMAT_MOD_LINEAR {
+            return ModifierCheck::Allowed;
+        }
+        let key = Self::key(target, modifier);
+        if let Some((_, accepted)) = self.entries.iter().find(|(k, _)| *k == key) {
+            return if *accepted { ModifierCheck::Allowed } else { ModifierCheck::CachedRejected };
+        }
+        match probe() {
+            Ok(()) => {
+                self.entries.push((key, true));
+                ModifierCheck::NewlyAccepted
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => ModifierCheck::Busy(e),
+            Err(e) => {
+                self.entries.push((key, false));
+                ModifierCheck::NewlyRejected(e)
+            }
+        }
+    }
+}
+
+static MODIFIER_TEST_CACHE: Mutex<ModifierTestCache> = Mutex::new(ModifierTestCache::new());
+
+fn plane_desc(target: kms::AtomicTarget) -> String {
+    match target.split_plane {
+        Some((rp, _)) => format!("split planes L={}+R={}", target.plane, rp),
+        None => format!("plane {}", target.plane),
+    }
+}
+
+fn resolve_in_fence_props(raw: RawFd, target: kms::AtomicTarget) -> (Option<u32>, Option<u32>) {
+    let mut cache = IN_FENCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((plane, props)) = *cache {
+        if plane == target.plane {
+            return props;
+        }
+    }
+    let left = kms::plane_in_fence_prop(raw, target.plane);
+    let right = target.split_plane.and_then(|(rp, _)| kms::plane_in_fence_prop(raw, rp));
+    let fmt_prop = |p: Option<(u32, &'static str)>| match p {
+        Some((id, name)) => format!("{name}={id}"),
+        None => "none".to_string(),
+    };
+    if let Some((rp, _)) = target.split_plane {
+        logi!(
+            "display: scanout acquire fence props: L={} ({}), R={} ({})",
+            target.plane,
+            fmt_prop(left),
+            rp,
+            fmt_prop(right)
+        );
+    } else {
+        logi!("display: scanout acquire fence prop: plane {} ({})", target.plane, fmt_prop(left));
+    }
+    let props = (left.map(|(id, _)| id), right.map(|(id, _)| id));
+    *cache = Some((target.plane, props));
+    props
+}
+
+/// True when the DRM backend is open, active, and supports atomic flips (for zero-copy DMA-BUF scanout).
+pub fn drm_atomic_ready() -> bool {
+    let Some(d) = DISPLAY.get() else { return false };
+    let Some(m) = d.drm.as_ref() else { return false };
+    let drm = lock_drm(m);
+    !drm.closed && drm.present == Present::Atomic && drm.atomic.is_some()
+}
+
+pub(crate) fn test_hdr_buffer(fb: u32) -> u32 {
+    let Some(m) = DISPLAY.get().and_then(|d| d.drm.as_ref()) else { return 0 };
+    let drm = lock_drm(m);
+    let (Some(target), Some(output)) = (drm.atomic, drm.hdr) else { return 0 };
+    if drm.closed || drm.present != Present::Atomic {
+        return 0;
+    }
+    kms::hdr::check(drm.fd.as_raw_fd(), target, fb, output)
+}
+
+pub(crate) fn hdr_caps() -> u32 {
+    let Some(m) = DISPLAY.get().and_then(|d| d.drm.as_ref()) else { return 0 };
+    let drm = lock_drm(m);
+    drm.hdr.filter(|_| !drm.closed && drm.present == Present::Atomic).map_or(0, |state| state.caps)
+}
+
+/// Imports a DMA-BUF fd as a DRM framebuffer on the active DRM device (`PRIME_FD_TO_HANDLE` + `ADDFB2`).
+/// For non-linear modifiers (e.g. Qualcomm UBWC `0x0500_0000_0000_0001`) under atomic KMS, validates the framebuffer
+/// with `DRM_MODE_ATOMIC_TEST_ONLY` across the active plane(s) (both `L` and `R` when dual-SSPP split is enabled),
+/// caching pass/fail per modifier and logging once.
+#[allow(clippy::too_many_arguments)]
+pub fn import_dma_buf(
+    dmabuf_fd: RawFd,
+    width: u32,
+    height: u32,
+    stride: u32,
+    offset: u32,
+    fourcc: u32,
+    modifier: u64,
+) -> std::io::Result<ImportedFb> {
+    let d = DISPLAY.get().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotConnected, "display not init"))?;
+    let m =
+        d.drm.as_ref().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Unsupported, "DRM backend inactive"))?;
+    let drm = lock_drm(m);
+    if drm.closed {
+        return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "DRM closed"));
+    }
+    let raw = drm.fd.as_raw_fd();
+    // AB30 has its own gralloc/KMS preflight. Its modifier result cannot be
+    // reused for AB24 or poison a working SDR import on the same planes.
+    let atomic_target = (drm.present == Present::Atomic && fourcc != kms::hdr::AB30).then_some(drm.atomic).flatten();
+    if modifier != kms::DRM_FORMAT_MOD_LINEAR {
+        if let Some(target) = atomic_target {
+            let cache = MODIFIER_TEST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.cached(target, modifier) == Some(false) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!("DRM modifier {modifier:#018x} rejected by cached KMS ATOMIC_TEST_ONLY"),
+                ));
+            }
+        }
+    }
+    let fb = kms::import_framebuffer(raw, dmabuf_fd, width, height, stride, offset, fourcc, modifier)?;
+    if modifier != kms::DRM_FORMAT_MOD_LINEAR {
+        if let Some(target) = atomic_target {
+            let check = {
+                let mut cache = MODIFIER_TEST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                cache.validate_with(target, modifier, || kms::test_atomic_flip_io(raw, target, fb.fb_id))
+            };
+            match check {
+                ModifierCheck::Allowed => {}
+                ModifierCheck::NewlyAccepted => {
+                    logi!(
+                        "display: KMS ATOMIC_TEST_ONLY accepted modifier {:#018x} on {}",
+                        modifier,
+                        plane_desc(target)
+                    );
+                }
+                ModifierCheck::CachedRejected => {
+                    kms::destroy_framebuffer(raw, fb.fb_id, fb.handle);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        format!("DRM modifier {modifier:#018x} rejected by cached KMS ATOMIC_TEST_ONLY"),
+                    ));
+                }
+                ModifierCheck::NewlyRejected(e) => {
+                    kms::destroy_framebuffer(raw, fb.fb_id, fb.handle);
+                    loge!(
+                        "display: KMS ATOMIC_TEST_ONLY rejected modifier {:#018x} on {} ({}): falling back to linear",
+                        modifier,
+                        plane_desc(target),
+                        e
+                    );
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        format!("DRM modifier {modifier:#018x} rejected by KMS ATOMIC_TEST_ONLY: {e}"),
+                    ));
+                }
+                ModifierCheck::Busy(e) => {
+                    kms::destroy_framebuffer(raw, fb.fb_id, fb.handle);
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(fb)
+}
+
+/// Removes an imported DMA-BUF framebuffer and closes its GEM handle.
+pub fn destroy_dma_buf(fb: ImportedFb) {
+    let Some(d) = DISPLAY.get() else { return };
+    let Some(m) = d.drm.as_ref() else { return };
+    let drm = lock_drm(m);
+    if drm.closed {
+        return;
+    }
+    kms::destroy_framebuffer(drm.fd.as_raw_fd(), fb.fb_id, fb.handle);
+}
+
+/// Flips an imported DMA-BUF framebuffer onto the active DRM atomic plane(s) with an optional acquire `IN_FENCE_FD`,
+/// returning the commit's out-fence `sync_file` when provided by KMS. Never touches pixel memory on the CPU.
+pub fn flip_dma_buf(fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>> {
+    let d = DISPLAY.get().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotConnected, "display not init"))?;
+    let m =
+        d.drm.as_ref().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Unsupported, "DRM backend inactive"))?;
+    let mut drm = lock_drm(m);
+    if drm.closed {
+        return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "DRM closed"));
+    }
+    if drm.present != Present::Atomic {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "DRM atomic flip inactive"));
+    }
+    let Some(target) = drm.atomic else {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "missing atomic target"));
+    };
+    let raw = drm.fd.as_raw_fd();
+    let in_fence_props = resolve_in_fence_props(raw, target);
+    let out = kms::atomic_flip_in_fence(raw, target, fb_id, in_fence_fd, in_fence_props, &mut drm.hdr, transfer)?;
+    crate::input::frame_shown();
+    Ok(out)
+}
+
+/// Zeroes a KMS dumb buffer to solid black (`0x00`, BGRX/XRGB) in parallel strips across worker threads so lock/blank
+/// transitions never perform single-threaded full-frame CPU pixel writes.
+fn clear_dumb_buf_parallel(buf: &DrmBuf) {
+    let total = buf.len as usize;
+    if buf.map.is_null() || total == 0 {
+        return;
+    }
+    let threads = 4usize.min((total / 65_536).max(1));
+    if threads <= 1 {
+        // SAFETY: `buf.map` covers `total` writable bytes of the active dumb buffer mapping.
+        unsafe { std::ptr::write_bytes(buf.map, 0, total) };
+        return;
+    }
+    let base = buf.map as usize;
+    let chunk = (total / threads) & !63usize;
+    std::thread::scope(|s| {
+        for i in 0..threads {
+            let start = i * chunk;
+            let len = if i + 1 == threads { total - start } else { chunk };
+            if len == 0 {
+                continue;
+            }
+            s.spawn(move || {
+                // SAFETY: disjoint `[start..start + len)` slice within `buf.map[..total]`.
+                unsafe { std::ptr::write_bytes((base + start) as *mut u8, 0, len) };
+            });
+        }
+    });
+}
+
+/// Clears an inactive KMS dumb buffer to solid black and flips both atomic plane(s) to it cleanly, retrying once after
+/// waiting (bounded 25 ms via `poll`) on `wait_fence` if KMS returns `EBUSY` while a previous scanout flip is still
+/// latching. Used on display-off (`IDPW(false)`) and scanout teardown so neither lock nor unlock flashes a stale frame.
+pub fn blank_dumb_fb(wait_fence: Option<RawFd>) -> Option<OwnedFd> {
+    let d = DISPLAY.get()?;
+    let m = d.drm.as_ref()?;
+    let (raw, target, fb) = {
+        let mut drm = lock_drm(m);
+        if drm.closed || drm.present != Present::Atomic {
+            return None;
+        }
+        let target = drm.atomic?;
+        if drm.bufs.is_empty() {
+            return None;
+        }
+        let idx = if drm.bufs.len() > 1 { (drm.chain.front + 1) % drm.bufs.len() } else { 0 };
+        clear_dumb_buf_parallel(&drm.bufs[idx]);
+        drm.chain.front = idx;
+        drm.damage_epoch = drm.damage_epoch.wrapping_add(1);
+        let fb = drm.bufs[idx].fb;
+        let raw = drm.fd.as_raw_fd();
+        match kms::atomic_flip_in_fence(raw, target, fb, None, (None, None), &mut drm.hdr, 0) {
+            Ok(out) => return out,
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => (raw, target, fb),
+            Err(_) => return None,
+        }
+    };
+    // Previous commit was still latching; wait briefly (up to 25 ms) for its out-fence without polling, then retry once.
+    if let Some(fence_fd) = wait_fence {
+        if fence_fd >= 0 {
+            let mut pfd = libc::pollfd { fd: fence_fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: valid pollfd on an open sync_file fd.
+            unsafe { libc::poll(&mut pfd, 1, 25) };
+        }
+    }
+    let mut drm = lock_drm(m);
+    if drm.closed || drm.present != Present::Atomic {
+        return None;
+    }
+    kms::atomic_flip_in_fence(raw, target, fb, None, (None, None), &mut drm.hdr, 0).ok().flatten()
+}
+
+/// Restores the DRM plane(s) back to a clean solid-black dumb framebuffer so imported DMA-BUF framebuffers can be
+/// removed cleanly when a scanout connection closes or the session stops. Returns the replacing commit's out-fence, if
+/// any.
+pub fn restore_dumb_fb() -> Option<OwnedFd> {
+    blank_dumb_fb(None)
+}
+
+/// Whether a `sync_file` fence has signaled with success status (`SYNC_FILE_INFO`).
+pub fn fence_completed(fd: RawFd) -> bool {
+    kms::fence_completed(fd)
+}
+
 /// drm: a frame of the guest's, written by `write(view, rect)` straight into the panel's next buffer (B,G,R,X 8-bit,
 /// `view` of the guest frame's size; `rect`: what to copy, `damage` and what that buffer missed) and put on the panel.
 /// Some(whether the copy went); None: not the DRM back end, or a frame that needs fitting, so the caller supplies
@@ -4619,7 +5714,7 @@ impl DrmCopyStages {
 /// One damage tile's side, in source pixels: 64 x 64 (16 KiB of B,G,R,X). A cursor or a clock covers a tile or two;
 /// at the 1440 x 3120 panel that is 23 x 49 = 1127 hashes (9 KiB), at the 720 x 1560 upscale source 12 x 25 = 300
 /// (2.4 KiB). A larger tile would copy 4x more per small change; a smaller one would produce more rectangles before
-/// the 8-rectangle cap folds them into the whole frame.
+/// the 8-rectangle cap starts coalescing neighbours.
 const DAMAGE_TILE: u32 = 64;
 
 /// Active-motion gap threshold (40 ms = >=25 Hz animation/scroll bursts) and consecutive frames to bypass tile
@@ -4712,22 +5807,21 @@ impl DamageTrack {
     /// Updates active-motion bypass after a valid tile diff: when at least half of the frame changed during an active
     /// burst (`gap_us < MOTION_GAP_US`), bypass tile hashing for the next [`MOTION_BYPASS_FRAMES`] frames so 120 Hz
     /// animations avoid double-reading the scanout; otherwise stay in tile-diff mode for idle skipping / partial copy.
-    fn note_diff(&mut self, gap_us: i64, damage: &DamageSet) {
+    fn note_diff(&mut self, gap_us: i64, changed_area: u64) {
         let total = u64::from(self.w) * u64::from(self.h);
         if total == 0 || gap_us >= MOTION_GAP_US {
             self.motion_bypass = 0;
             return;
         }
-        let changed: u64 = damage.rects().iter().map(|&(_, _, w, h)| u64::from(w) * u64::from(h)).sum();
-        if changed.saturating_mul(2) >= total {
+        if changed_area.saturating_mul(2) >= total {
             self.motion_bypass = MOTION_BYPASS_FRAMES;
         } else {
             self.motion_bypass = 0;
         }
     }
 
-    /// The tiles that differ from the baseline, as rectangles (empty: the frame is unchanged and can be skipped).
-    fn diff(&self) -> DamageSet {
+    /// Copy rectangles and the area of the changed tiles, before rectangle merging adds unchanged pixels.
+    fn diff(&self) -> (DamageSet, u64) {
         changed_tiles(&self.baseline, &self.scratch, self.tiles_x, self.tiles_y, DAMAGE_TILE, self.w, self.h)
     }
 
@@ -4960,6 +6054,7 @@ fn drm_copy_main() {
         }
         let full = DamageSet::full(output_w, output_h);
         let mut candidate = full;
+        let mut motion_sample = None;
         let mut hashed = false;
         let trackable =
             job.size == (d.frame.width, d.frame.height) && u64::from(job.stride) >= u64::from(job.size.0) * 4;
@@ -4977,8 +6072,9 @@ fn drm_copy_main() {
                     &mut track.scratch,
                 );
                 if same_geometry && track.valid && hashed {
-                    candidate = track.diff();
-                    track.note_diff(gap_us, &candidate);
+                    let (rects, changed_area) = track.diff();
+                    candidate = rects;
+                    motion_sample = Some((gap_us, changed_area));
                 }
             }
         } else {
@@ -4992,6 +6088,9 @@ fn drm_copy_main() {
             let drm = lock_drm(m);
             (drm.damage_epoch, track.damage_at_epoch(drm.damage_epoch, candidate, full))
         };
+        if let Some((gap_us, changed_area)) = motion_sample.filter(|_| track.epoch == epoch) {
+            track.note_diff(gap_us, changed_area);
+        }
         if damage.is_empty() {
             // Nothing on the panel changes: no copy, no KMS commit, no dma-buf framebuffer made. The guest's flush is
             // still answered, and the flush is still counted (with no bytes copied).
@@ -5372,6 +6471,7 @@ pub fn close() {
         c.drop_helper();
     }
     done.answer();
+    *IN_FENCE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if let Some(drm) = d.drm.as_ref() {
         let pending_job = d.drm_job.lock().unwrap_or_else(|e| e.into_inner()).close();
         d.drm_job_posted.notify_all();
@@ -5396,6 +6496,17 @@ pub fn close() {
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
             }
+            if drm.hdr.is_some_and(|s| s.active != 0) {
+                if let (Some(target), Some(buf)) = (drm.atomic, drm.bufs.first()) {
+                    let fb = buf.fb;
+                    clear_dumb_buf_parallel(buf);
+                    if let Err(e) =
+                        kms::atomic_flip_in_fence(drm.fd.as_raw_fd(), target, fb, None, (None, None), &mut drm.hdr, 0)
+                    {
+                        loge!("display: KMS HDR restore failed before DROP_MASTER: {e}");
+                    }
+                }
+            }
             if let Some(vrr) = drm.panel_vrr.as_mut() {
                 vrr.restore();
             }
@@ -5408,3 +6519,204 @@ pub fn close() {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod scanout_kms_tests {
+    use super::kms::{self, AtomicFenceKind, AtomicTarget};
+
+    #[test]
+    fn in_fence_flip_arrays_single_and_split_planes() {
+        let single = AtomicTarget {
+            plane: 31,
+            fb_prop: 10,
+            split_plane: None,
+            fence: AtomicFenceKind::CrtcOutFence { crtc: 41, prop: 99 },
+        };
+        // Without acquire fence: only FB_ID and OUT_FENCE_PTR.
+        let a0 = kms::build_in_fence_flip_arrays(single, 77, None, (Some(55), None), 0x1234);
+        assert_eq!(a0.count_objs, 2);
+        assert_eq!(&a0.objs[..2], &[31, 41]);
+        assert_eq!(&a0.count_props[..2], &[1, 1]);
+        assert_eq!(&a0.props[..2], &[10, 99]);
+        assert_eq!(&a0.values[..2], &[77, 0x1234]);
+
+        // With acquire fence fd=12: FB_ID + IN_FENCE_FD on plane 31, OUT_FENCE_PTR on CRTC 41.
+        let a1 = kms::build_in_fence_flip_arrays(single, 77, Some(12), (Some(55), None), 0x1234);
+        assert_eq!(a1.count_objs, 2);
+        assert_eq!(&a1.objs[..2], &[31, 41]);
+        assert_eq!(&a1.count_props[..2], &[2, 1]);
+        assert_eq!(&a1.props[..3], &[10, 55, 99]);
+        assert_eq!(&a1.values[..3], &[77, 12, 0x1234]);
+
+        // Dual-SSPP split planes with Qualcomm output_fence and acquire fence on both planes.
+        let split = AtomicTarget {
+            plane: 31,
+            fb_prop: 10,
+            split_plane: Some((32, 20)),
+            fence: AtomicFenceKind::CrtcSdeOutputFence { crtc: 41, prop: 88 },
+        };
+        let a2 = kms::build_in_fence_flip_arrays(split, 91, Some(15), (Some(55), Some(66)), 0x5678);
+        assert_eq!(a2.count_objs, 3);
+        assert_eq!(&a2.objs[..3], &[31, 32, 41]);
+        assert_eq!(&a2.count_props[..3], &[2, 2, 1]);
+        assert_eq!(&a2.props[..5], &[10, 55, 20, 66, 88]);
+        assert_eq!(&a2.values[..5], &[91, 15, 91, 15, 0x5678]);
+    }
+
+    #[test]
+    fn find_in_fence_prop_prefers_qcom_input_fence_and_falls_back_to_standard() {
+        let both =
+            vec![(10, 0, "FB_ID".to_string()), (67, 0, "input_fence".to_string()), (42, 0, "IN_FENCE_FD".to_string())];
+        assert_eq!(kms::find_in_fence_prop(&both), Some((67, "input_fence")));
+
+        let qcom_only = vec![(10, 0, "FB_ID".to_string()), (67, 0, "input_fence".to_string())];
+        assert_eq!(kms::find_in_fence_prop(&qcom_only), Some((67, "input_fence")));
+
+        let std_only = vec![(10, 0, "FB_ID".to_string()), (42, 0, "IN_FENCE_FD".to_string())];
+        assert_eq!(kms::find_in_fence_prop(&std_only), Some((42, "IN_FENCE_FD")));
+
+        let none = vec![(10, 0, "FB_ID".to_string()), (11, 0, "CRTC_ID".to_string())];
+        assert_eq!(kms::find_in_fence_prop(&none), None);
+    }
+
+    #[test]
+    fn clear_dumb_buf_parallel_zeroes_small_and_large_buffers_completely() {
+        let mut small = vec![0xA5u8; 4096];
+        let small_buf = super::DrmBuf { fb: 1, map: small.as_mut_ptr(), handle: 1, len: small.len() as u64 };
+        super::clear_dumb_buf_parallel(&small_buf);
+        assert!(small.iter().all(|&b| b == 0));
+
+        // Unaligned large buffer spanning 4 parallel strips (1 MiB + 137 tail bytes).
+        let mut large = vec![0x5Au8; 1024 * 1024 + 137];
+        let large_buf = super::DrmBuf { fb: 2, map: large.as_mut_ptr(), handle: 2, len: large.len() as u64 };
+        super::clear_dumb_buf_parallel(&large_buf);
+        assert!(large.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_only_flip_arrays_cover_single_and_split_planes() {
+        let single = AtomicTarget {
+            plane: 31,
+            fb_prop: 10,
+            split_plane: None,
+            fence: AtomicFenceKind::CrtcOutFence { crtc: 41, prop: 99 },
+        };
+        let (count, objs, counts, props, vals) = kms::build_test_only_flip_arrays(single, 77);
+        assert_eq!(count, 1);
+        assert_eq!(objs[0], 31);
+        assert_eq!(counts[0], 1);
+        assert_eq!(props[0], 10);
+        assert_eq!(vals[0], 77);
+
+        let split = AtomicTarget {
+            plane: 31,
+            fb_prop: 10,
+            split_plane: Some((32, 20)),
+            fence: AtomicFenceKind::CrtcSdeOutputFence { crtc: 41, prop: 88 },
+        };
+        let (count, objs, counts, props, vals) = kms::build_test_only_flip_arrays(split, 91);
+        assert_eq!(count, 2);
+        assert_eq!(objs, [31, 32]);
+        assert_eq!(counts, [1, 1]);
+        assert_eq!(props, [10, 20]);
+        assert_eq!(vals, [91, 91]);
+    }
+
+    #[test]
+    fn modifier_test_only_cache_accepts_rejects_and_skips_linear() {
+        const UBWC: u64 = 0x0500_0000_0000_0001;
+        const BAD_MOD: u64 = 0x0500_0000_0000_0002;
+        const BUSY_MOD: u64 = 0x0500_0000_0000_0003;
+
+        let split = AtomicTarget {
+            plane: 31,
+            fb_prop: 10,
+            split_plane: Some((32, 20)),
+            fence: AtomicFenceKind::CrtcSdeOutputFence { crtc: 41, prop: 88 },
+        };
+        let single = AtomicTarget { split_plane: None, ..split };
+        let mut cache = super::ModifierTestCache::new();
+        let mut probes = 0usize;
+
+        // Linear modifier (0) never runs TEST_ONLY.
+        assert!(matches!(
+            cache.validate_with(split, kms::DRM_FORMAT_MOD_LINEAR, || {
+                probes += 1;
+                Ok(())
+            }),
+            super::ModifierCheck::Allowed
+        ));
+        assert_eq!(probes, 0);
+        assert_eq!(cache.cached(split, kms::DRM_FORMAT_MOD_LINEAR), Some(true));
+
+        // First UBWC buffer runs TEST_ONLY once and caches acceptance.
+        assert!(matches!(
+            cache.validate_with(split, UBWC, || {
+                probes += 1;
+                Ok(())
+            }),
+            super::ModifierCheck::NewlyAccepted
+        ));
+        assert_eq!(probes, 1);
+        assert_eq!(cache.cached(split, UBWC), Some(true));
+
+        // Subsequent UBWC buffers hit cache without repeating TEST_ONLY.
+        assert!(matches!(
+            cache.validate_with(split, UBWC, || {
+                probes += 1;
+                Ok(())
+            }),
+            super::ModifierCheck::Allowed
+        ));
+        assert_eq!(probes, 1);
+
+        // Rejected modifier caches failure so subsequent imports fast-fail without calling TEST_ONLY again.
+        assert!(matches!(
+            cache.validate_with(split, BAD_MOD, || {
+                probes += 1;
+                Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+            }),
+            super::ModifierCheck::NewlyRejected(_)
+        ));
+        assert_eq!(probes, 2);
+        assert_eq!(cache.cached(split, BAD_MOD), Some(false));
+        assert!(matches!(
+            cache.validate_with(split, BAD_MOD, || {
+                probes += 1;
+                Ok(())
+            }),
+            super::ModifierCheck::CachedRejected
+        ));
+        assert_eq!(probes, 2);
+
+        // Transient EBUSY must NOT poison the cache.
+        assert!(matches!(
+            cache.validate_with(split, BUSY_MOD, || {
+                probes += 1;
+                Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+            }),
+            super::ModifierCheck::Busy(_)
+        ));
+        assert_eq!(cache.cached(split, BUSY_MOD), None);
+        assert!(matches!(
+            cache.validate_with(split, BUSY_MOD, || {
+                probes += 1;
+                Ok(())
+            }),
+            super::ModifierCheck::NewlyAccepted
+        ));
+        assert_eq!(probes, 4);
+
+        // Distinct plane layout (single vs dual-SSPP split) caches independently.
+        assert_eq!(cache.cached(single, UBWC), None);
+        assert!(matches!(
+            cache.validate_with(single, UBWC, || {
+                probes += 1;
+                Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
+            }),
+            super::ModifierCheck::NewlyRejected(_)
+        ));
+        assert_eq!(cache.cached(single, UBWC), Some(false));
+        assert_eq!(cache.cached(split, UBWC), Some(true));
+    }
+}

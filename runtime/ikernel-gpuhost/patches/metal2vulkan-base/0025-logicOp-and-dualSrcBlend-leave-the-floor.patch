@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sat, 12 Dec 2026 09:19:56 +0700
+Subject: [PATCH] logicOp and dualSrcBlend leave the floor
+
+Adapted from tiann/iDroid 4bab87218827e9e350e56895a2470362c061c0e1
+gpu/patches/metal2vulkan/0025-logicOp-and-dualSrcBlend-leave-the-floor.patch
+---
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index d8f8104903e559c4553e7a4a0408f69291e7036d..9b6d75889ab49cb101949a8756a7ca01c9c489e2 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -805,11 +805,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // whose `strictLines` is set (lavapipe, NVIDIA's driver). Vulkan 1.4 requires it of every
+     // device.
+     feature!(line_rasterization.bresenham_lines => BresenhamLines),
+-    // A render pipeline's logic operation (private render state), the device's own `logicOp`. A
+-    // device without it would compute the operation in the fragment function, which needs
+-    // fragment interlock or raster-order attachment access, neither in the floor. Every floor
+-    // driver reports it.
+-    feature!(core.logic_op => LogicOp),
+     // An indexed draw's 32-bit indices past `2^24 - 1`, which Metal draws. Vulkan 1.4 and
+     // Roadmap 2022 require it of every device.
+     feature!(core.full_draw_index_uint32 => FullDrawIndexUint32),
+@@ -840,10 +835,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // without it a device draws only points of size 1.0. Vulkan 1.4 and Roadmap 2022 require it
+     // of every device.
+     feature!(core.large_points),
+-    // A fragment function's second output for a colour attachment (`[[color(0), index(1)]]`)
+-    // blends with its first, as Metal's dual-source blending does. A device without it is below
+-    // the floor.
+-    feature!(core.dual_src_blend => DualSrcBlend),
+     // A fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, runs once
+     // per covered sample, as Metal runs it. Vulkan 1.4 and Roadmap 2022 require it of every device.
+     feature!(core.sample_rate_shading => SampleRateShading),
+@@ -1160,6 +1151,19 @@ pub(crate) const INDIRECT_COMMAND_FEATURES: &[Feature] = &[
+     feature!(maintenance5.maintenance5),
+ ];
+
++/// The feature device creation enables where the device reports it, for a render pipeline's logic
++/// operation (private render state), the device's own `logicOp`. On a device without it the
++/// translator takes `Copy` and `NoOp`, which need no operation, and refuses a pipeline of any
++/// other operation (`pipeline::private_state`). No answer chooses a second form.
++pub(crate) const LOGIC_OPS: &[Feature] = &[feature!(core.logic_op => LogicOp)];
++
++/// The feature device creation enables where the device reports it, for a fragment function's
++/// second output for a colour attachment (`[[color(0), index(1)]]`) blended with its first, as
++/// Metal's dual-source blending does. On a device without it the translator refuses a pipeline
++/// whose blend reads the second source, and lowers in the fragment function the extended-range
++/// blends that would take it. No answer chooses a second form.
++pub(crate) const DUAL_SOURCE_BLENDS: &[Feature] = &[feature!(core.dual_src_blend => DualSrcBlend)];
++
+ /// Every table of features device creation enables, each where its own rule says: the floor's,
+ /// the portability subset's, and the optional ones. [`shader_enables`] reads the translator's
+ /// names from all of them, so a feature creation enables reaches the translator wherever the
+@@ -1169,6 +1173,8 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
+     PORTABILITY,
+     PORTABILITY_STATED,
+     OPTIONAL,
++    LOGIC_OPS,
++    DUAL_SOURCE_BLENDS,
+     ATTACHMENT_READS,
+     RASTER_ORDER,
+     STEP_RATES,
+@@ -1950,6 +1956,8 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         return Err(BelowFloor { missing });
+     };
+     for feature in (OPTIONAL.iter().chain(PORTABILITY_STATED))
++        .chain(LOGIC_OPS)
++        .chain(DUAL_SOURCE_BLENDS)
+         .chain(STEP_RATES)
+         .chain(MIN_LOD_CLAMPS)
+         .chain(FILL_MODES)
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index c48a63922bee7bbea715f8d80cf80b6517e3e7bf..ca74320015aca1b5ac709f0c689fc3ca24cdf4fb 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -8,13 +8,14 @@ use crate::floor::{
+     choose, decide, flag_names, limits, vulkan_name, BelowFloor, DriverBug, Features,
+     IndirectCommandLimits, MemoryTypes, Missing, Queried, ALPHA_TO_ONE, ATTACHMENT_READS,
+     ATTACHMENT_READ_EXTENSIONS, BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE,
+-    BORDER_SWIZZLE_EXTENSIONS, CALIBRATED_TIMESTAMP_EXTENSIONS, DEVICE_EXTENSIONS,
+-    EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS,
+-    LINEAR_ATTACHMENTS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, OPTIONAL, OPTIONAL_EXTENSIONS,
+-    OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY,
+-    PORTABILITY_STATED, PRIVATE_MEMORY, QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY,
+-    STEP_RATES, TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS, UNIFIED_LAYOUTS,
+-    UNIFIED_LAYOUT_EXTENSIONS, VERSION,
++    BORDER_SWIZZLE_EXTENSIONS, CALIBRATED_TIMESTAMP_EXTENSIONS, CLIP_DISTANCES, DEVICE_EXTENSIONS,
++    DUAL_SOURCE_BLENDS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS,
++    INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS, LOGIC_OPS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS,
++    MULTI_VIEWPORTS, OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS,
++    PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY,
++    QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY, STEP_RATES, TESS_POINT_SIZES,
++    TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS, UNIFIED_LAYOUTS,
++    UNIFIED_LAYOUT_EXTENSIONS, VERSION, VERTEX_STORES, VIEWPORT_INDEX,
+ };
+ use ash::vk;
+ use std::collections::BTreeSet;
+@@ -533,7 +534,7 @@ fn each_missing_feature_is_named() {
+     const V13: &str = "VkPhysicalDeviceVulkan13Features";
+     const CORE: &str = "VkPhysicalDeviceFeatures";
+     type Clear = fn(&mut Features);
+-    let cases: [(Clear, Missing); 60] = [
++    let cases: [(Clear, Missing); 58] = [
+         (
+             |f| f.vulkan12.buffer_device_address = vk::FALSE,
+             feature(V12, "bufferDeviceAddress"),
+@@ -694,10 +695,6 @@ fn each_missing_feature_is_named() {
+             |f| f.core.tessellation_shader = vk::FALSE,
+             feature(CORE, "tessellationShader"),
+         ),
+-        (
+-            |f| f.core.dual_src_blend = vk::FALSE,
+-            feature(CORE, "dualSrcBlend"),
+-        ),
+         (
+             |f| f.core.sample_rate_shading = vk::FALSE,
+             feature(CORE, "sampleRateShading"),
+@@ -762,7 +759,6 @@ fn each_missing_feature_is_named() {
+             |f| f.core.shader_image_gather_extended = vk::FALSE,
+             feature(CORE, "shaderImageGatherExtended"),
+         ),
+-        (|f| f.core.logic_op = vk::FALSE, feature(CORE, "logicOp")),
+         (
+             |f| f.core.full_draw_index_uint32 = vk::FALSE,
+             feature(CORE, "fullDrawIndexUint32"),
+@@ -811,6 +807,29 @@ fn each_missing_feature_is_named() {
+     }
+ }
+
++/// A Mali-G720- or Immortalis-G925-shaped device (lacking `logicOp` and `dualSrcBlend`) is above
++/// the floor, with both left off: the translator refuses only the pipelines that need them.
++#[test]
++fn a_device_without_logic_operations_or_dual_source_blends_is_above_the_floor() {
++    use metal2vulkan::device::VkFeature;
++    let mut device = at_the_floor();
++    device.features.core.logic_op = vk::FALSE;
++    device.features.core.dual_src_blend = vk::FALSE;
++    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert_eq!(capabilities.features.core.logic_op, vk::FALSE);
++    assert_eq!(capabilities.features.core.dual_src_blend, vk::FALSE);
++    let enabled = crate::floor::shader_enables(&capabilities);
++    assert!(!enabled.features.contains(&VkFeature::LogicOp));
++    assert!(!enabled.features.contains(&VkFeature::DualSrcBlend));
++    // Reported, each is enabled.
++    let capabilities = decide(&at_the_floor()).unwrap_or_else(|below| panic!("{below}"));
++    assert_eq!(capabilities.features.core.logic_op, vk::TRUE);
++    assert_eq!(capabilities.features.core.dual_src_blend, vk::TRUE);
++    let enabled = crate::floor::shader_enables(&capabilities);
++    assert!(enabled.features.contains(&VkFeature::LogicOp));
++    assert!(enabled.features.contains(&VkFeature::DualSrcBlend));
++}
++
+ #[test]
+ fn native_nulls_need_no_occupancy_descriptor() {
+     let mut device = at_the_floor();
+@@ -2500,6 +2519,14 @@ fn the_readme_states_the_floor() {
+             ["Extended-dynamic-state feature", "Structure", "Used for"],
+             EXTENDED_DYNAMIC_STATE,
+         ),
++        (
++            ["Logic-operation feature", "Structure", "Used for"],
++            LOGIC_OPS,
++        ),
++        (
++            ["Dual-source feature", "Structure", "Used for"],
++            DUAL_SOURCE_BLENDS,
++        ),
+         (
+             ["Mesh-stage feature", "Structure", "Used for"],
+             crate::floor::MESH_STAGES,

@@ -1,0 +1,2914 @@
+# OneiOS rt patch 0068: the fast lane, a second VkQueue for the short work (DeviceOptions::fast_lane, off by default).
+#
+# zm162/zm164 (metal-q5/q6, the 0066/0067 rows): the Camera's preview, about 300 submissions of 0.25 ms a 10 s, waits
+# 300-550 ms behind each photograph's work on the process's one VkQueue; the long work cannot move (403 of 1383 ms
+# plain), the short work can. Nothing is held for it (rt 0063-0065's bound deadlocked cameracaptured): a submission
+# that may not go fast goes to the first lane at once, as before.
+#
+# A submission goes to the fast lane's queue (FastLane::Queue: the family's last queue of up to three, Turnip's with
+# TU_DARWIN_FAST_QUEUE=1; FastLane::Shared, for tests: the device's one queue again) where its Metal queue's command
+# buffers are known to run under 1 ms (4 ms summed), it is whole command buffers of one part with no event, fence,
+# heap block, placed resource, presentation or Managed copy, no submission of its Metal queue is in flight on the
+# first lane, and it reads nothing a first-lane submission in flight wrote and writes nothing one read or wrote
+# (crate::lane::Uses), keyed by where the bytes lie (an image by its handle, a buffer and a texture in place over one
+# by block and bytes): two textures over one surface's bytes meet, two readers of one camera frame do not. The copies
+# of a texture over a buffer in an image of its own that lead and end its segments go inside its submission. The
+# uploads that lead a first-lane submission go ahead of it alone on the fast lane where free, so what they made is not
+# in the long submission.
+#
+# Completion: one sequence of progress values; a first-lane submission signals its value on the first timeline, a fast
+# one on a second timeline (Done::fast). Each first-lane submission after a fast one not known complete waits for it
+# on the GPU's side (the cross), so the first timeline's value still says every submission up to it completed. The
+# completion thread retires a fast submission as the fast timeline reaches it, ahead of first-lane work in flight;
+# Done::completed stays the ordered prefix (crate::lane::prefix), Done::wait and Core::wait_progress wait on the
+# timelines a value needs (crate::lane::targets), and a second fence-waiter thread serves the fast timeline.
+# A fast submission waits for the last bind of an import over several dma-bufs.
+#
+# Metrics::lane_sent (16 words): the real placements: fast and their expected runs, kept by memory / by their queue /
+# by their uploads, not plain and why, the crosses and what their vkQueueSubmit2 calls took, the retirements made
+# ahead, the uploads sent ahead. Off where Shared memory is not host-coherent and with in_flight_bound or
+# queue_yield_run. Tests: crate::lane's units (routing, uses by bytes, targets, prefix) and tests/fast_lane.rs on
+# lavapipe (FastLane::Shared, the first lane's signals kept by the test): the retirement ahead and the prefix, a wait
+# over both timelines, nothing held, the aliased textures over one buffer, the cross, the uploads ahead.
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index 59dc41875..df7cd9432 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -100,6 +100,12 @@ pub(crate) struct DeviceCopy {
+ }
+ 
+ impl DeviceCopy {
++    /// OneiOS (rt patch 0068): the block it lies in, whole, as the lanes key it
++    /// (`crate::lane::Key`).
++    pub(crate) fn lane_span(&self) -> Span {
++        self.block.lane_span()
++    }
++
+     /// The `VkBuffer` commands reach the copy's byte `offset` through, and that byte's offset in
+     /// it ([`Memory::range`]).
+     pub(crate) fn range(&self, offset: u64) -> (vk::Buffer, u64) {
+@@ -132,6 +138,12 @@ impl BufferInner {
+         u64::from(self.id) | 2 << 32
+     }
+ 
++    /// OneiOS (rt patch 0068): whether the consumer placed it in a heap or a surface, whose
++    /// resources alias (`crate::lane`).
++    pub(crate) fn lane_placed(&self) -> bool {
++        self.heap.is_some() || self.place.is_some()
++    }
++
+     /// Whether the consumer named it a surface's import ([`Buffer::surface_import`], rt 0054).
+     pub(crate) fn surface_import(&self) -> bool {
+         self.surface_import.load(std::sync::atomic::Ordering::Relaxed)
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index fe550f97c..cf725ab48 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1020,8 +1020,10 @@ impl CommandBuffer {
+     ) -> Result<(), Error> {
+         self.building(|building| {
+             let command = building.command(Reach::Commands)?;
+-            // What a test records may write anything the host reads.
++            // What a test records may write anything the host reads, and any buffer it keeps
++            // (rt 0068, for the lanes).
+             building.wrote_host();
++            building.last().overs.opaque();
+             f(&building.device.core().device, command);
+             for buffer in buffers {
+                 building.keep(buffer);
+@@ -1949,10 +1951,16 @@ impl Building {
+     ) {
+         match self.copies_over() {
+             true => self.last().overs.after(reached, unbound),
+-            false => self.last().overs.untracked(),
++            false => self.last().overs.untracked(unbound),
+         }
+     }
+ 
++    /// OneiOS (rt patch 0068): a command reaches memory through an address outside its
++    /// resources, to read or to write (`crate::over::Overs::reach_wild`).
++    pub(crate) fn overs_reach_unbound(&mut self) {
++        self.last().overs.reach_wild();
++    }
++
+     /// Keeps `state` until the command buffer retires, and lends it for a binding slot.
+     ///
+     /// # Safety
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index bcee485f9..097d69bdd 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -52,11 +52,31 @@ pub(crate) struct Done {
+     /// [`DeviceOptions::fence_waiter`](crate::DeviceOptions::fence_waiter)).
+     fence_changed: Condvar,
+     /// Each batch signals its value when it completes.
++    ///
++    /// OneiOS (rt patch 0068): each batch of the first lane; with the fast lane a value
++    /// reached still says every batch up to it completed, the fast ones among them
++    /// (`crate::lane`).
+     pub(crate) progress: vk::Semaphore,
++    /// OneiOS (rt patch 0068): each batch of the fast lane signals its value here, a value of
++    /// the same sequence (`crate::lane`). Never signalled without
++    /// [`DeviceOptions::fast_lane`](crate::DeviceOptions::fast_lane).
++    pub(crate) fast: vk::Semaphore,
++    /// OneiOS (rt patch 0068): the fast values above [`completed`](Done::completed), ascending
++    /// (`crate::lane::targets`). The submit thread adds one under the work lock as it gives the
++    /// value, before any thread can wait for it; the completion thread takes them out.
++    lanes: Mutex<VecDeque<u64>>,
++    /// OneiOS (rt patch 0068): the highest value the completion thread saw the fast timeline
++    /// reach.
++    fast_completed: AtomicU64,
+     /// The host signals it to wake the completion thread from a GPU wait.
+     wake: vk::Semaphore,
+     /// The highest progress value the completion thread has seen reached, or, at a loss, that
+     /// the lost device's idle wait covered.
++    ///
++    /// OneiOS (rt patch 0068): with the fast lane, the highest value every batch up to which
++    /// completed (`crate::lane::prefix`): a fast batch that completed ahead of first-lane work
++    /// retires at once, and this stays behind that work, so what frees memory by it frees
++    /// nothing early.
+     completed: AtomicU64,
+     /// OneiOS (rt patch 0065): the highest progress value a wait of the fence-waiter thread saw
+     /// reached; 0 without that thread ([`Done::reached`]).
+@@ -87,8 +107,8 @@ struct DoneState {
+     /// semaphore through it ([`fence`]).
+     fenced: bool,
+     /// The fence-waiter thread waits on [`Done::fence_changed`] for work in flight it has not seen
+-    /// reached.
+-    fence_idle: bool,
++    /// reached: the first lane's, and the fast lane's (rt 0068).
++    fence_idle: [bool; 2],
+     /// The fence-waiter thread is to end: the completion thread ended.
+     fence_stop: bool,
+     /// For the device tests: the values the completion thread's last GPU wait waits for, in its
+@@ -106,8 +126,8 @@ enum Waiting {
+     /// On the host, for a change of the state.
+     Host,
+     /// On the GPU; `progress` where it waits for the progress semaphore too, so that more work in
+-    /// flight needs no wake.
+-    Gpu { progress: bool },
++    /// flight needs no wake; `fast` the same of the fast lane's semaphore (rt 0068).
++    Gpu { progress: bool, fast: bool },
+ }
+ 
+ struct Retiree {
+@@ -121,6 +141,10 @@ struct Retiree {
+     last: u64,
+     /// In flight at a loss ([`Retiree::lost`]): nothing of it is read.
+     lost: bool,
++    /// OneiOS (rt patch 0068): its value is a fast one, reached on the fast timeline.
++    fast: bool,
++    /// OneiOS (rt patch 0068): it retires ahead of first-lane work in flight before it.
++    ahead: bool,
+     item: Item,
+ }
+ 
+@@ -129,6 +153,8 @@ struct Retiree {
+ pub(crate) struct Sent {
+     pub(crate) value: u64,
+     pub(crate) held: bool,
++    /// OneiOS (rt patch 0068): it went to the fast lane.
++    pub(crate) fast: bool,
+ }
+ 
+ enum Item {
+@@ -152,18 +178,34 @@ impl Done {
+     /// Err: [`Error::Vulkan`] (`VK_ERROR_DEVICE_LOST`) where the device is lost first.
+     ///
+     /// [`Work::flush`]: crate::submit::Work::flush
++    ///
++    /// OneiOS (rt patch 0068): and every batch before it, on either lane: one wait for each
++    /// timeline that has to move ([`Done::targets`]), the fast one first.
+     pub(crate) fn wait(&self, core: &Core, value: u64) -> Result<(), Error> {
++        let (first, fast) = self.targets(value);
++        for (semaphore, value) in [(self.fast, fast), (self.progress, first)] {
++            if value != 0 {
++                self.wait_on(core, semaphore, value)?;
++            }
++        }
++        Ok(())
++    }
++
++    /// Waits until `semaphore`, one of the two timelines, reaches `value`.
++    ///
++    /// Err: as [`wait`](Self::wait).
++    fn wait_on(&self, core: &Core, semaphore: vk::Semaphore, value: u64) -> Result<(), Error> {
+         let lost = Error::Vulkan {
+             call: "vkWaitSemaphores",
+             result: vk::Result::ERROR_DEVICE_LOST,
+         };
+-        let semaphores = [self.progress];
++        let semaphores = [semaphore];
+         let values = [value];
+         let wait = vk::SemaphoreWaitInfo::default()
+             .semaphores(&semaphores)
+             .values(&values);
+         loop {
+-            // SAFETY: the progress semaphore is the device's, live while the core is.
++            // SAFETY: the semaphore is the device's, live while the core is.
+             match unsafe {
+                 core.device
+                     .wait_semaphores(&wait, LOSS_POLL.as_nanos() as u64)
+@@ -182,6 +224,46 @@ impl Done {
+         }
+     }
+ 
++    /// OneiOS (rt patch 0068): what a host waits for to know every batch up to `value`
++    /// completed: the first timeline's value and the fast one's, 0 for one that need not move
++    /// (`crate::lane::targets`).
++    pub(crate) fn targets(&self, value: u64) -> (u64, u64) {
++        let lanes = lock(&self.lanes);
++        crate::lane::targets(&lanes, self.completed(), value)
++    }
++
++    /// OneiOS (rt patch 0068): the submit thread gives `value` to a fast batch, under the work
++    /// lock, before the value is anywhere a thread could wait for it.
++    pub(crate) fn fast_sent(&self, value: u64) {
++        lock(&self.lanes).push_back(value);
++    }
++
++    /// OneiOS (rt patch 0068): whether `value` is a fast batch's not yet under the completed
++    /// prefix.
++    fn is_fast(&self, value: u64) -> bool {
++        lock(&self.lanes).binary_search(&value).is_ok()
++    }
++
++    /// OneiOS (rt patch 0068): the highest value the completion thread saw the fast timeline
++    /// reach: every fast batch up to it completed, whatever the first lane has in flight.
++    pub(crate) fn fast_completed(&self) -> u64 {
++        self.fast_completed.load(Ordering::SeqCst)
++    }
++
++    /// OneiOS (rt patch 0068): the timelines reached `first` and `fast` (0: nothing new): the
++    /// completed prefix after them (`crate::lane::prefix`), stored before the submit thread's
++    /// mark is read (`Work::completed`).
++    fn advance(&self, first: u64, fast: u64) -> u64 {
++        let fast = self
++            .fast_completed
++            .fetch_max(fast, Ordering::SeqCst)
++            .max(fast);
++        let mut lanes = lock(&self.lanes);
++        let through = crate::lane::prefix(&mut lanes, self.completed(), first, fast);
++        self.completed.fetch_max(through, Ordering::SeqCst);
++        through
++    }
++
+     /// Makes the two semaphores.
+     ///
+     /// # Safety
+@@ -193,6 +275,13 @@ impl Done {
+             // SAFETY: the semaphore is unused.
+             unsafe { device.destroy_semaphore(progress, None) };
+         })?;
++        let fast = event::timeline(device).inspect_err(|_| {
++            // SAFETY: the semaphores are unused.
++            unsafe {
++                device.destroy_semaphore(progress, None);
++                device.destroy_semaphore(wake, None);
++            }
++        })?;
+         Ok(Done {
+             state: Mutex::new(DoneState {
+                 flight: VecDeque::new(),
+@@ -204,7 +293,7 @@ impl Done {
+                 stop: false,
+                 lost: false,
+                 fenced: false,
+-                fence_idle: false,
++                fence_idle: [false; 2],
+                 fence_stop: false,
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 waits_for: Vec::new(),
+@@ -212,6 +301,9 @@ impl Done {
+             changed: Condvar::new(),
+             fence_changed: Condvar::new(),
+             progress,
++            fast,
++            lanes: Mutex::new(VecDeque::new()),
++            fast_completed: AtomicU64::new(0),
+             wake,
+             completed: AtomicU64::new(0),
+             reached: AtomicU64::new(0),
+@@ -230,6 +322,7 @@ impl Done {
+         // SAFETY: the caller's contract.
+         unsafe {
+             device.destroy_semaphore(self.progress, None);
++            device.destroy_semaphore(self.fast, None);
+             device.destroy_semaphore(self.wake, None);
+         }
+     }
+@@ -333,7 +426,7 @@ impl Done {
+                 lock(&self.step)
+             ),
+             Waiting::Host => "on the host, for a change of the completion side's state".to_owned(),
+-            Waiting::Gpu { progress } => format!(
++            Waiting::Gpu { progress, .. } => format!(
+                 "on the GPU, for any of the values {:?} ({} the progress semaphore's first, then \
+                  the watched events', the wake semaphore's last), the wake semaphore's counter {}",
+                 state.waits_for,
+@@ -358,16 +451,18 @@ impl Done {
+     }
+ 
+     /// Wakes the completion thread where it waits. With `flight_only` (the change is only more
+-    /// work in flight), a thread that already waits for the progress semaphore is left to wait.
++    /// work in flight, on a lane whose semaphore the thread's wait on the GPU covers), a thread
++    /// that waits on the GPU is left to wait.
+     fn wake(&self, state: &mut DoneState, device: &ash::Device, flight_only: bool) {
+-        // rt 0054: more in flight, a loss or a stop is the fence-waiter thread's to see too.
+-        if state.fence_idle {
+-            state.fence_idle = false;
+-            self.fence_changed.notify_one();
++        // rt 0054: more in flight, a loss or a stop is the fence-waiter thread's to see too
++        // (rt 0068: each lane's).
++        if state.fence_idle != [false; 2] {
++            state.fence_idle = [false; 2];
++            self.fence_changed.notify_all();
+         }
+         match state.waiting {
+             Waiting::Not => return,
+-            Waiting::Gpu { progress: true } if flight_only => return,
++            Waiting::Gpu { .. } if flight_only => return,
+             Waiting::Host => self.changed.notify_one(),
+             Waiting::Gpu { .. } => {
+                 state.woken += 1;
+@@ -395,16 +490,25 @@ impl Done {
+         finished: Vec<Finished>,
+         watch: Vec<Arc<EventInner>>,
+     ) {
+-        let Sent { value, held } = sent;
++        let Sent { value, held, fast } = sent;
+         let (held, last) = (held.then_some(value), value);
+         let mut state = self.lock();
+-        let flight_only = watch.is_empty();
++        // OneiOS (rt patch 0068): more in flight on a lane whose timeline the thread does not
++        // wait for wakes it.
++        let waited = match (state.waiting, fast) {
++            (Waiting::Gpu { progress, .. }, false) => progress,
++            (Waiting::Gpu { fast, .. }, true) => fast,
++            _ => false,
++        };
++        let flight_only = watch.is_empty() && waited;
+         for upload in uploads {
+             state.flight.push_back(Retiree {
+                 value,
+                 held,
+                 last,
+                 lost: false,
++                fast,
++                ahead: false,
+                 item: Item::Upload(upload),
+             });
+         }
+@@ -414,6 +518,8 @@ impl Done {
+                 held,
+                 last,
+                 lost: false,
++                fast,
++                ahead: false,
+                 item: Item::CopyIn(copy_in),
+             });
+         }
+@@ -433,6 +539,8 @@ impl Done {
+                     held,
+                     last,
+                     lost: false,
++                    fast,
++                    ahead: false,
+                     item: Item::Command {
+                         cb,
+                         gpu,
+@@ -468,6 +576,9 @@ impl Done {
+                 held: None,
+                 last: value,
+                 lost: false,
++                // Behind its queue's last submission, on whichever lane that went.
++                fast: value != 0 && self.is_fast(value),
++                ahead: false,
+                 item: Item::Command {
+                     cb,
+                     gpu,
+@@ -661,23 +772,42 @@ pub(crate) fn reached_by_wait(
+ /// [`DeviceOptions::fence_waiter`](crate::DeviceOptions::fence_waiter) (rt 0054), beside the
+ /// fence-waiter thread it starts, and ends once it ends; without one that starts, as before.
+ pub(crate) fn run(core: Arc<Core>) {
+-    let fence = (core.fence_waiter)
+-        .then(|| {
+-            let waiter = Arc::clone(&core);
+-            crate::device::start("m2v-fence", &core.counters, move || fence(waiter)).ok()
+-        })
+-        .flatten();
+-    if fence.is_some() {
++    let start = |name: &'static str, fast: bool| {
++        let waiter = Arc::clone(&core);
++        crate::device::start(name, &core.counters, move || fence(waiter, fast)).ok()
++    };
++    let mut fences = Vec::new();
++    if core.fence_waiter {
++        fences.extend(start("m2v-fence", false));
++        // OneiOS (rt patch 0068): and one for the fast lane's timeline. Without both the
++        // completion thread waits on the semaphores itself, as without the option.
++        if core.fast_lane && !fences.is_empty() {
++            match start("m2v-fence-fast", true) {
++                Some(fast) => fences.push(fast),
++                None => stop_fences(&core, std::mem::take(&mut fences)),
++            }
++        }
++    }
++    if !fences.is_empty() {
+         core.done.lock().fenced = true;
+         core.done.fenced.store(true, Ordering::Relaxed);
+     }
+     rounds(Arc::clone(&core));
+-    if let Some(handle) = fence {
+-        let mut state = core.done.lock();
+-        state.fence_stop = true;
+-        state.fence_idle = false;
+-        drop(state);
+-        core.done.fence_changed.notify_all();
++    stop_fences(&core, fences);
++}
++
++/// Ends the fence-waiter threads `fences` and joins them. A stop is for good: the completion
++/// thread calls it as it ends, or before it starts where the second thread did not.
++fn stop_fences(core: &Core, fences: Vec<std::thread::JoinHandle<()>>) {
++    if fences.is_empty() {
++        return;
++    }
++    let mut state = core.done.lock();
++    state.fence_stop = true;
++    state.fence_idle = [false; 2];
++    drop(state);
++    core.done.fence_changed.notify_all();
++    for handle in fences {
+         let _ = handle.join();
+     }
+ }
+@@ -688,18 +818,30 @@ pub(crate) fn run(core: Arc<Core>) {
+ /// wakes the completion thread as each is reached; with nothing such in flight, a loss, or the
+ /// completion thread ended, it waits on [`Done::fence_changed`]. It gates nothing itself: the
+ /// completion thread's round confirms each value by its own host wait, as without it.
+-fn fence(core: Arc<Core>) {
++///
++/// OneiOS (rt patch 0068): one thread for each lane's timeline, `fast` the fast lane's, which
++/// looks at the fast batches in flight alone and the first at the others.
++fn fence(core: Arc<Core>, fast: bool) {
+     let done = &core.done;
+     let device = &core.device;
++    let lane = usize::from(fast);
+     // The highest value its wait saw reached.
+     let mut seen = 0;
+     let mut state = done.lock();
+     while !state.fence_stop {
++        // What the completed prefix covers retires with no wait: a value there may be one its
++        // own timeline never signals (a fast one's, of a command buffer ended behind it).
++        let seen_now = seen.max(done.completed());
+         let target = (!state.lost)
+-            .then(|| (state.flight.iter()).map(|retiree| retiree.value).find(|&v| v > seen))
++            .then(|| {
++                (state.flight.iter())
++                    .filter(|retiree| retiree.fast == fast)
++                    .map(|retiree| retiree.value)
++                    .find(|&v| v > seen_now)
++            })
+             .flatten();
+         let Some(value) = target else {
+-            state.fence_idle = true;
++            state.fence_idle[lane] = true;
+             state = done
+                 .fence_changed
+                 .wait(state)
+@@ -707,7 +849,10 @@ fn fence(core: Arc<Core>) {
+             continue;
+         };
+         drop(state);
+-        let semaphores = [done.progress];
++        let semaphores = [match fast {
++            true => done.fast,
++            false => done.progress,
++        }];
+         let values = [value];
+         let wait = vk::SemaphoreWaitInfo::default()
+             .semaphores(&semaphores)
+@@ -715,8 +860,9 @@ fn fence(core: Arc<Core>) {
+         // SAFETY: the progress semaphore is the device's, live while the core is.
+         let result = unsafe { device.wait_semaphores(&wait, nanos(LOSS_POLL)) };
+         // OneiOS (rt patch 0065): the submit thread's bound counts by this value; told with no
+-        // lock of the completion side held.
+-        if result.is_ok() {
++        // lock of the completion side held. The first lane's alone: its value says every batch
++        // up to it completed, a fast one's does not.
++        if result.is_ok() && !fast {
+             done.reached.fetch_max(value, Ordering::SeqCst);
+             core.work.reached(value);
+         }
+@@ -732,7 +878,7 @@ fn fence(core: Arc<Core>) {
+             Err(_) => {
+                 done.wake(&mut state, device, false);
+                 if !state.lost && !state.fence_stop {
+-                    state.fence_idle = true;
++                    state.fence_idle[lane] = true;
+                     state = done
+                         .fence_changed
+                         .wait(state)
+@@ -763,8 +909,9 @@ fn rounds(core: Arc<Core>) {
+     // its scheduling to its GPU start may lie (`Metrics::scheduled_to_gpu_start_behind_nanos`).
+     let mut spans = Spans::new();
+     // A value the counter read and the host wait then reported not reached: the next wait is for
+-    // it, so the thread sleeps until the wait agrees rather than reading the counter again.
+-    let mut behind: Option<u64> = None;
++    // it, so the thread sleeps until the wait agrees rather than reading the counter again. One
++    // for each lane's timeline (rt 0068).
++    let mut behind: [Option<u64>; 2] = [None; 2];
+     let mut state = done.lock();
+     loop {
+         let mut retire = std::mem::take(&mut state.ended);
+@@ -774,6 +921,9 @@ fn rounds(core: Arc<Core>) {
+         // The host time the thread saw this round's completions, which no GPU time of theirs
+         // passes (`Calibration::place`).
+         let mut seen_at = None;
++        // OneiOS (rt patch 0068): the fast retirees this round retires ahead of first-lane work
++        // in flight.
++        let mut retired_ahead = 0u64;
+         if state.lost {
+             // The signals pending never come: the host waits for them end first.
+             for event in state.watched.drain(..) {
+@@ -792,30 +942,52 @@ fn rounds(core: Arc<Core>) {
+                 done.enter("the lost device's idle wait (vkDeviceWaitIdle)".to_owned());
+                 core.wait_idle();
+                 state = done.lock();
+-                done.completed.fetch_max(last, Ordering::SeqCst);
++                // Both lanes' (rt 0068): the idle wait covered every queue.
++                done.advance(last, last);
+                 let idle = state
+                     .flight
+                     .partition_point(|retiree| retiree.value <= last);
+                 retire.extend(state.flight.drain(..idle).map(Retiree::lost));
+             }
+         } else {
+-            if let (Some(front), Some(back)) = (state.flight.front(), state.flight.back()) {
+-                // A retirement tells the guest its command buffer completed and lets it read
+-                // what the GPU wrote, which Vulkan orders after the signal only through a host
+-                // wait on it ("signal operations happening before host operations that wait on
+-                // them"); the counter read states no such order. So nothing retires until a wait
+-                // on its value, with a timeout of 0, says it is reached. With one value pending,
+-                // that wait is the one call; with more, the counter read finds the highest value
+-                // reached and the wait confirms it.
+-                let (front, back) = (front.value, back.value);
++            // OneiOS (rt patch 0068): what the completed prefix covers retires with no look at
++            // a timeline: a command buffer ended behind a fast batch that completed since has
++            // that batch's value, which the first timeline may never signal.
++            let covered = done.completed();
++            while (state.flight.front()).is_some_and(|retiree| retiree.value <= covered) {
++                retire.extend(state.flight.pop_front());
++            }
++            // The lowest and the highest value in flight on each lane.
++            let ends = |fast: bool| {
++                let mut values = (state.flight.iter())
++                    .filter(|retiree| retiree.fast == fast)
++                    .map(|retiree| retiree.value);
++                let front = values.next()?;
++                Some((front, values.last().unwrap_or(front)))
++            };
++            let lanes = [(ends(false), done.progress), (ends(true), done.fast)];
++            // A retirement tells the guest its command buffer completed and lets it read
++            // what the GPU wrote, which Vulkan orders after the signal only through a host
++            // wait on it ("signal operations happening before host operations that wait on
++            // them"); the counter read states no such order. So nothing retires until a wait
++            // on its value, with a timeout of 0, says it is reached. With one value pending,
++            // that wait is the one call; with more, the counter read finds the highest value
++            // reached and the wait confirms it. Each lane's timeline is read so (rt 0068).
++            let mut reached = [0; 2];
++            let mut looked = false;
++            for (lane, &(ends, semaphore)) in lanes.iter().enumerate() {
++                let Some((front, back)) = ends else {
++                    continue;
++                };
++                looked = true;
+                 let seen = match front == back {
+-                    true => reached_by_wait(device, done.progress, front)
++                    true => reached_by_wait(device, semaphore, front)
+                         .map(|by| Seen::Reached(if by { front } else { 0 })),
+-                    // SAFETY: the progress semaphore is the device's.
+-                    false => unsafe { device.get_semaphore_counter_value(done.progress) }
++                    // SAFETY: the semaphore is the device's.
++                    false => unsafe { device.get_semaphore_counter_value(semaphore) }
+                         .map_err(DeviceLoss::of("vkGetSemaphoreCounterValue"))
+                         .and_then(|read| match read >= front {
+-                            true => reached_by_wait(device, done.progress, read).map(|by| {
++                            true => reached_by_wait(device, semaphore, read).map(|by| {
+                                 if by {
+                                     Seen::Reached(read)
+                                 } else {
+@@ -826,30 +998,49 @@ fn rounds(core: Arc<Core>) {
+                         }),
+                 };
+                 match seen {
+-                    Ok(Seen::Reached(reached)) => {
++                    Ok(Seen::Reached(value)) => {
+                         seen_at = Some(times::host_time());
+-                        behind = None;
+-                        // Before the submit thread's mark is read (`Work::completed`).
+-                        done.completed.fetch_max(reached, Ordering::SeqCst);
+-                        while state
+-                            .flight
+-                            .front()
+-                            .is_some_and(|retiree| retiree.value <= reached)
+-                        {
+-                            retire.extend(state.flight.pop_front());
+-                        }
++                        behind[lane] = None;
++                        reached[lane] = value;
+                     }
+                     Ok(Seen::Behind(read)) => {
+-                        // Nothing retires this round: the thread waits for the value again.
+-                        behind = Some(read);
++                        // Nothing of the lane retires this round: the thread waits for the
++                        // value again.
++                        behind[lane] = Some(read);
+                         core.counters.count(Metric::WaitsBehindCounter);
+                     }
+                     Err(loss) => {
+                         state.lost = true;
+                         newly_lost = Some(loss);
++                        break;
+                     }
+                 }
+             }
++            if looked && newly_lost.is_none() {
++                // Before the submit thread's mark is read (`Work::completed`).
++                let through = done.advance(reached[0], reached[1]);
++                while (state.flight.front()).is_some_and(|retiree| retiree.value <= through) {
++                    retire.extend(state.flight.pop_front());
++                }
++                // A fast batch that completed ahead of first-lane work still in flight retires
++                // now, out of the values' order, so its handlers run and its queue is not seen
++                // in flight; the prefix stays behind that work.
++                let fast_done = done.fast_completed();
++                let ahead = |retiree: &Retiree| retiree.fast && retiree.value <= fast_done;
++                if state.flight.iter().any(ahead) {
++                    let mut left = VecDeque::with_capacity(state.flight.len());
++                    for mut retiree in state.flight.drain(..) {
++                        if ahead(&retiree) {
++                            retiree.ahead = true;
++                            retired_ahead += 1;
++                            retire.push(retiree);
++                        } else {
++                            left.push_back(retiree);
++                        }
++                    }
++                    state.flight = left;
++                }
++            }
+             let mut index = 0;
+             while index < state.watched.len() {
+                 let event = &state.watched[index];
+@@ -872,7 +1063,13 @@ fn rounds(core: Arc<Core>) {
+             drop(state);
+             // A round that fired events or found the device lost wakes held work whatever it
+             // reached (`Work::completed`).
+-            let reached = (newly_lost.is_none() && fire.is_empty()).then(|| done.completed());
++            // OneiOS (rt patch 0068): so does one that retired a fast batch ahead of the
++            // prefix, which the mark, a value of the prefix, does not tell of.
++            let reached = (newly_lost.is_none() && fire.is_empty() && retired_ahead == 0)
++                .then(|| done.completed());
++            if retired_ahead != 0 {
++                core.counters.lane_ahead(retired_ahead);
++            }
+             if let Some(loss) = newly_lost {
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 done.enter(format!("the loss's fault report and work.lose ({loss:?})"));
+@@ -941,7 +1138,9 @@ fn rounds(core: Arc<Core>) {
+                     }
+                 });
+                 let early = retiree.value < retiree.last;
+-                if !early {
++                // A fast batch retired ahead may come between a first-lane group's members
++                // (rt 0068): their runs wait for the group's last, as before.
++                if !early && !retiree.ahead {
+                     for (queue, run) in deferred.drain(..) {
+                         queue.ran(run);
+                     }
+@@ -1017,17 +1216,29 @@ fn rounds(core: Arc<Core>) {
+         }
+         let mut semaphores = Vec::new();
+         let mut values = Vec::new();
+-        let target = (state.flight.front()).map(|retiree| retiree.value.max(behind.unwrap_or(0)));
++        // The lowest value in flight on each lane (rt 0068): the first lane's, then the fast
++        // lane's.
++        let lowest = |fast: bool| {
++            (state.flight.iter())
++                .find(|retiree| retiree.fast == fast)
++                .map(|retiree| retiree.value.max(behind[usize::from(fast)].unwrap_or(0)))
++        };
++        let (target, fast_target) = (lowest(false), lowest(true));
++        let any = target.or(fast_target);
+         // rt 0054: while work is in flight and no event is watched, the fence-waiter thread waits
+         // for the progress semaphore and wakes this one at each value reached, and this one waits
+         // on the wake semaphore alone, a host wait. A watched event's signal may come in a batch
+         // ahead of its progress value, and a later batch may wait for a host value its listener
+         // sets: while one is watched, the wait is on all of them, as before.
+-        let fenced = state.fenced && target.is_some() && state.watched.is_empty();
++        let fenced = state.fenced && any.is_some() && state.watched.is_empty();
+         if let Some(value) = target.filter(|_| !fenced) {
+             semaphores.push(done.progress);
+             values.push(value);
+         }
++        if let Some(value) = fast_target.filter(|_| !fenced) {
++            semaphores.push(done.fast);
++            values.push(value);
++        }
+         for event in &state.watched {
+             if let Some(value) = event.next_pending() {
+                 semaphores.push(event.semaphore);
+@@ -1039,8 +1250,11 @@ fn rounds(core: Arc<Core>) {
+         if semaphores.len() > 1 {
+             core.counters.count(Metric::CompletionWaitsMany);
+         }
++        // More in flight on a lane needs no wake where the wait is on that lane's semaphore,
++        // or the fence-waiter threads wait for both.
+         state.waiting = Waiting::Gpu {
+-            progress: target.is_some(),
++            progress: target.is_some() || fenced,
++            fast: fast_target.is_some() || fenced,
+         };
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         state.waits_for.clone_from(&values);
+@@ -1052,7 +1266,7 @@ fn rounds(core: Arc<Core>) {
+         // Poll with LOSS_POLL while GPU work is in flight so Mesa's vk_common_WaitSemaphores
+         // reaches vk_device_check_status() and surfaces a KGSL reset as VK_ERROR_DEVICE_LOST
+         // even if the lost submission's timeline fence never signals.
+-        let timeout = match target.is_some() {
++        let timeout = match any.is_some() {
+             true => nanos(LOSS_POLL),
+             false => u64::MAX,
+         };
+@@ -1089,17 +1303,32 @@ fn nanos(duration: Duration) -> u64 {
+ impl Core {
+     /// Waits, up to `deadline`, for the batch of progress `value` and every one before it. True
+     /// once they completed, or the device is lost and runs nothing more; false at the deadline.
++    ///
++    /// OneiOS (rt patch 0068): on either lane: one wait for each timeline that has to move
++    /// ([`Done::targets`]), the fast one first.
+     pub(crate) fn wait_progress(&self, value: u64, deadline: Option<Instant>) -> bool {
+-        let semaphores = [self.done.progress];
+-        let values = [value];
+-        let wait = vk::SemaphoreWaitInfo::default()
+-            .semaphores(&semaphores)
+-            .values(&values);
+-        let nanos = deadline.map_or(u64::MAX, |deadline| {
+-            nanos(deadline.saturating_duration_since(Instant::now()))
+-        });
+-        // SAFETY: the progress semaphore is the device's.
+-        let result = unsafe { self.device.wait_semaphores(&wait, nanos) };
+-        result != Err(vk::Result::TIMEOUT)
++        let (first, fast) = self.done.targets(value);
++        for (semaphore, value) in [(self.done.fast, fast), (self.done.progress, first)] {
++            if value == 0 {
++                continue;
++            }
++            let semaphores = [semaphore];
++            let values = [value];
++            let wait = vk::SemaphoreWaitInfo::default()
++                .semaphores(&semaphores)
++                .values(&values);
++            let nanos = deadline.map_or(u64::MAX, |deadline| {
++                nanos(deadline.saturating_duration_since(Instant::now()))
++            });
++            // SAFETY: the semaphore is the device's.
++            let result = unsafe { self.device.wait_semaphores(&wait, nanos) };
++            match result {
++                Ok(()) => {}
++                Err(vk::Result::TIMEOUT) => return false,
++                // A loss: the device runs nothing more.
++                Err(_) => return true,
++            }
++        }
++        true
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 12c524cc3..e20d8d09e 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -870,6 +870,7 @@ struct Atomics {
+     sent_past_bound: AtomicU64,
+     lane_census: [AtomicU64; crate::lane::Census::WORDS],
+     lane_fast: [AtomicU64; crate::lane::Fast::WORDS],
++    lane_sent: [AtomicU64; crate::lane::Road::WORDS],
+     maker_wait_max_nanos: AtomicU64,
+     maker_memory_calls: AtomicU64,
+     maker_yields: AtomicU64,
+@@ -1697,6 +1698,36 @@ impl Counters {
+         }
+     }
+ 
++    /// OneiOS (rt patch 0068): a submission goes, with the fast lane; `words` is what it adds
++    /// to [`Metrics::lane_sent`] (`crate::lane::road_counts`).
++    pub(crate) fn lane_sent(&self, words: &[u64; crate::lane::Road::WORDS]) {
++        for (total, &word) in self.atomics.lane_sent.iter().zip(words) {
++            if word != 0 {
++                total.fetch_add(word, Relaxed);
++            }
++        }
++    }
++
++    /// OneiOS (rt patch 0068): a first-lane submission waited for the fast timeline, its
++    /// `vkQueueSubmit2` calls taking `nanos` ([`Metrics::lane_sent`]).
++    pub(crate) fn lane_cross(&self, nanos: u64) {
++        let sent = &self.atomics.lane_sent;
++        sent[crate::lane::Road::CROSS].fetch_add(1, Relaxed);
++        sent[crate::lane::Road::CROSS_NANOS].fetch_add(nanos, Relaxed);
++    }
++
++    /// OneiOS (rt patch 0068): `count` fast batches retired ahead of first-lane work in flight
++    /// ([`Metrics::lane_sent`]).
++    pub(crate) fn lane_ahead(&self, count: u64) {
++        self.atomics.lane_sent[crate::lane::Road::AHEAD].fetch_add(count, Relaxed);
++    }
++
++    /// OneiOS (rt patch 0068): the uploads that led a first-lane submission went ahead of it
++    /// alone on the fast lane ([`Metrics::lane_sent`]).
++    pub(crate) fn lane_led_ahead(&self) {
++        self.atomics.lane_sent[crate::lane::Road::LED_AHEAD].fetch_add(1, Relaxed);
++    }
++
+     /// A pass of the block-maker thread over the pool ([`Metrics::maker_passes`]).
+     pub(crate) fn maker_pass(&self) {
+         self.atomics.maker_passes.fetch_add(1, Relaxed);
+@@ -2279,6 +2310,7 @@ impl Counters {
+             sent_past_bound: a.sent_past_bound.load(Relaxed),
+             lane_census: (a.lane_census.each_ref()).map(|n| n.load(Relaxed)),
+             lane_fast: (a.lane_fast.each_ref()).map(|n| n.load(Relaxed)),
++            lane_sent: (a.lane_sent.each_ref()).map(|n| n.load(Relaxed)),
+             maker_wait_max_nanos: a.maker_wait_max_nanos.load(Relaxed),
+             maker_memory_calls: a.maker_memory_calls.load(Relaxed),
+             maker_yields: a.maker_yields.load(Relaxed),
+@@ -3103,6 +3135,21 @@ pub struct Metrics {
+     /// aliased placements; [11] the first-lane submissions that would wait for a fast one in
+     /// flight.
+     pub lane_fast: [u64; crate::lane::Fast::WORDS],
++    /// OneiOS (rt patch 0068): where the queues' submissions went with
++    /// [`DeviceOptions::fast_lane`](crate::DeviceOptions::fast_lane) (`crate::lane::route`);
++    /// all 0 without it. [0], [1] those sent to the fast lane and the sum of their expected
++    /// GPU runs in nanoseconds; [2] those of them that carried uploads; the short ones kept on
++    /// the first lane: [3] by memory a first-lane submission in flight uses, [4] by a
++    /// submission of their own queue in flight there, [5] by the uploads that led them;
++    /// [6] the short ones that need the first lane's order, and why: [7] an event, [8] a
++    /// Managed buffer's copies or a released texture's copy back, [9] a presentation or an
++    /// imported plane, [10] a fence, a heap's block, a placed resource or aliased placements,
++    /// [11] their shape (part of a command buffer, sent member by member, Shared memory to
++    /// flush, an address outside their resources); [12] the first-lane submissions that waited
++    /// for the fast timeline and [13] the nanoseconds their `vkQueueSubmit2` calls took;
++    /// [14] the fast batches retired ahead of first-lane work in flight; [15] the first-lane
++    /// submissions whose uploads went ahead of them alone on the fast lane.
++    pub lane_sent: [u64; crate::lane::Road::WORDS],
+     /// The longest of those waits, in nanoseconds of [`host_time`](crate::host_time); a maximum
+     /// since the device was made, so the difference of two reads does not apply to it.
+     pub maker_wait_max_nanos: u64,
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 825322a4f..515c50c1d 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -423,6 +423,8 @@ pub(crate) struct Core {
+     pub(crate) surface_copies_kept: bool,
+     /// [`DeviceOptions::fence_waiter`] (rt patch 0054).
+     pub(crate) fence_waiter: bool,
++    /// [`DeviceOptions::fast_lane`] (rt patch 0068): the device has the fast lane.
++    pub(crate) fast_lane: bool,
+     /// [`DeviceOptions::queue_yield_run`] (rt patch 0062).
+     pub(crate) queue_yield_run: Option<u64>,
+     /// [`DeviceOptions::in_flight_bound`] (rt patch 0063).
+@@ -474,6 +476,26 @@ const HALTED_LATE: u8 = 3;
+ pub(crate) struct Queues {
+     pub(crate) runtime: Arc<Mutex<vk::Queue>>,
+     present: Arc<Mutex<vk::Queue>>,
++    /// OneiOS (rt patch 0068): the fast lane's queue ([`DeviceOptions::fast_lane`]): a queue
++    /// of its own, or the runtime's queue and its lock again ([`FastLane::Shared`]); None
++    /// without the lane.
++    pub(crate) fast: Option<Arc<Mutex<vk::Queue>>>,
++}
++
++/// OneiOS (rt patch 0068): [`DeviceOptions::fast_lane`].
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum FastLane {
++    /// One lane: every submission goes to the device's one queue, as before the patch.
++    #[default]
++    Off,
++    /// The family's last queue is the fast lane's, where the family has two queues or more
++    /// (up to its third: a driver made for it reports the queue last, Turnip on Darwin with
++    /// `TU_DARWIN_FAST_QUEUE=1`). With one queue: off.
++    Queue,
++    /// Both lanes on the device's one queue, each with its own timeline: the lanes' order,
++    /// waits and retirement as with two queues, and no work runs ahead. For tests on a driver
++    /// with one queue.
++    Shared,
+ }
+ 
+ /// No Metal counterpart: what [`Device::new`] takes besides the physical device.
+@@ -674,6 +696,22 @@ pub struct DeviceOptions {
+     /// the preview 468 ms behind them). A host wait and the teardown still send a held group at
+     /// once. None, the default: every queue by its own room alone, as before the patch.
+     pub in_flight_bound: Option<u32>,
++    /// OneiOS (rt patch 0068): a second lane for the short work (`crate::lane`). A submission
++    /// goes to a second `VkQueue`, with a timeline of its own, where its Metal queue's command
++    /// buffers are known to run under 1 ms, it is whole command buffers with no event, fence,
++    /// heap block, presentation or Managed copy, no submission of its Metal queue is in flight
++    /// on the first lane, and it reads nothing a first-lane submission in flight writes and
++    /// writes nothing one reads or writes, by where the bytes lie. Nothing is held for it: any
++    /// other submission goes to the first lane at once, as before, and the first later one
++    /// there waits, on the GPU's side, for the fast lane's last value. A fast batch retires as
++    /// it completes, ahead of first-lane work in flight (OneiOS zm162, zm164: the Camera's
++    /// preview, 300 submissions of 0.25 ms a 10 s, waited 300-550 ms behind each photograph's
++    /// work on the process's one queue). Off where the device's Shared memory is not
++    /// host-coherent, and with [`in_flight_bound`](Self::in_flight_bound) or
++    /// [`queue_yield_run`](Self::queue_yield_run). [`FastLane::Off`], the default: one lane,
++    /// as before the patch.
++    /// [`Device::fast_lane`] says whether the lane was made.
++    pub fast_lane: FastLane,
+     /// For the device tests: what the block-maker thread does with the internals asked of it,
+     /// from its first work on.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -769,9 +807,18 @@ impl Device {
+         // SAFETY: as above.
+         let families = unsafe { vk_instance.get_physical_device_queue_family_properties(raw) };
+         // The family's second queue, where it has one, is for presenting.
+-        let count = families[family as usize].queue_count.min(2);
++        //
++        // OneiOS (rt patch 0068): with `FastLane::Queue` the family's last queue of up to three
++        // is the fast lane's, and presenting has the second only where there are three.
++        let queues = families[family as usize].queue_count;
++        let fast_queue =
++            (options.fast_lane == FastLane::Queue && queues >= 2).then(|| queues.min(3) - 1);
++        let count = match fast_queue {
++            Some(fast) => fast + 1,
++            None => queues.min(2),
++        };
+ 
+-        let priorities = [1.0_f32; 2];
++        let priorities = [1.0_f32; 3];
+         let queue_info = vk::DeviceQueueCreateInfo::default()
+             .queue_family_index(family)
+             .queue_priorities(&priorities[..count as usize]);
+@@ -972,12 +1019,24 @@ impl Device {
+ 
+         // SAFETY: the device was made with `count` queues of `family`.
+         let runtime = Arc::new(Mutex::new(unsafe { device.get_device_queue(family, 0) }));
+-        let present = if count == 2 {
++        let present = if count >= 2 && fast_queue != Some(1) {
+             // SAFETY: as above.
+             Arc::new(Mutex::new(unsafe { device.get_device_queue(family, 1) }))
+         } else {
+             Arc::clone(&runtime)
+         };
++        // OneiOS (rt patch 0068): the fast lane's queue, where the option and the device allow
++        // the lane.
++        let lanes_allowed = options.in_flight_bound.is_none() && options.queue_yield_run.is_none();
++        let fast = match (options.fast_lane, fast_queue) {
++            _ if !lanes_allowed => None,
++            // SAFETY: as above.
++            (FastLane::Queue, Some(index)) => Some(Arc::new(Mutex::new(unsafe {
++                device.get_device_queue(family, index)
++            }))),
++            (FastLane::Shared, _) => Some(Arc::clone(&runtime)),
++            _ => None,
++        };
+         let unified_memory = matches!(
+             properties.properties.device_type,
+             vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU
+@@ -1078,6 +1137,11 @@ impl Device {
+         );
+         let submit_calls = Arc::new(SubmitCalls::new(counters.clone()));
+         let live = instance.teardowns().live();
++        let coherence = crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom);
++        // OneiOS (rt patch 0068): no fast lane where Shared memory is flushed around a
++        // submission.
++        let fast = fast.filter(|_| coherence.is_none());
++        let fast_lane = fast.is_some();
+         let core = Arc::new(Core {
+             instance,
+             physical: raw,
+@@ -1085,9 +1149,13 @@ impl Device {
+             family,
+             extensions,
+             consumer_features,
+-            queues: Queues { runtime, present },
++            queues: Queues {
++                runtime,
++                present,
++                fast,
++            },
+             memory_types,
+-            coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
++            coherence,
+             device_local,
+             unified_memory,
+             counters,
+@@ -1157,6 +1225,7 @@ impl Device {
+             shared_heap_textures_refused: options.shared_heap_textures_refused,
+             surface_copies_kept: options.surface_copies_kept,
+             fence_waiter: options.fence_waiter,
++            fast_lane,
+             queue_yield_run: options.queue_yield_run,
+             in_flight_bound: options.in_flight_bound.map(|bound| bound.max(1)),
+             observer_threads_cap: options.observer_threads_cap,
+@@ -1220,6 +1289,12 @@ impl Device {
+         true
+     }
+ 
++    /// OneiOS (rt patch 0068): whether the device has the fast lane
++    /// ([`DeviceOptions::fast_lane`]): the option asked for it and the device allows it.
++    pub fn fast_lane(&self) -> bool {
++        self.shared.core.fast_lane
++    }
++
+     /// `hasUnifiedMemory`: true where Vulkan's device type is integrated or CPU, false for a
+     /// discrete or virtual GPU. On a discrete GPU, `Shared` memory is system memory the GPU reads
+     /// across its bus, as on a Mac with a discrete GPU.
+@@ -1999,6 +2074,11 @@ impl Core {
+         let _runtime = lock(&self.queues.runtime);
+         let _present = (!Arc::ptr_eq(&self.queues.runtime, &self.queues.present))
+             .then(|| lock(&self.queues.present));
++        let _fast = (self.queues.fast.as_ref())
++            .filter(|fast| {
++                !Arc::ptr_eq(fast, &self.queues.runtime) && !Arc::ptr_eq(fast, &self.queues.present)
++            })
++            .map(|fast| lock(fast));
+         // SAFETY: every queue is held. A lost device fails the wait, and then nothing is pending.
+         let _ = unsafe { self.device.device_wait_idle() };
+     }
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 325f27f42..4fa6e28e6 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1462,6 +1462,10 @@ impl ComputeCommandEncoder {
+             // memory outside its resources, or such an image is ahead of its buffer, and among
+             // the buffers it reaches only in the last two.
+             let unbound = interface.reads_unbound || interface.writes_unbound;
++            if unbound {
++                // OneiOS (rt patch 0068): the lanes take it to meet everything.
++                building.overs_reach_unbound();
++            }
+             let ahead = building.overs_ahead();
+             if building.copies_over() && (unbound || self.copied > 0 || ahead) {
+                 let reached = accesses.overs(interface, unbound || ahead, false);
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index 2ce31437b..2209f4f31 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -353,6 +353,16 @@ impl Sparse {
+         self.timeline.get().map(|&timeline| (timeline, value))
+     }
+ 
++    /// OneiOS (rt patch 0068): the timeline and the value of the last bind, which a fast-lane
++    /// submission waits for whichever submission took it as owed: the first lane's wait orders
++    /// nothing on the fast lane's queue. Called under the runtime queue's lock.
++    pub(crate) fn last_bind(&self) -> Option<(vk::Semaphore, u64)> {
++        let value = self.last.load(Relaxed);
++        (value != 0)
++            .then(|| self.timeline.get().map(|&timeline| (timeline, value)))
++            .flatten()
++    }
++
+     /// Waits on the host until the bind that signals `value` completed: before its buffer is
+     /// destroyed (`VUID-vkDestroyBuffer-buffer-00922`). At once where a submission waited for it
+     /// and retired, as each that used the buffer did; a lost device ends the wait.
+diff --git a/crates/metal2vulkan-runtime/src/lane.rs b/crates/metal2vulkan-runtime/src/lane.rs
+index 748afff62..da5355f17 100644
+--- a/crates/metal2vulkan-runtime/src/lane.rs
++++ b/crates/metal2vulkan-runtime/src/lane.rs
+@@ -25,7 +25,9 @@
+ //! whose bytes alias in a heap (`crate::alias`) are two objects here, and a submission that
+ //! uses a heap's block (`useHeap:`) is counted not plain.
+ 
+-use std::collections::HashMap;
++use crate::memory::BlockId;
++use crate::over::Span;
++use std::collections::{HashMap, VecDeque};
+ 
+ /// The expected GPU run of a command buffer, in nanoseconds, at or past which its queue is bulk.
+ pub(crate) const BULK_RUN: u64 = 1_000_000;
+@@ -312,10 +314,525 @@ impl Fasts {
+     }
+ }
+ 
++/// OneiOS (rt patch 0068): the fast lane, acted on. With
++/// [`DeviceOptions::fast_lane`](crate::DeviceOptions::fast_lane) the device has a second
++/// `VkQueue` and a second timeline (`crate::complete`), and a submission goes there ([`route`])
++/// where
++///
++/// - its queue is not bulk ([`bulk`]) and the expected runs of its command buffers, summed, stay
++///   within [`FAST_RUN`];
++/// - nothing of it needs the first lane's own order ([`Why`]): no event, fence, heap block,
++///   presentation, Managed copy, and it is whole command buffers of one part;
++/// - no submission of its Metal queue is in flight on the first lane (a queue's command buffers
++///   complete in their order);
++/// - none of the memory it reads was written, and none it writes was read or written, by a
++///   first-lane submission still in flight ([`Uses`]), the uploads that lead it included.
++///
++/// Nothing is held for it: a submission that may not go fast goes to the first lane at once, as
++/// before. The copies of a texture over a buffer in an image of its own (an IOSurface's) that
++/// lead and end its segments go with it, inside its submission. What orders the two lanes: the
++/// first later first-lane submission waits, on the GPU's side, for the fast timeline to reach
++/// the last fast value before it (a *cross*), so the first lane's timeline keeps meaning
++/// "everything up to this value completed".
++///
++/// The memory a submission uses is keyed by where its bytes lie, not by object: an image by its
++/// handle, a buffer (and a texture in place over one) by its block and bytes ([`Key`]), so two
++/// textures over one surface's bytes meet, and two readers of one camera frame do not.
++///
++/// The constant: the most expected GPU run, in nanoseconds, of a fast submission's command
++/// buffers summed, so the first lane's wait for the fast timeline stays short.
++pub(crate) const FAST_RUN: u64 = 4 * BULK_RUN;
++
++/// What makes a submission need the first lane, as bits ([`route`]).
++pub(crate) struct Why;
++
++impl Why {
++    /// It waits for or signals an event.
++    pub(crate) const EVENT: u8 = 1;
++    /// A Managed buffer's copies (a copy-in, a texture over a device copy), or the copy back of
++    /// a released texture's image.
++    pub(crate) const MANAGED: u8 = 2;
++    /// It presents, or uses an imported plane.
++    pub(crate) const PRESENT: u8 = 4;
++    /// A fence, a heap's block, a resource placed in a heap or a surface, aliased placements.
++    pub(crate) const ORDER: u8 = 8;
++    /// Its shape: part of a command buffer, a group sent member by member, Shared memory to
++    /// flush, a write through an address outside its resources, a failed recording.
++    pub(crate) const SHAPE: u8 = 16;
++}
++
++/// The memory a submission uses: an image, by its handle, or bytes of a block.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Key {
++    Image(u64),
++    Span(Span),
++}
++
++/// What a submission reads and writes ([`Uses`]).
++#[derive(Default)]
++pub(crate) struct Accesses {
++    items: Vec<(Key, bool)>,
++    /// It may write through an address outside its resources: it meets everything.
++    wild: bool,
++}
++
++impl Accesses {
++    pub(crate) fn clear(&mut self) {
++        self.items.clear();
++        self.wild = false;
++    }
++
++    pub(crate) fn read(&mut self, key: Key) {
++        self.items.push((key, false));
++    }
++
++    pub(crate) fn write(&mut self, key: Key) {
++        self.items.push((key, true));
++    }
++
++    /// `key` read, or written where `writes`.
++    pub(crate) fn add(&mut self, key: Key, writes: bool) {
++        self.items.push((key, writes));
++    }
++
++    pub(crate) fn wild(&mut self) {
++        self.wild = true;
++    }
++
++    /// Every use becomes a write: of a submission whose reads are not told from its writes.
++    pub(crate) fn all_written(&mut self) {
++        for (_, writes) in &mut self.items {
++            *writes = true;
++        }
++    }
++}
++
++/// The last read and the last write of each piece of memory by a first-lane submission, as
++/// progress values. The fast lane's uses are not kept: every later first-lane submission waits
++/// for them (the cross), and the fast lane's own queue orders them among themselves.
++#[derive(Default)]
++pub(crate) struct Uses {
++    images: HashMap<u64, [u64; 2]>,
++    /// By block: the bytes used, with their last read and write.
++    spans: HashMap<BlockId, Vec<(u64, u64, [u64; 2])>>,
++    /// The entries of `spans`.
++    ranges: usize,
++    /// The last first-lane submission that may have written through an address outside its
++    /// resources.
++    wild: u64,
++}
++
++impl Uses {
++    /// Whether a submission of `accesses` may run beside the first lane's work in flight, the
++    /// first lane having completed through `reached`: it reads nothing a submission past
++    /// `reached` wrote, and writes nothing one read or wrote.
++    pub(crate) fn free(&self, accesses: &Accesses, reached: u64) -> bool {
++        if self.wild > reached {
++            return false;
++        }
++        if accesses.wild {
++            return !(self.images.values())
++                .chain(self.spans.values().flatten().map(|(_, _, stamp)| stamp))
++                .any(|stamp| stamp[0] > reached || stamp[1] > reached);
++        }
++        let meets = |&[read, written]: &[u64; 2], writes: bool| {
++            written > reached || (writes && read > reached)
++        };
++        accesses.items.iter().all(|&(key, writes)| match key {
++            Key::Image(image) => {
++                !(self.images.get(&image)).is_some_and(|stamp| meets(stamp, writes))
++            }
++            Key::Span(span) => !(self.spans.get(&span.block)).is_some_and(|ranges| {
++                (ranges.iter()).any(|(start, end, stamp)| {
++                    *start < span.end && span.start < *end && meets(stamp, writes)
++                })
++            }),
++        })
++    }
++
++    /// A first-lane submission of progress `value` uses `accesses`. The stamps of submissions
++    /// at or before `reached` are dropped once there are many.
++    pub(crate) fn stamp(&mut self, accesses: &Accesses, value: u64, reached: u64) {
++        if accesses.wild {
++            self.wild = value;
++        }
++        if self.images.len() + self.ranges + accesses.items.len() > STAMPS {
++            let live = |stamp: &[u64; 2]| stamp[0] > reached || stamp[1] > reached;
++            self.images.retain(|_, stamp| live(stamp));
++            self.spans.retain(|_, ranges| {
++                ranges.retain(|(_, _, stamp)| live(stamp));
++                !ranges.is_empty()
++            });
++            self.ranges = self.spans.values().map(Vec::len).sum();
++        }
++        for &(key, writes) in &accesses.items {
++            let stamp = match key {
++                Key::Image(image) => self.images.entry(image).or_default(),
++                Key::Span(span) => {
++                    let ranges = self.spans.entry(span.block).or_default();
++                    let at = (ranges.iter())
++                        .position(|&(start, end, _)| (start, end) == (span.start, span.end));
++                    let at = at.unwrap_or_else(|| {
++                        ranges.push((span.start, span.end, [0, 0]));
++                        self.ranges += 1;
++                        ranges.len() - 1
++                    });
++                    &mut ranges[at].2
++                }
++            };
++            stamp[usize::from(writes)] = value;
++        }
++    }
++}
++
++/// Where a submission goes with the fast lane ([`route`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Sent {
++    /// The fast lane.
++    Fast,
++    /// The first lane: its queue is bulk, or its command buffers' expected runs pass
++    /// [`FAST_RUN`].
++    Bulk,
++    /// The first lane: short, and it needs the first lane's order ([`Why`]).
++    NotPlain,
++    /// The first lane: a submission of its Metal queue is in flight there.
++    KeptQueue,
++    /// The first lane: the uploads that lead it use what the first lane has in flight, or a
++    /// host waits for them at a value given before it went.
++    KeptUpload,
++    /// The first lane: it uses memory the first lane has in flight.
++    KeptObject,
++}
++
++/// What [`route`] is asked of a submission.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct Asked {
++    /// Its queue is bulk ([`bulk`]).
++    pub(crate) bulk: bool,
++    /// Its command buffers' expected runs, summed, in nanoseconds (0 where not known).
++    pub(crate) run: u64,
++    /// [`Why`]'s bits, 0 where nothing of it needs the first lane.
++    pub(crate) why: u8,
++    /// No submission of its Metal queue is in flight on the first lane.
++    pub(crate) queue_free: bool,
++    /// The uploads that lead it may go with it ([`Uses::free`]), and no host waits for them.
++    pub(crate) uploads_free: bool,
++    /// Its own memory is free of the first lane's work in flight ([`Uses::free`]).
++    pub(crate) objects_free: bool,
++}
++
++/// Where a submission goes: the fast lane only where every answer of `asked` allows it.
++pub(crate) fn route(asked: Asked) -> Sent {
++    match asked {
++        Asked { bulk: true, .. } => Sent::Bulk,
++        Asked { run, .. } if run > FAST_RUN => Sent::Bulk,
++        Asked { why, .. } if why != 0 => Sent::NotPlain,
++        Asked {
++            queue_free: false, ..
++        } => Sent::KeptQueue,
++        Asked {
++            uploads_free: false,
++            ..
++        } => Sent::KeptUpload,
++        Asked {
++            objects_free: false,
++            ..
++        } => Sent::KeptObject,
++        _ => Sent::Fast,
++    }
++}
++
++/// The index of [`Metrics::lane_sent`](crate::Metrics::lane_sent).
++pub(crate) struct Road;
++
++impl Road {
++    pub(crate) const FAST: usize = 0;
++    pub(crate) const FAST_RUN: usize = 1;
++    pub(crate) const FAST_LED: usize = 2;
++    pub(crate) const KEPT_OBJECT: usize = 3;
++    pub(crate) const KEPT_QUEUE: usize = 4;
++    pub(crate) const KEPT_UPLOAD: usize = 5;
++    pub(crate) const NOT_PLAIN: usize = 6;
++    pub(crate) const EVENT: usize = 7;
++    pub(crate) const MANAGED: usize = 8;
++    pub(crate) const PRESENT: usize = 9;
++    pub(crate) const ORDER: usize = 10;
++    pub(crate) const SHAPE: usize = 11;
++    /// First-lane submissions that waited for the fast timeline, and the nanoseconds their
++    /// `vkQueueSubmit2` calls took (the driver may wait there).
++    pub(crate) const CROSS: usize = 12;
++    pub(crate) const CROSS_NANOS: usize = 13;
++    /// Fast retirements made ahead of first-lane work still in flight.
++    pub(crate) const AHEAD: usize = 14;
++    /// First-lane submissions whose uploads went ahead of them alone on the fast lane.
++    pub(crate) const LED_AHEAD: usize = 15;
++    pub(crate) const WORDS: usize = 16;
++}
++
++/// The words `sent` adds to, for a submission of expected run `run` nanoseconds that needs the
++/// first lane by `why`, `led` by uploads.
++pub(crate) fn road_counts(sent: Sent, why: u8, run: u64, led: bool) -> [u64; Road::WORDS] {
++    let mut words = [0; Road::WORDS];
++    match sent {
++        Sent::Fast => {
++            words[Road::FAST] = 1;
++            words[Road::FAST_RUN] = run;
++            words[Road::FAST_LED] = u64::from(led);
++        }
++        Sent::KeptObject => words[Road::KEPT_OBJECT] = 1,
++        Sent::KeptQueue => words[Road::KEPT_QUEUE] = 1,
++        Sent::KeptUpload => words[Road::KEPT_UPLOAD] = 1,
++        Sent::NotPlain => {
++            words[Road::NOT_PLAIN] = 1;
++            words[Road::EVENT] = u64::from(why & Why::EVENT != 0);
++            words[Road::MANAGED] = u64::from(why & Why::MANAGED != 0);
++            words[Road::PRESENT] = u64::from(why & Why::PRESENT != 0);
++            words[Road::ORDER] = u64::from(why & Why::ORDER != 0);
++            words[Road::SHAPE] = u64::from(why & Why::SHAPE != 0);
++        }
++        Sent::Bulk => {}
++    }
++    words
++}
++
++/// The fast values not yet under the completed prefix, ascending, as the two timelines are
++/// read with them (`crate::complete`).
++///
++/// The device's progress values are one sequence. A first-lane submission signals its value on
++/// the first timeline, a fast one on the fast timeline, and the first timeline's value `v` says
++/// everything up to `v` completed (the cross). So for a value `v`:
++///
++/// - [`targets`]: what a host waits for to know everything up to `v` completed;
++/// - [`prefix`]: how far everything completed, the two timelines having reached `first` and
++///   `fast`.
++pub(crate) fn targets(fasts: &VecDeque<u64>, completed: u64, value: u64) -> (u64, u64) {
++    if value <= completed {
++        return (0, 0);
++    }
++    let below = fasts.partition_point(|&fast| fast <= value);
++    let fast = match below {
++        0 => 0,
++        below => fasts[below - 1],
++    };
++    // The highest value at or below `value` that is not a fast one: the first lane's, or one
++    // under the prefix.
++    let (mut first, mut at) = (value, below);
++    while at > 0 && fasts[at - 1] == first {
++        first -= 1;
++        at -= 1;
++    }
++    match first <= completed {
++        true => (0, fast),
++        // The first timeline at `first` covers every fast value below it.
++        false if first == value => (first, 0),
++        false => (first, fast),
++    }
++}
++
++/// The highest value everything has completed through: `completed` before, the first timeline
++/// at `first`, the fast one at `fast`. The fast values it passes leave `fasts`.
++pub(crate) fn prefix(fasts: &mut VecDeque<u64>, completed: u64, first: u64, fast: u64) -> u64 {
++    let mut through = completed.max(first);
++    while let Some(&next) = fasts.front() {
++        if next <= through {
++            fasts.pop_front();
++        } else if next == through + 1 && next <= fast {
++            through = next;
++            fasts.pop_front();
++        } else {
++            break;
++        }
++    }
++    through
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    /// rt 0068. The memory of the first lane's work in flight: two readers of the same bytes
++    /// are free of each other, a writer is not, by the bytes and not the object.
++    #[test]
++    fn a_fast_submission_is_free_of_readers_and_kept_by_a_writer_of_its_bytes() {
++        use crate::memory::BlockId;
++        let span = |block, start, end| {
++            Key::Span(Span {
++                block: BlockId(block),
++                start,
++                end,
++            })
++        };
++        let mut uses = Uses::default();
++        let mut still = Accesses::default();
++        // The photograph (value 5, the first lane) reads the camera frame, block 1, and writes
++        // its own image 9 and the bytes 0..64 of block 2.
++        still.read(span(1, 0, 4096));
++        still.write(Key::Image(9));
++        still.write(span(2, 0, 64));
++        uses.stamp(&still, 5, 0);
++        let mut preview = Accesses::default();
++        // The preview reads the same frame through another texture over part of its bytes,
++        // and writes an image of its own.
++        preview.read(span(1, 1024, 2048));
++        preview.write(Key::Image(7));
++        assert!(uses.free(&preview, 0), "two readers of one frame");
++        // A write of bytes the photograph reads waits for it; other bytes of the block do not.
++        let mut writer = Accesses::default();
++        writer.write(span(1, 4000, 5000));
++        assert!(!uses.free(&writer, 0));
++        let mut beside = Accesses::default();
++        beside.write(span(1, 4096, 5000));
++        assert!(uses.free(&beside, 0));
++        // A read of what it writes waits, by the bytes: 32..40 of block 2 lies in 0..64.
++        let mut reader = Accesses::default();
++        reader.read(span(2, 32, 40));
++        assert!(!uses.free(&reader, 0));
++        let mut image = Accesses::default();
++        image.read(Key::Image(9));
++        assert!(!uses.free(&image, 4));
++        // Once the first lane has completed through 5, everything is free.
++        for accesses in [&writer, &reader, &image] {
++            assert!(uses.free(accesses, 5));
++        }
++        // A write through an address outside its resources meets everything in flight, both
++        // ways.
++        let mut wild = Accesses::default();
++        wild.wild();
++        assert!(!uses.free(&wild, 0) && uses.free(&wild, 5));
++        uses.stamp(&wild, 6, 5);
++        assert!(!uses.free(&preview, 5) && uses.free(&preview, 6));
++        // A reader made a writer.
++        preview.all_written();
++        uses.stamp(&still, 7, 6);
++        assert!(!uses.free(&preview, 6));
++    }
++
++    #[test]
++    fn the_stamps_of_ended_submissions_are_dropped_once_there_are_many() {
++        let mut uses = Uses::default();
++        for value in 1..=(STAMPS as u64 + 8) {
++            let mut one = Accesses::default();
++            one.write(Key::Image(value));
++            uses.stamp(&one, value, value - 1);
++        }
++        assert!(uses.images.len() <= STAMPS, "{}", uses.images.len());
++    }
++
++    #[test]
++    fn a_submission_goes_fast_only_where_every_answer_allows_it() {
++        let free = Asked {
++            bulk: false,
++            run: 300_000,
++            why: 0,
++            queue_free: true,
++            uploads_free: true,
++            objects_free: true,
++        };
++        assert_eq!(route(free), Sent::Fast);
++        assert_eq!(route(Asked { bulk: true, ..free }), Sent::Bulk);
++        assert_eq!(
++            route(Asked {
++                run: FAST_RUN + 1,
++                ..free
++            }),
++            Sent::Bulk
++        );
++        assert_eq!(
++            route(Asked {
++                why: Why::EVENT,
++                ..free
++            }),
++            Sent::NotPlain
++        );
++        assert_eq!(
++            route(Asked {
++                queue_free: false,
++                ..free
++            }),
++            Sent::KeptQueue
++        );
++        assert_eq!(
++            route(Asked {
++                uploads_free: false,
++                ..free
++            }),
++            Sent::KeptUpload
++        );
++        assert_eq!(
++            route(Asked {
++                objects_free: false,
++                ..free
++            }),
++            Sent::KeptObject
++        );
++        // Each is counted once, a short one not plain by its kinds.
++        let fast = road_counts(Sent::Fast, 0, 300_000, true);
++        assert_eq!(
++            (fast[Road::FAST], fast[Road::FAST_RUN], fast[Road::FAST_LED]),
++            (1, 300_000, 1)
++        );
++        let not = road_counts(Sent::NotPlain, Why::MANAGED | Why::SHAPE, 1, false);
++        assert_eq!(
++            [
++                Road::NOT_PLAIN,
++                Road::EVENT,
++                Road::MANAGED,
++                Road::PRESENT,
++                Road::ORDER,
++                Road::SHAPE
++            ]
++            .map(|word| not[word]),
++            [1, 0, 1, 0, 0, 1]
++        );
++        for kept in [
++            Sent::KeptObject,
++            Sent::KeptQueue,
++            Sent::KeptUpload,
++            Sent::Bulk,
++        ] {
++            let sum: u64 = road_counts(kept, 0, 9, true).iter().sum();
++            assert_eq!(sum, u64::from(kept != Sent::Bulk), "{kept:?}");
++        }
++    }
++
++    /// The two timelines read as one sequence: the values 1 2 (first), 3 4 (fast), 5 (first),
++    /// 6 (fast).
++    #[test]
++    fn a_wait_names_both_timelines_and_the_prefix_follows_them_in_order() {
++        let fasts: VecDeque<u64> = [3, 4, 6].into();
++        // A first-lane value: the first timeline alone, which covers the fast values below.
++        assert_eq!(targets(&fasts, 0, 2), (2, 0));
++        assert_eq!(targets(&fasts, 0, 5), (5, 0));
++        // A fast value: the fast timeline at it, and the first at the last first-lane value
++        // below it.
++        assert_eq!(targets(&fasts, 0, 3), (2, 3));
++        assert_eq!(targets(&fasts, 0, 4), (2, 4));
++        assert_eq!(targets(&fasts, 0, 6), (5, 6));
++        // Under the prefix nothing is waited for, and a first-lane value under it is not.
++        assert_eq!(targets(&fasts, 2, 2), (0, 0));
++        assert_eq!(targets(&fasts, 2, 4), (0, 4));
++        // A value not yet given (the next submission's, which a flush promised) is the first
++        // lane's.
++        assert_eq!(targets(&fasts, 0, 7), (7, 0));
++
++        // The fast lane runs ahead: 3, 4 and 6 reached with the first lane at 1.
++        let mut left = fasts.clone();
++        assert_eq!(prefix(&mut left, 0, 1, 6), 1);
++        assert_eq!(left, fasts, "nothing passed");
++        // The first lane reaches 2: the prefix runs through the fast values behind it, to 4.
++        assert_eq!(prefix(&mut left, 1, 2, 6), 4);
++        assert_eq!(left, VecDeque::from([6]));
++        // The first lane at 5: through 6.
++        assert_eq!(prefix(&mut left, 4, 5, 6), 6);
++        assert!(left.is_empty());
++        // The first timeline alone covers the fast values below its value.
++        let mut left = fasts.clone();
++        assert_eq!(prefix(&mut left, 0, 5, 0), 5);
++        assert_eq!(left, VecDeque::from([6]));
++        // A fast value not yet reached stops it.
++        assert_eq!(prefix(&mut left, 5, 5, 5), 5);
++    }
++
+     /// The preview and a photograph, with a fast lane: the preview's plain work goes fast past
+     /// the photograph's in flight; what uses an object the first lane has in flight stays
+     /// behind it, and what follows on those objects with it; the photograph's work that reads
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 2091b2f11..b502872c4 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -89,7 +89,7 @@ pub use counters::{
+ #[cfg(windows)]
+ pub use d3d11::D3d11Plane;
+ pub use depth_stencil::DepthStencilState;
+-pub use device::{Device, DeviceOptions, RawDevice};
++pub use device::{Device, DeviceOptions, FastLane, RawDevice};
+ pub use encoder::{
+     ComputeCommandEncoder, Dispatch, DispatchResource, DispatchType, Resource, ResourceUsage,
+ };
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index eb502b312..070acfa84 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -719,6 +719,15 @@ pub(crate) struct Block {
+ }
+ 
+ impl Block {
++    /// OneiOS (rt patch 0068): its bytes, whole, as the lanes key them (`crate::lane::Key`).
++    pub(crate) fn lane_span(&self) -> crate::over::Span {
++        crate::over::Span {
++            block: self.memory.id,
++            start: 0,
++            end: self.memory.len,
++        }
++    }
++
+     pub(crate) fn new(memory: Memory, core: Arc<Core>) -> Block {
+         note(&core, &memory);
+         Block {
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index d562afa79..ac8242eb0 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -150,6 +150,14 @@ pub(crate) struct Overs {
+     /// A command of the segment was recorded while no such texture lived, its writes untracked
+     /// ([`untracked`](Self::untracked)).
+     untracked: bool,
++    /// OneiOS (rt patch 0068): a command of the segment may have written through an address
++    /// outside its resources (`unbound` without `untracked`'s share of it): the lanes take such
++    /// a segment to meet everything (`crate::lane`).
++    wild: bool,
++    /// OneiOS (rt patch 0068): commands of the segment were recorded with nothing said of what
++    /// they write (the device tests' own recording): the lanes take each of its uses for a
++    /// write.
++    opaque: bool,
+     /// The textures used whose images a command wrote since their bytes last went back
+     /// (`Used::buffer_stale`).
+     ahead: usize,
+@@ -183,6 +191,8 @@ pub(crate) struct Leans {
+     switched: Vec<u32>,
+     unbound: bool,
+     untracked: bool,
++    wild: bool,
++    opaque: bool,
+ }
+ 
+ impl Leans {
+@@ -209,6 +219,45 @@ impl Leans {
+         }
+         self.unbound |= later.unbound;
+         self.untracked |= later.untracked;
++        self.wild |= later.wild;
++        self.opaque |= later.opaque;
++    }
++
++    /// OneiOS (rt patch 0068): whether a command of the segments may have written through an
++    /// address outside its resources (`crate::lane`).
++    pub(crate) fn wild(&self) -> bool {
++        self.wild
++    }
++
++    /// OneiOS (rt patch 0068): whether a command of the segments was recorded with its writes
++    /// untracked, or with nothing said of what it writes: what it wrote is then not known from
++    /// what it read.
++    pub(crate) fn untracked(&self) -> bool {
++        self.untracked || self.opaque
++    }
++
++    /// OneiOS (rt patch 0068): whether a command of the segments, or a copy back, wrote memory
++    /// that meets `span`.
++    pub(crate) fn wrote(&self, span: Span) -> bool {
++        self.wrote.meets(span) || self.backed.iter().any(|&(backed, _)| backed.meets(span))
++    }
++
++    /// OneiOS (rt patch 0068): whether a command of the segments wrote the image of `texture`,
++    /// a texture over a buffer in an image of its own: its copy back followed.
++    pub(crate) fn wrote_image(&self, texture: u32) -> bool {
++        self.backed.iter().any(|&(_, by)| by == texture)
++    }
++
++    /// OneiOS (rt patch 0068): each span the segments' commands and copies back wrote.
++    pub(crate) fn each_written(&self, mut each: impl FnMut(Span)) {
++        for (&block, spans) in &self.wrote.blocks {
++            for &(start, end) in spans {
++                each(Span { block, start, end });
++            }
++        }
++        for &(span, _) in &self.backed {
++            each(span);
++        }
+     }
+ }
+ 
+@@ -431,6 +480,7 @@ impl Overs {
+         }
+         if unbound {
+             self.unbound = true;
++            self.wild = true;
+             for used in &mut self.used {
+                 if !used.buffer_stale {
+                     used.image_stale = true;
+@@ -461,11 +511,30 @@ impl Overs {
+ 
+     /// A command recorded while no such texture lived: its writes, untracked, count as a write
+     /// through an address that reaches every block.
+-    pub(crate) fn untracked(&mut self) {
++    ///
++    /// OneiOS (rt patch 0068): `wild` where the command itself may write through an address
++    /// outside its resources; one that does not leaves the segment's own answer.
++    pub(crate) fn untracked(&mut self, wild: bool) {
++        let was = self.wild;
+         self.after([], true);
++        self.wild = was || wild;
+         self.untracked = true;
+     }
+ 
++    /// OneiOS (rt patch 0068): a command of the segment reaches memory through an address
++    /// outside its resources, to read or to write: the lanes take the segment to meet
++    /// everything (`crate::lane`).
++    pub(crate) fn reach_wild(&mut self) {
++        self.wild = true;
++    }
++
++    /// OneiOS (rt patch 0068): for the device tests, whose own recording says nothing of what
++    /// it writes: the lanes take each use of the segment for a write.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn opaque(&mut self) {
++        self.opaque = true;
++    }
++
+     /// Whether a texture the segment used has an image ahead of its buffer: a command wrote it
+     /// since its bytes last went back. While none has, a command's reads of buffers owe nothing.
+     pub(crate) fn ahead(&self) -> bool {
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index f5f252ada..c3f89af8a 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3895,12 +3895,16 @@ impl RenderCommandEncoder {
+             .as_deref()
+             .unwrap_or(&state.inner.compiled)
+             .draws;
+-        (self.building.as_mut())
+-            .expect("an encoder holds its command buffer's recording until it ends")
+-            .overs_after(
+-                slots(draws, &self.tables, &self.declared.each, true, true),
+-                draws.writes_unbound || (commands && draws.writes_memory),
+-            );
++        let building = (self.building.as_mut())
++            .expect("an encoder holds its command buffer's recording until it ends");
++        if draws.reads_unbound || draws.writes_unbound || commands {
++            // OneiOS (rt patch 0068): the lanes take it to meet everything.
++            building.overs_reach_unbound();
++        }
++        building.overs_after(
++            slots(draws, &self.tables, &self.declared.each, true, true),
++            draws.writes_unbound || (commands && draws.writes_memory),
++        );
+     }
+ 
+     /// Records the dynamic state that changed since the last draw, and the draw's topology and
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 21a4eb56c..d8a32f3d8 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -254,6 +254,14 @@ pub(crate) struct Work {
+     /// lock.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) asking: AtomicBool,
++    /// For the device tests (rt 0068): while set, a first-lane submission does not signal the
++    /// first timeline; its value is kept here for the test to signal from the host, so the
++    /// runtime sees first-lane work run for as long as the test says, on a driver with one
++    /// queue.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) gate_first: AtomicBool,
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) gated: Mutex<Vec<u64>>,
+     /// For the device tests: the times the thread was poked to pass again ([`Work::poke`]).
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) pokes: AtomicU64,
+@@ -286,6 +294,16 @@ pub(crate) struct WorkState {
+     /// OneiOS (rt patch 0067): and with a second, higher one.
+     fasts: crate::lane::Fasts,
+     lane_keys: Vec<u64>,
++    /// OneiOS (rt patch 0068): with the fast lane (`DeviceOptions::fast_lane`), what the first
++    /// lane's submissions read and wrote, by where the bytes lie (`crate::lane::Uses`), and the
++    /// lists a submission's memory and its uploads' are gathered into.
++    uses: crate::lane::Uses,
++    accesses: crate::lane::Accesses,
++    led: crate::lane::Accesses,
++    /// OneiOS (rt patch 0068): the fast values the submit thread has not seen reached on the
++    /// fast timeline, ascending, and the last fast value given, 0 before the first.
++    fast_values: VecDeque<u64>,
++    last_fast: u64,
+     /// OneiOS (rt patch 0063): where the last submission's share of the device's `VkQueue`
+     /// began, in the nanoseconds of expected GPU run its queues' shares are counted in
+     /// (`QueueInner::served`, [`capped`]).
+@@ -654,6 +672,12 @@ struct Batch {
+     /// The first failed call recording a command buffer of moves that leads a segment of it
+     /// (`crate::alias::stage`), which loses the device.
+     lost: Option<DeviceLoss>,
++    /// OneiOS (rt patch 0068): it goes to the fast lane ([`WorkState::route`]).
++    fast: bool,
++    /// OneiOS (rt patch 0068): of a first-lane submission, the fast value its parts wait for on
++    /// the fast timeline, so the first timeline's values keep saying that every submission up
++    /// to them completed; 0 where every fast submission before it is known complete.
++    cross: u64,
+ }
+ 
+ /// What a batch flushes before it is submitted, where the Shared type is not host-coherent
+@@ -740,6 +764,11 @@ impl Work {
+                 lanes: crate::lane::Lanes::default(),
+                 fasts: crate::lane::Fasts::default(),
+                 lane_keys: Vec::new(),
++                uses: crate::lane::Uses::default(),
++                accesses: crate::lane::Accesses::default(),
++                led: crate::lane::Accesses::default(),
++                fast_values: VecDeque::new(),
++                last_fast: 0,
+                 served: 0,
+                 carried: VecDeque::new(),
+                 uploaded: 0,
+@@ -772,6 +801,10 @@ impl Work {
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             asking: AtomicBool::new(false),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++            gate_first: AtomicBool::new(false),
++            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++            gated: Mutex::new(Vec::new()),
++            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             pokes: AtomicU64::new(0),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             acquired: Mutex::new(Vec::new()),
+@@ -2083,16 +2116,75 @@ impl WorkState {
+     }
+ 
+     /// Forgets the submissions seen complete by `completed`, and the FIFOs left with nothing.
+-    fn settle(&mut self, completed: u64) {
++    ///
++    /// OneiOS (rt patch 0068): and the fast submissions seen complete by `fast_done` on the
++    /// fast timeline, whatever the first lane has in flight before them: a queue whose fast
++    /// submission completed has room again at once.
++    fn settle(&mut self, completed: u64, fast_done: u64) {
+         while (self.carried.front()).is_some_and(|&(_, value)| value <= completed) {
+             self.carried.pop_front();
+         }
++        let fast_values = &self.fast_values;
++        let ahead = (fast_values.front()).is_some_and(|&value| value <= fast_done);
+         self.fifos.retain_mut(|fifo| {
+             while (fifo.in_flight.front()).is_some_and(|&(value, _)| value <= completed) {
+                 fifo.in_flight.pop_front();
+             }
++            if ahead {
++                (fifo.in_flight).retain(|&(value, _)| {
++                    !(value <= fast_done && fast_values.binary_search(&value).is_ok())
++                });
++            }
+             !(fifo.entries.is_empty() && fifo.group.is_none() && fifo.in_flight.is_empty())
+         });
++        while (self.fast_values.front()).is_some_and(|&value| value <= fast_done.max(completed)) {
++            self.fast_values.pop_front();
++        }
++    }
++
++    /// OneiOS (rt patch 0068): what the uploads the next submission takes use, into
++    /// `self.led`, emptied first: those [`take_uploads`](Self::take_uploads) takes for a
++    /// submission whose command buffers' last was committed at `through`. Whether there is
++    /// one with a call recorded or a texture to move. Each use counts as a write: an upload
++    /// fills, copies and moves to a home layout.
++    fn upload_uses(&mut self, through: u64) -> bool {
++        use crate::lane::Key;
++        self.led.clear();
++        let within = (self.sealed.iter())
++            .take_while(|upload| upload.number <= through)
++            .count();
++        let count = within.max(self.flush).min(self.sealed.len());
++        let current = (self.upload.as_ref())
++            .filter(|upload| count == self.sealed.len() && upload.number <= through);
++        let mut any = false;
++        for upload in self.sealed.iter().take(count).chain(current) {
++            any |= upload.entries > 0 || !upload.homes.is_empty();
++            for held in &upload.held {
++                match held {
++                    Held::Block(block) => self.led.write(Key::Span(block.lane_span())),
++                    Held::Texture(image) => self.led.write(Key::Image(image.lane_key())),
++                    // A staging buffer is the upload's own.
++                    Held::Staging(_) => {}
++                    Held::Copy(copy) => self.led.write(Key::Span(copy.lane_span())),
++                }
++            }
++            for image in upload.homes.iter().filter_map(Weak::upgrade) {
++                self.led.write(Key::Image(image.lane_key()));
++            }
++        }
++        any
++    }
++
++    /// OneiOS (rt patch 0068): a first-lane submission of progress `value` goes, using
++    /// `self.accesses` and `self.led`: its uses are stamped, and the fast value its parts wait
++    /// for is answered, 0 where every fast submission before it is known complete.
++    fn first_lane(&mut self, core: &Core, value: u64, reached: u64) -> u64 {
++        self.uses.stamp(&self.accesses, value, reached);
++        self.uses.stamp(&self.led, value, reached);
++        match self.last_fast > core.done.fast_completed().max(core.done.completed()) {
++            true => self.last_fast,
++            false => 0,
++        }
+     }
+ 
+     /// Stages the next ready segment, in commit order, into its queue's group, or ends the next
+@@ -2229,6 +2321,8 @@ impl WorkState {
+             planes: Vec::new(),
+             flushes: None,
+             lost: None,
++            fast: false,
++            cross: 0,
+         });
+         if leads {
+             group.run = group.run.saturating_add(run.unwrap_or(u64::MAX));
+@@ -2339,7 +2433,7 @@ impl WorkState {
+         index: usize,
+         core: &Core,
+         released: &AtomicU64,
+-    ) -> Option<(u64, Vec<Upload>, Batch)> {
++    ) -> Option<(Option<(u64, Vec<Upload>)>, u64, Vec<Upload>, Batch)> {
+         let (depth, ahead) = self.in_flight_now();
+         let fifo = &mut self.fifos[index];
+         let mut batch = fifo.group.take()?;
+@@ -2425,6 +2519,58 @@ impl WorkState {
+             buffer.over_entries().backs(None, &mut batch.backs);
+         }
+         batch.take(taken);
++        // OneiOS (rt patch 0068): with the fast lane, where it goes (`crate::lane::route`),
++        // decided before its values are given.
++        let mut routed = None;
++        let mut lead: Option<(u64, Vec<Upload>)> = None;
++        let lane_reached = self.reached.max(core.done.reached());
++        if core.fast_lane {
++            use crate::lane::{Asked, Sent};
++            let reached = lane_reached;
++            let head =
++                (fifo.entries.front().filter(|_| partial)).and_then(|entry| entry.pending.as_ref());
++            let mut accesses = std::mem::take(&mut self.accesses);
++            let why = batch.lane_ask(head, &mut accesses);
++            self.accesses = accesses;
++            let fast_values = &self.fast_values;
++            // A queue's command buffers complete in their order: none of its own on the first
++            // lane is in flight.
++            let queue_free = !(fifo.in_flight.iter())
++                .any(|&(other, _)| other > reached && fast_values.binary_search(&other).is_err());
++            let bulk = crate::lane::bulk(fifo.queue.expected_run()) || batch.run == u64::MAX;
++            // A flush promised its uploads' value as the first lane's (`WorkState::flush`).
++            let promised = self.flush > 0;
++            let led = self.upload_uses(through);
++            let led_free = self.uses.free(&self.led, reached);
++            let asked = Asked {
++                bulk,
++                run: batch.run,
++                why,
++                queue_free,
++                uploads_free: !promised && led_free,
++                objects_free: self.uses.free(&self.accesses, reached),
++            };
++            let sent = crate::lane::route(asked);
++            // The uploads that lead a first-lane submission go ahead of it alone, on the fast
++            // lane, where the first lane's work in flight leaves them free: what they made (a
++            // new texture's home layout, a zero fill) is then not in the long submission, and a
++            // short one that uses it need not wait for that one. The submission waits for them
++            // (the cross).
++            if sent != Sent::Fast && led && led_free {
++                self.progress += 1;
++                let value = self.progress;
++                core.done.fast_sent(value);
++                self.fast_values.push_back(value);
++                self.last_fast = value;
++                let uploads = self.take_uploads(core, released, value, through);
++                self.led.clear();
++                core.counters.lane_led_ahead();
++                lead = Some((value, uploads));
++            }
++            (core.counters).lane_sent(&crate::lane::road_counts(sent, why, batch.run, led));
++            routed = Some(sent);
++        }
++        let fifo = &mut self.fifos[index];
+         // One progress value, or, where it goes member by member, one for each part, the last
+         // part's the highest (`submit`): each command buffer retires at its own part's, so one
+         // ahead of a long one is seen complete at its own end. The queue counts it one submission
+@@ -2459,7 +2605,22 @@ impl WorkState {
+         (self.carried)
+             .extend((batch.finished.iter()).map(|(_, pending, _)| (pending.seq, pending.value)));
+         self.yield_marks();
+-        let uploads = self.take_uploads(core, released, value, through);
++        // OneiOS (rt patch 0068): a fast value is told to the completion side before its
++        // uploads are taken: before anything can wait for it.
++        match routed {
++            Some(crate::lane::Sent::Fast) => {
++                core.done.fast_sent(value);
++                self.fast_values.push_back(value);
++                self.last_fast = value;
++                batch.fast = true;
++            }
++            Some(_) => batch.cross = self.first_lane(core, value, lane_reached),
++            None => {}
++        }
++        let uploads = match lead {
++            Some(_) => Vec::new(),
++            None => self.take_uploads(core, released, value, through),
++        };
+         // OneiOS (rt patch 0066): where it would go with a second, lower `VkQueue`, counted
+         // (`crate::lane`). It goes to the device's one queue as before.
+         let fifo = &self.fifos[index];
+@@ -2490,7 +2651,7 @@ impl WorkState {
+             run,
+             !uploads.is_empty(),
+         ));
+-        Some((value, uploads, batch))
++        Some((lead, value, uploads, batch))
+     }
+ 
+     /// The first FIFO whose group goes at the end of a pass ([`Fifo::goes`]).
+@@ -2524,6 +2685,122 @@ impl Batch {
+     /// it not plain (`crate::lane::Kind`, 0 where plain), and into `keys`, emptied first, the
+     /// objects its command buffers keep, `head` being its queue's head where it holds segments
+     /// of it. A command buffer with segments in several submissions counts whole in each.
++    /// OneiOS (rt patch 0068): what the fast lane asks of a submission (`crate::lane`): what
++    /// of it needs the first lane's order (`crate::lane::Why`, 0 where nothing), and into
++    /// `accesses`, emptied first, the memory its command buffers and the copies that go with
++    /// them read and write, by where the bytes lie; `head` as for
++    /// [`lane_use`](Self::lane_use).
++    fn lane_ask(&self, head: Option<&Pending>, accesses: &mut crate::lane::Accesses) -> u8 {
++        use crate::lane::{Key, Why};
++        use crate::texture::LaneBody;
++        use ash::vk::Handle;
++        accesses.clear();
++        let mut why = 0;
++        if !self.watch.is_empty() {
++            why |= Why::EVENT;
++        }
++        let managed = !(self.copy_ins.is_empty()
++            && self.backs.is_empty()
++            && self.written.is_empty()
++            && self.wrote.is_empty()
++            && self.reached.is_empty());
++        if managed {
++            why |= Why::MANAGED;
++        }
++        if !self.planes.is_empty() {
++            why |= Why::PRESENT;
++        }
++        if self.partial || self.apart || self.flushes.is_some() || self.lost.is_some() {
++            why |= Why::SHAPE;
++        }
++        // The copies in that lead it: each reads its buffer's bytes and writes its image.
++        for copy in &self.overs {
++            accesses.read(Key::Span(copy.memory));
++            accesses.write(Key::Image(copy.image.as_raw()));
++        }
++        let pendings = (self.finished.iter())
++            .filter(|(_, _, error)| error.is_none())
++            .map(|(_, pending, _)| pending)
++            .chain(head);
++        for pending in pendings {
++            let gpu = &pending.gpu;
++            if gpu.managed || !gpu.images.is_empty() {
++                why |= Why::MANAGED;
++            }
++            if !gpu.fences.is_empty() || !gpu.blocks.is_empty() {
++                why |= Why::ORDER;
++            }
++            for block in &gpu.blocks {
++                accesses.write(Key::Span(block.lane_span()));
++            }
++            for image in &gpu.images {
++                accesses.write(Key::Image(image.lane_key()));
++            }
++            for segment in &gpu.segments {
++                if !(segment.waits.is_empty() && segment.signals.is_empty()) {
++                    why |= Why::EVENT;
++                }
++                if !(segment.binary.is_empty() && segment.planes.is_empty()) {
++                    why |= Why::PRESENT;
++                }
++                let managed = !(segment.managed_written.is_empty()
++                    && segment.managed_wrote.is_empty()
++                    && segment.managed_reached.is_empty());
++                if managed {
++                    why |= Why::MANAGED;
++                }
++                if segment.aliased.is_some() {
++                    why |= Why::ORDER;
++                }
++            }
++            for texture in gpu.kept.textures.iter() {
++                let (body, placed) = texture.lane_body();
++                if placed {
++                    why |= Why::ORDER;
++                }
++                match body {
++                    // Whether its commands write it is not kept: a write.
++                    LaneBody::Image(image) => accesses.write(Key::Image(image)),
++                    // Its image is written by a command (its copy back follows) or by a copy
++                    // in, which a write of its bytes brings; its bytes by the copy back, among
++                    // the writes below.
++                    LaneBody::Copied {
++                        image,
++                        memory,
++                        texture,
++                    } => {
++                        let writes = self.leans.wrote_image(texture) || self.leans.wrote(memory);
++                        accesses.add(Key::Image(image), writes);
++                        accesses.read(Key::Span(memory));
++                    }
++                    LaneBody::InPlace(span) => accesses.read(Key::Span(span)),
++                }
++            }
++            for buffer in gpu.kept.buffers.iter() {
++                if buffer.lane_placed() {
++                    why |= Why::ORDER;
++                }
++                accesses.read(Key::Span(buffer.span()));
++            }
++        }
++        self.leans
++            .each_written(|span| accesses.write(Key::Span(span)));
++        // Commands recorded with their writes untracked, and the kinds whose copies and order
++        // reach past what the command buffers keep: every use may be a write.
++        if self.leans.untracked() || why & (Why::ORDER | Why::PRESENT) != 0 {
++            accesses.all_written();
++        }
++        // An address outside its resources, and a Managed buffer's copies, which reach device
++        // copies no command buffer of it need keep: it meets everything.
++        if self.leans.wild() {
++            why |= Why::SHAPE;
++        }
++        if self.leans.wild() || why & Why::MANAGED != 0 {
++            accesses.wild();
++        }
++        why
++    }
++
+     fn lane_use(&self, head: Option<&Pending>, keys: &mut Vec<u64>) -> u8 {
+         use crate::lane::Kind;
+         keys.clear();
+@@ -2853,7 +3130,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+     if core.in_flight_bound.is_some() {
+         work.wake_reached.store(0, Ordering::SeqCst);
+     }
+-    state.settle(core.done.completed());
++    state.settle(core.done.completed(), core.done.fast_completed());
+     state.reached = core.done.reached();
+     state.fenced = core.done.fenced();
+     state.yield_marks();
+@@ -2899,7 +3176,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+         };
+         // rt 0053: each phase of the submission timed (`Metrics::submission_work_nanos`).
+         let began = times::host_time();
+-        let Some((value, uploads, batch)) = state.close(index, core, &work.released) else {
++        let Some((lead, value, uploads, batch)) = state.close(index, core, &work.released) else {
+             continue;
+         };
+         drop(state);
+@@ -2908,6 +3185,12 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+         scheduled(&mut joined);
+         core.done.end_all(core, std::mem::take(&mut ended));
+         let handled = times::host_time();
++        // OneiOS (rt patch 0068): the uploads that go ahead of it on the fast lane.
++        if let Some((value, uploads)) = lead {
++            let mut alone = Batch::empty();
++            alone.fast = true;
++            submit(core, value, uploads, alone);
++        }
+         submit(core, value, uploads, batch);
+         let submitted = times::host_time();
+         let since = |from: u64, to: u64| to.saturating_sub(from);
+@@ -2925,11 +3208,21 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+     }
+     if state.flush > 0 && !sent {
+         let value = state.progress + 1;
++        // OneiOS (rt patch 0068): the uploads alone go to the first lane, as a flush promised.
++        if core.fast_lane {
++            state.upload_uses(0);
++        }
+         let uploads = state.take_uploads(core, &work.released, value, 0);
+         if !uploads.is_empty() {
+             state.progress = value;
++            let mut batch = Batch::empty();
++            if core.fast_lane {
++                let reached = state.reached.max(core.done.reached());
++                state.accesses.clear();
++                batch.cross = state.first_lane(core, value, reached);
++            }
+             drop(state);
+-            submit(core, value, uploads, Batch::empty());
++            submit(core, value, uploads, batch);
+             state = work.lock();
+         }
+     }
+@@ -3032,6 +3325,8 @@ impl Batch {
+             planes: Vec::new(),
+             flushes: None,
+             lost: None,
++            fast: false,
++            cross: 0,
+         }
+     }
+ }
+@@ -3192,8 +3487,15 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+         mut planes,
+         flushes,
+         lost,
++        fast,
++        cross,
+         ..
+     } = batch;
++    // OneiOS (rt patch 0068): its lane's timeline and `VkQueue`.
++    let (timeline, lane_queue) = match (fast, &core.queues.fast) {
++        (true, Some(queue)) => (core.done.fast, queue),
++        _ => (core.done.progress, &core.queues.runtime),
++    };
+     let device = &core.device;
+     // An upload begun for textures gone before their move records nothing; one is kept, or begun,
+     // for the copies into textures over a buffer in an image of their own.
+@@ -3295,7 +3597,7 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+         segments,
+         uploads.len(),
+         leads,
+-        (core.done.progress, value),
++        (timeline, value),
+         &planes,
+         |planes, acquire| {
+             let (upload, done) = Upload::hand_over(core, planes, acquire);
+@@ -3337,19 +3639,62 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+                 }
+             }
+         }
++        // OneiOS (rt patch 0068): a fast-lane submission waits for the last bind of an import
++        // over several dma-bufs, read under the runtime queue's lock as the binds write it:
++        // one made since goes with the next submission.
++        #[cfg(unix)]
++        let bound = match (fast, core.imports.sparse.as_ref()) {
++            (true, Some(sparse)) => {
++                let _runtime = lock(&core.queues.runtime);
++                sparse.owed();
++                sparse.last_bind()
++            }
++            _ => None,
++        };
++        #[cfg(not(unix))]
++        let bound: Option<(vk::Semaphore, u64)> = None;
+         let asked = times::host_time();
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         (core.work.asking).store(true, Ordering::SeqCst);
+-        let queue = lock(&core.queues.runtime);
++        let queue = lock(lane_queue);
+         (core.counters).queue_lock_wait(times::host_time().saturating_sub(asked));
++        // OneiOS (rt patch 0068): a first-lane submission after a fast one not known complete
++        // waits for it, each of its parts: its value on the first timeline then says the fast
++        // one completed too.
++        if cross != 0 {
++            for (_, part) in &mut parts {
++                if let Some(first) = part.first_mut() {
++                    first.waits.push(
++                        vk::SemaphoreSubmitInfo::default()
++                            .semaphore(core.done.fast)
++                            .value(cross)
++                            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
++                    );
++                }
++            }
++        }
++        let mut cross_nanos = 0;
++        // For the device tests: the first lane's signals are the test's to make.
++        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++        if !fast && core.work.gate_first.load(Ordering::SeqCst) {
++            for (at, part) in &mut parts {
++                for staged in part.iter_mut() {
++                    (staged.signals).retain(|signal| signal.semaphore != core.done.progress);
++                }
++                lock(&core.work.gated).push(*at);
++            }
++        }
+         // A bind of an import over several dma-bufs since the last submission: this one waits for
+         // it, and every later command, in this submission and after it, is ordered after that
+         // wait (`crate::import::Sparse`).
+         #[cfg(unix)]
+-        let owed = (core.imports.sparse.as_ref()).and_then(|s| s.owed());
++        let owed = match fast {
++            true => bound,
++            false => (core.imports.sparse.as_ref()).and_then(|s| s.owed()),
++        };
+         // No such import on any other host.
+         #[cfg(not(unix))]
+-        let owed: Option<(vk::Semaphore, u64)> = None;
++        let owed: Option<(vk::Semaphore, u64)> = bound;
+         if let Some((timeline, value)) = owed {
+             if let Some(first) = parts.first_mut().and_then(|(_, part)| part.first_mut()) {
+                 first.waits.push(
+@@ -3394,6 +3739,7 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+             ok = unsafe { device.queue_submit2(*queue, &infos, vk::Fence::null()) }
+                 .map_err(DeviceLoss::of("vkQueueSubmit2"));
+             let nanos = times::host_time().saturating_sub(began);
++            cross_nanos += nanos;
+             core.counters.submit_call(nanos);
+             if call.met_free() {
+                 if !call.entered_in_free() {
+@@ -3407,6 +3753,9 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+             }
+         }
+         drop(queue);
++        if cross != 0 {
++            core.counters.lane_cross(cross_nanos);
++        }
+     }
+     match ok {
+         Ok(()) => {
+@@ -3432,7 +3781,7 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+     }
+     core.done.submitted(
+         core,
+-        complete::Sent { value, held },
++        complete::Sent { value, held, fast },
+         uploads,
+         copy_ins,
+         finished,
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index 01789faeb..987166ed9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -936,7 +936,7 @@ pub(crate) mod on_device {
+         device.new_shared_event().expect("a shared event")
+     }
+ 
+-    fn queue(device: &Device) -> CommandQueue {
++    pub(crate) fn queue(device: &Device) -> CommandQueue {
+         device.new_command_queue(64).expect("a queue")
+     }
+ 
+@@ -3091,7 +3091,7 @@ pub(crate) mod on_device {
+     }
+ 
+     /// Commits a command buffer of one fill of `buffer` with `word` on `queue`.
+-    fn queue_fill(queue: &CommandQueue, buffer: &Buffer, word: u32) -> CommandBuffer {
++    pub(crate) fn queue_fill(queue: &CommandQueue, buffer: &Buffer, word: u32) -> CommandBuffer {
+         let command_buffer = queue.command_buffer().expect("a command buffer");
+         fill(&command_buffer, buffer, word);
+         command_buffer.commit().expect("a commit");
+diff --git a/crates/metal2vulkan-runtime/src/tests/fast_lane.rs b/crates/metal2vulkan-runtime/src/tests/fast_lane.rs
+new file mode 100644
+index 000000000..a4e350765
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/fast_lane.rs
+@@ -0,0 +1,458 @@
++//! OneiOS (rt patch 0068): the fast lane (`DeviceOptions::fast_lane`, `crate::lane`), on each
++//! device with both lanes on its one `VkQueue` (`FastLane::Shared`), each lane with its own
++//! timeline. Where a test needs first-lane work to run on while the fast lane's completes, it
++//! keeps the first lane's signals for itself (`Work::gate_first`) and makes them from the host
++//! when it says that work ended: the runtime sees what it would see of a long submission on a
++//! queue of its own.
++//!
++//! - A short queue's submission goes fast beside first-lane work in flight, completes and
++//!   retires ahead of it, its handlers run, and the completed prefix stays behind that work; a
++//!   wait for its value returns only once the first lane's work before it ended too.
++//! - Nothing is held: a short submission that uses what the first lane's work in flight wrote,
++//!   and the next of its queue, are submitted at once, to the first lane.
++//! - Of two textures over one buffer's bytes, a read of the second while a write of the first
++//!   is in flight on the first lane stays on the first lane, and reads the first's texels; a
++//!   read of a texture over other bytes goes fast, its copy in with it.
++//! - A first-lane submission after a fast one not yet known complete waits for it (the cross).
++//! - The uploads that lead a first-lane submission go ahead of it alone on the fast lane.
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod on_device {
++    use crate::lane::Road;
++    use crate::tests::command::on_device::{
++        each_device_with, fill, finished, queue, queue_fill, within, word, Arena, Release,
++    };
++    use crate::texture::TextureObject;
++    use crate::{
++        Buffer, CommandBuffer, CommandBufferStatus, CommandQueue, Device, DeviceOptions, FastLane,
++        IndexClass, MemoryClass, PixelFormat, Region, StorageMode, Texture, TextureDescriptor,
++        TexturePlace, TextureType, TextureUsage,
++    };
++    use ash::vk;
++    use std::sync::atomic::Ordering;
++    use std::sync::Arc;
++    use std::time::{Duration, Instant};
++
++    const WIDTH: u32 = 16;
++    const HEIGHT: u32 = 4;
++    const ROW: u64 = WIDTH as u64 * 4;
++    const LEN: u64 = 8192;
++    const TEXELS: usize = (ROW * HEIGHT as u64) as usize;
++
++    fn options() -> DeviceOptions {
++        DeviceOptions {
++            fast_lane: FastLane::Shared,
++            ..DeviceOptions::default()
++        }
++    }
++
++    /// What the lanes counted since `before`.
++    fn sent(device: &Device, before: &[u64; Road::WORDS]) -> [u64; Road::WORDS] {
++        let now = device.counters().metrics().lane_sent;
++        std::array::from_fn(|word| now[word] - before[word])
++    }
++
++    /// A command buffer of `queue`, its queue's expected run set to `nanos`.
++    fn command_buffer(queue: &CommandQueue, nanos: u64) -> CommandBuffer {
++        let command_buffer = queue.command_buffer().expect("a command buffer");
++        command_buffer.queue().set_run_for_test(nanos);
++        command_buffer
++    }
++
++    /// Commits a fill of `buffer` with `word` on `queue`, its expected run `nanos`.
++    fn filled(queue: &CommandQueue, nanos: u64, buffer: &Buffer, word: u32) -> CommandBuffer {
++        let command_buffer = command_buffer(queue, nanos);
++        fill(&command_buffer, buffer, word);
++        command_buffer.commit().expect("a commit");
++        command_buffer
++    }
++
++    /// The first lane's signals are the test's while it lives: made as it is dropped, by
++    /// [`ungate`] or as the test unwinds, so a failed assertion leaves the device's teardown
++    /// nothing to wait for.
++    struct Gate(Arc<crate::device::Core>);
++
++    /// The first lane's signals are the test's from here.
++    fn gate(device: &Device) -> Gate {
++        (device.core().work.gate_first).store(true, Ordering::SeqCst);
++        Gate(Arc::clone(device.core()))
++    }
++
++    /// The first lane's work the test kept the signals of ends: each value signalled from the
++    /// host, in order, and the gate opened.
++    fn ungate(gate: Gate) {
++        drop(gate);
++    }
++
++    impl Drop for Gate {
++        fn drop(&mut self) {
++            let core = &self.0;
++            let mut values = std::mem::take(&mut *crate::device::lock(&core.work.gated));
++            values.sort_unstable();
++            for value in values {
++                let signal = vk::SemaphoreSignalInfo::default()
++                    .semaphore(core.done.progress)
++                    .value(value);
++                // SAFETY: the first timeline is the device's; no submission signals it while
++                // the gate is shut, and the values rise.
++                let _ = unsafe { core.device.signal_semaphore(&signal) };
++            }
++            core.work.gate_first.store(false, Ordering::SeqCst);
++        }
++    }
++
++    const LONG: u64 = 5_000_000;
++    const SHORT: u64 = 300_000;
++
++    #[test]
++    fn every_device_retires_a_fast_submission_ahead_of_first_lane_work_in_flight() {
++        each_device_with("fast_lane_ahead", options, |name, _, device| {
++            assert!(device.fast_lane(), "{name}: the lane");
++            let core = Arc::clone(device.core());
++            let (mut long_arena, mut short_arena) = (Arena::new(&device), Arena::new(&device));
++            let (a, b) = (long_arena.buffer(), short_arena.buffer());
++            let (long, short) = (queue(&device), queue(&device));
++            // A new texture's upload leads the first submission, a first-lane one: it goes
++            // ahead of it alone, on the fast lane, and the submission waits for it.
++            let made = plain(name, &device, &texels(3));
++            let before = device.counters().metrics().lane_sent;
++            let warm = filled(&long, LONG, &a, 7);
++            finished(name, &warm);
++            let added = sent(&device, &before);
++            assert_eq!(
++                (
++                    added[Road::LED_AHEAD],
++                    added[Road::CROSS],
++                    added[Road::FAST]
++                ),
++                (1, 1, 0),
++                "{name}: the uploads ahead of a bulk submission"
++            );
++            assert_eq!(word(&a), 7, "{name}");
++
++            // First-lane work that runs on: the test keeps its signal.
++            let gated = gate(&device);
++            let before = device.counters().metrics().lane_sent;
++            let submissions = device.counters().metrics().submissions;
++            let first = filled(&long, LONG, &a, 1);
++            within(name, || first.status() == CommandBufferStatus::Scheduled);
++            // A short queue's fill of another block's buffer goes fast, completes and retires
++            // ahead of it.
++            let second = filled(&short, SHORT, &b, 2);
++            finished(name, &second);
++            assert_eq!(second.error(), None, "{name}");
++            assert_eq!(word(&b), 2, "{name}");
++            assert_eq!(first.status(), CommandBufferStatus::Scheduled, "{name}");
++            let added = sent(&device, &before);
++            assert_eq!(
++                (
++                    added[Road::FAST],
++                    added[Road::AHEAD] >= 1,
++                    added[Road::KEPT_OBJECT]
++                ),
++                (1, true, 0),
++                "{name}: the short fill went fast and retired ahead: {added:?}"
++            );
++            // The completed prefix stays behind the first lane's work, and a wait for the fast
++            // value, which is one for everything up to it, does not return.
++            let value = core.work.progress();
++            assert!(core.done.completed() < value - 1, "{name}: the prefix");
++            assert!(
++                core.done.fast_completed() >= value,
++                "{name}: the fast timeline"
++            );
++            let soon = Instant::now() + Duration::from_millis(50);
++            assert!(
++                !core.wait_progress(value, Some(soon)),
++                "{name}: a wait over both lanes"
++            );
++
++            // Nothing is held. A short fill of the buffer the first lane's work writes is
++            // submitted at once, to the first lane; so is the next of its queue, whatever it
++            // uses.
++            let third = filled(&short, SHORT, &a, 3);
++            within(name, || third.status() == CommandBufferStatus::Scheduled);
++            let fourth = filled(&short, SHORT, &b, 4);
++            within(name, || fourth.status() == CommandBufferStatus::Scheduled);
++            let added = sent(&device, &before);
++            assert_eq!(
++                (
++                    added[Road::FAST],
++                    added[Road::KEPT_OBJECT],
++                    added[Road::KEPT_QUEUE]
++                ),
++                (1, 1, 1),
++                "{name}: kept on the first lane by the buffer, then by the queue: {added:?}"
++            );
++            assert_eq!(
++                device.counters().metrics().submissions - submissions,
++                4,
++                "{name}: each was submitted as it came"
++            );
++            // Another short queue's fill of another buffer is free of all that: fast again.
++            let other = queue(&device);
++            let c = short_arena.buffer();
++            let fifth = filled(&other, SHORT, &c, 5);
++            finished(name, &fifth);
++            assert_eq!(sent(&device, &before)[Road::FAST], 2, "{name}");
++            assert_eq!(third.status(), CommandBufferStatus::Scheduled, "{name}");
++            assert_eq!(fourth.status(), CommandBufferStatus::Scheduled, "{name}");
++
++            // The first lane's work ends: everything completes, in the values' order behind it.
++            ungate(gated);
++            for command_buffer in [&first, &third, &fourth] {
++                finished(name, command_buffer);
++                assert_eq!(command_buffer.error(), None, "{name}");
++            }
++            assert_eq!((word(&a), word(&b), word(&c)), (3, 4, 5), "{name}");
++            let last = core.work.progress();
++            let soon = Instant::now() + Duration::from_secs(60);
++            assert!(
++                core.wait_progress(last, Some(soon)),
++                "{name}: everything completed"
++            );
++            within(name, || core.done.completed() == last);
++            drop((warm, first, second, third, fourth, fifth, made));
++            drop((
++                a,
++                b,
++                c,
++                long_arena,
++                short_arena,
++                long,
++                short,
++                other,
++                core,
++                device,
++            ));
++        });
++    }
++
++    #[test]
++    fn every_device_orders_a_first_lane_submission_after_a_fast_one_not_known_complete() {
++        each_device_with("fast_lane_cross", options, |name, _, device| {
++            assert!(device.fast_lane(), "{name}: the lane");
++            let (mut long_arena, mut short_arena) = (Arena::new(&device), Arena::new(&device));
++            let (a, b) = (long_arena.buffer(), short_arena.buffer());
++            let (long, short, parked_queue) = (queue(&device), queue(&device), queue(&device));
++            let warm = filled(&long, LONG, &a, 7);
++            finished(name, &warm);
++
++            // The completion thread parked in a handler: it sees nothing complete.
++            let park = Arc::new(std::sync::Barrier::new(2));
++            let round = parked_queue.command_buffer().expect("a command buffer");
++            (round.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
++            let parked = Arc::clone(&park);
++            (round.add_completed_handler(move |_| {
++                parked.wait();
++                parked.wait();
++            }))
++            .expect("a handler");
++            round.commit().expect("a commit");
++            park.wait();
++            let mut release = Release::of(&park);
++
++            let before = device.counters().metrics().lane_sent;
++            let second = filled(&short, SHORT, &b, 2);
++            within(name, || second.status() == CommandBufferStatus::Scheduled);
++            let first = filled(&long, LONG, &a, 1);
++            within(name, || first.status() == CommandBufferStatus::Scheduled);
++            let added = sent(&device, &before);
++            assert_eq!(
++                (added[Road::FAST], added[Road::CROSS]),
++                (1, 1),
++                "{name}: the first lane's fill waits for the fast one before it: {added:?}"
++            );
++            release.now();
++            for command_buffer in [&first, &second, &round] {
++                finished(name, command_buffer);
++                assert_eq!(command_buffer.error(), None, "{name}");
++            }
++            assert_eq!((word(&a), word(&b)), (1, 2), "{name}");
++            // With the fast one known complete, the next first-lane submission waits for
++            // nothing.
++            let core = Arc::clone(device.core());
++            let last = core.work.progress();
++            within(name, || core.done.completed() == last);
++            let before = device.counters().metrics().lane_sent;
++            let third = filled(&long, LONG, &a, 3);
++            finished(name, &third);
++            assert_eq!(sent(&device, &before)[Road::CROSS], 0, "{name}");
++            drop((warm, first, second, third, round));
++            drop((
++                a,
++                b,
++                long_arena,
++                short_arena,
++                long,
++                short,
++                parked_queue,
++                core,
++                device,
++            ));
++        });
++    }
++
++    fn whole() -> Region {
++        Region {
++            origin: [0; 3],
++            size: [WIDTH, HEIGHT, 1],
++        }
++    }
++
++    fn descriptor() -> TextureDescriptor {
++        let mut d =
++            TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
++        d.usage = TextureUsage::RENDER_TARGET;
++        d
++    }
++
++    /// Texels of `seed`.
++    fn texels(seed: u8) -> Vec<u8> {
++        (0..TEXELS)
++            .map(|i| (i as u8).wrapping_mul(7) ^ seed)
++            .collect()
++    }
++
++    /// A plain Shared texture holding `texels`.
++    fn plain(name: &str, device: &Device, texels: &[u8]) -> Texture {
++        let mut d = descriptor();
++        d.storage_mode = StorageMode::Shared;
++        let texture = (device.new_texture_for_views(&d)).unwrap_or_else(|e| panic!("{name}: {e}"));
++        (texture.replace_region(whole(), 0, 0, texels.into(), ROW, 0))
++            .unwrap_or_else(|e| panic!("{name}: {e}"));
++        texture
++    }
++
++    /// A plain texture's image's bytes, read by the device.
++    fn image(name: &str, texture: &Texture) -> Vec<u8> {
++        let mut bytes = vec![0; TEXELS];
++        (texture.image_bytes(&mut bytes, ROW, whole(), 0, 0))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++        bytes
++    }
++
++    /// Commits a blit of `from` into `to`, whole, on `queue`, its expected run `nanos`.
++    fn blitted(queue: &CommandQueue, nanos: u64, from: &Texture, to: &Texture) -> CommandBuffer {
++        let command_buffer = command_buffer(queue, nanos);
++        let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
++        let at = TexturePlace::default();
++        (encoder.copy_from_texture(from, at, [WIDTH, HEIGHT, 1], to, at)).expect("a copy");
++        encoder.end_encoding();
++        command_buffer.commit().expect("a commit");
++        command_buffer
++    }
++
++    /// A Shared buffer of [`LEN`] bytes in a block of its own, its rows holding `texels` at
++    /// `pitch`.
++    fn surface(name: &str, device: &Device, texels: &[u8], pitch: u64) -> Buffer {
++        let block =
++            (device.take_block(MemoryClass::Shared, 1)).unwrap_or_else(|e| panic!("{name}: {e}"));
++        let buffer = (device.new_buffer(block.id, 0, LEN, Some(0)))
++            .unwrap_or_else(|e| panic!("{name}: {e}"));
++        let contents = buffer.contents().expect("host bytes");
++        for row in 0..u64::from(HEIGHT) {
++            let from = (row * ROW) as usize;
++            // SAFETY: the row lies in the buffer's bytes, which no command reads meanwhile.
++            unsafe {
++                contents
++                    .as_ptr()
++                    .add((row * pitch) as usize)
++                    .copy_from_nonoverlapping(texels[from..].as_ptr(), ROW as usize)
++            };
++        }
++        buffer
++    }
++
++    /// Two textures over one buffer's bytes, as two textures over one surface: a read of the
++    /// second meets a write of the first by the bytes, not the object.
++    #[test]
++    fn every_device_keeps_a_read_of_bytes_another_texture_writes_on_the_first_lane() {
++        each_device_with("fast_lane_aliased", options, |name, _, device| {
++            assert!(device.fast_lane(), "{name}: the lane");
++            let align = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
++                .expect("an alignment");
++            // One alignment past the device's own pitch: no linear image takes it, so each
++            // texture lives in an image of its own, copied from and to the bytes.
++            let pitch = ROW.next_multiple_of(align) + align;
++            let (x, y) = (
++                surface(name, &device, &texels(1), pitch),
++                surface(name, &device, &texels(2), pitch),
++            );
++            (device.grant_indices(IndexClass::Texture, 4096, 3)).expect("a grant");
++            let over = |buffer: &Buffer, index: u32| {
++                let texture = (buffer.new_texture(&descriptor(), Some(index), 0, pitch))
++                    .unwrap_or_else(|e| panic!("{name}: {e}"));
++                assert!(
++                    texture.copied_over().is_some(),
++                    "{name}: an image of its own"
++                );
++                texture
++            };
++            let (first_over_x, second_over_x, over_y) =
++                (over(&x, 4096), over(&x, 4097), over(&y, 4098));
++            let source = plain(name, &device, &texels(9));
++            let (from_x, from_y) = (
++                plain(name, &device, &texels(0)),
++                plain(name, &device, &texels(0)),
++            );
++            let (long, short, other) = (queue(&device), queue(&device), queue(&device));
++            // The textures' uploads go with a first submission.
++            let scratch = Arena::new(&device).buffer();
++            let warm = queue_fill(&long, &scratch, 7);
++            finished(name, &warm);
++
++            let gated = gate(&device);
++            let before = device.counters().metrics().lane_sent;
++            // First-lane work in flight writes the first texture over X: its image, and the
++            // bytes by its copy back.
++            let write = blitted(&long, LONG, &source, &first_over_x);
++            within(name, || write.status() == CommandBufferStatus::Scheduled);
++            // A short read of the other texture over X: kept on the first lane, behind it.
++            let aliased = blitted(&short, SHORT, &second_over_x, &from_x);
++            within(name, || aliased.status() == CommandBufferStatus::Scheduled);
++            // A short read of the texture over Y: fast, its copy in with it, and it retires.
++            let apart = blitted(&other, SHORT, &over_y, &from_y);
++            finished(name, &apart);
++            assert_eq!(apart.error(), None, "{name}");
++            let added = sent(&device, &before);
++            assert_eq!(
++                (
++                    added[Road::FAST],
++                    added[Road::KEPT_OBJECT],
++                    added[Road::AHEAD] >= 1
++                ),
++                (1, 1, true),
++                "{name}: the read of X's bytes kept, the read of Y's fast: {added:?}"
++            );
++            assert_eq!(aliased.status(), CommandBufferStatus::Scheduled, "{name}");
++            ungate(gated);
++            for command_buffer in [&write, &aliased] {
++                finished(name, command_buffer);
++                assert_eq!(command_buffer.error(), None, "{name}");
++            }
++            assert_eq!(
++                image(name, &from_y),
++                texels(2),
++                "{name}: Y's texels, read fast"
++            );
++            assert_eq!(
++                image(name, &from_x),
++                texels(9),
++                "{name}: the second texture over X read what the first wrote"
++            );
++            drop((warm, write, aliased, apart, scratch));
++            drop((
++                first_over_x,
++                second_over_x,
++                over_y,
++                source,
++                from_x,
++                from_y,
++                x,
++                y,
++            ));
++            drop((long, short, other, device));
++        });
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index 0bfbdcf5f..19f0274d9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -22,6 +22,7 @@ mod completion_orders;
+ mod compute;
+ mod copy_out;
+ mod copy_over;
++mod fast_lane;
+ mod cube_views;
+ mod d3d11;
+ mod deep_threadgroups;
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index b79f3916f..37de40884 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4179,6 +4179,59 @@ impl Transfer {
+     }
+ }
+ 
++/// OneiOS (rt patch 0068): where a texture's texels lie, as the lanes key what a submission
++/// reads and writes (`crate::lane`).
++pub(crate) enum LaneBody {
++    /// An image with memory of its own: its handle.
++    Image(u64),
++    /// An image of its own over a buffer's bytes, which the Shared rules copy between the two
++    /// (`crate::over`): the image, those bytes, and the texture's id there (its views share
++    /// it).
++    Copied {
++        image: u64,
++        memory: Span,
++        texture: u32,
++    },
++    /// Its buffer's bytes: a texture in place over a buffer or a texture buffer.
++    InPlace(Span),
++}
++
++impl Image {
++    /// OneiOS (rt patch 0068): the image, as the lanes key it (`crate::lane::Key`).
++    pub(crate) fn lane_key(&self) -> u64 {
++        use ash::vk::Handle;
++        self.image.as_raw()
++    }
++}
++
++impl TextureInner {
++    /// OneiOS (rt patch 0068): where its texels lie ([`LaneBody`]), and whether the consumer
++    /// placed it, or the buffer it lies in, in a heap or a surface, whose resources alias.
++    pub(crate) fn lane_body(self: &Arc<Self>) -> (LaneBody, bool) {
++        use ash::vk::Handle;
++        let image = self.image_of().map(|image| image.image.as_raw());
++        let buffer = self.named.as_ref().map(|named| &named.buffer);
++        let placed = self.heap.is_some()
++            || self.place.is_some()
++            || buffer.is_some_and(|buffer| buffer.lane_placed());
++        let body = match (self.in_place_span(), self.copied_over(), image) {
++            (Some(span), _, _) => LaneBody::InPlace(span),
++            (None, Some((_, copy)), _) if self.copied_shared() => LaneBody::Copied {
++                image: copy.image.as_raw(),
++                memory: copy.memory,
++                texture: TextureObject::id(self),
++            },
++            (None, _, Some(image)) => LaneBody::Image(image),
++            // A texture buffer: its buffer's bytes.
++            (None, _, None) => match buffer {
++                Some(buffer) => LaneBody::InPlace(buffer.span()),
++                None => LaneBody::Image(0),
++            },
++        };
++        (body, placed)
++    }
++}
++
+ impl TextureInner {
+     /// OneiOS (rt patch 0066): what a submission that keeps it uses, as the lanes stamp it
+     /// (`crate::lane`): its image, a view's being its parent's, and the buffer its bytes lie

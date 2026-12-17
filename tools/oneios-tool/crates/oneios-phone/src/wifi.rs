@@ -1,5 +1,6 @@
-//! `oneios-tool phone wifi p2p|wonder`: the staged runtime's `wifictl` on the phone, as root, beside One UI
+//! `oneios-tool phone wifi lan|throughput|bonjour|p2p|wonder`: Wi-Fi checks on the phone, as root, beside One UI
 //! (docs/hardware.md 4a, runtime/bridges/README.md).
+//! - `bonjour`: passive mDNS kernel evidence and optional native guest DNS-SD browse (no saved report).
 //! - `p2p`: read only, safe beside One UI and in a session: every radio and interface, Google's Wonder radio (its
 //!   vendor subcommands under 00:1a:11, who holds it), the verdicts, Wonder's module and files.
 //! - `wonder`: a session on Wonder's raw 802.11 path beside wlan0 (`wifictl wonder`): a monitor interface on Wonder's
@@ -8,8 +9,12 @@
 //!   Its lines are printed as they come (`adb exec-out`); wifictl ignores SIGPIPE, so a dropped adb never stops its
 //!   teardown, and the next `wonder` removes an interface a killed one left.
 //!
-//! Only the named binary runs: nothing else is read or written by this tool. The arguments are checked here before
+//! The p2p and wonder commands run only wifictl. The arguments are checked here before
 //! they reach root's shell. `--save FILE` keeps what the phone printed.
+pub(crate) mod bonjour;
+pub(crate) mod lan;
+pub(crate) mod throughput;
+
 use crate::adb::{Adb, STAGE};
 use anyhow::{bail, Context, Result};
 use std::io::{BufRead, BufReader, Write};

@@ -29,6 +29,11 @@ oneencoder.workspace = true
 oneios-display.workspace = true
 drm2kgsl-sys.workspace = true
 oneios-switches.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+cc = "1"
 
 [lints]
 workspace = true

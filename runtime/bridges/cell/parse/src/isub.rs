@@ -14,6 +14,8 @@ pub struct ActiveSub {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Subs {
+    /// Both subscription list headers appeared in the service dump, even if the lists were empty.
+    pub has_subscription_lists: bool,
     /// `Active modem count=`
     pub modems: Option<u32>,
     pub active: Vec<ActiveSub>,
@@ -47,16 +49,15 @@ enum Section {
 }
 
 impl Subs {
-    /// False when no `dumpsys isub` was read (an iOS session: zygote is stopped, the service is gone): the counts are
-    /// then unknown, not zero.
+    /// A modem count or eUICC status alone says nothing about the number of profiles.
     pub fn known(&self) -> bool {
-        self.modems.is_some() || self.euicc_enabled.is_some() || self.stored > 0 || !self.active.is_empty()
+        self.has_subscription_lists
     }
 
     /// `N active eSIM / N stored eSIM profiles (N total stored)`, or why the counts are unknown.
     pub fn esim_counts(&self) -> String {
         if !self.known() {
-            return "eSIM profile counts unknown (no dumpsys isub: Android's telephony is stopped in an iOS session; `phone sim esim` beside One UI counts them)".into();
+            return "eSIM profile counts unknown (One UI subscription lists unavailable)".into();
         }
         format!(
             "{} active eSIM / {} stored eSIM profiles ({} total stored)",
@@ -79,12 +80,13 @@ impl Subs {
             // records again under an indented "All subscriptions:" (32 records for 16 on the owner's phone).
             if line == "All subscriptions:" {
                 if matches!(section, Section::Head | Section::Active) {
+                    subs.has_subscription_lists = section == Section::Active;
                     section = Section::All;
                 }
                 continue;
             }
             if let Some(v) = line.strip_prefix("Euicc enabled=") {
-                subs.euicc_enabled = Some(v.trim() == "true");
+                subs.euicc_enabled = v.trim().parse().ok();
                 continue;
             }
             let record = line.starts_with("[SubscriptionInfoInternal:");

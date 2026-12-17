@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 11 Dec 2026 13:12:40 +0100
+Subject: [PATCH] shaderOutputViewportIndex leaves the floor: PowerVR's C-Series is above it
+
+Adapted from tiann/iDroid 4bab87218827e9e350e56895a2470362c061c0e1
+gpu/patches/metal2vulkan/0019-shaderOutputViewportIndex-leaves-the-floor-PowerVR-s.patch
+---
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 3747463ea15043c0cfdf550aad5a761b6d036484..e8220ac289dba55e44f886b48844e45073390b2f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -92,7 +92,6 @@ pub(super) fn at_the_floor() -> Queried {
+     features.core.depth_clamp = vk::TRUE;
+     features.core.large_points = vk::TRUE;
+     features.vulkan12.shader_output_layer = vk::TRUE;
+-    features.vulkan12.shader_output_viewport_index = vk::TRUE;
+     features.core.shader_int16 = vk::TRUE;
+     features.vulkan12.shader_int8 = vk::TRUE;
+     features.vulkan11.storage_buffer16_bit_access = vk::TRUE;
+@@ -449,6 +448,7 @@ fn a_device_at_the_floor_is_above_it() {
+         .chain(CLIP_DISTANCES)
+         .chain(TESS_POINT_SIZES)
+         .chain(MULTI_VIEWPORTS)
++        .chain(VIEWPORT_INDEX)
+         .chain(VERTEX_STORES)
+         .chain(QUAD_CONTROL)
+         .chain(PIXEL_INTERLOCK)
+@@ -458,7 +458,6 @@ fn a_device_at_the_floor_is_above_it() {
+     }
+     assert_eq!(enabled.core.geometry_shader, vk::FALSE);
+     assert_eq!(enabled.vulkan11.storage_input_output16, vk::FALSE);
+-    assert_eq!(enabled.vulkan12.shader_output_viewport_index, vk::TRUE);
+     assert_eq!(enabled.vulkan12.shader_output_layer, vk::TRUE);
+     assert_eq!(enabled.vulkan13.robust_image_access, vk::TRUE);
+     assert_eq!(enabled.core.independent_blend, vk::TRUE);
+@@ -532,7 +531,7 @@ fn each_missing_feature_is_named() {
+     const CORE: &str = "VkPhysicalDeviceFeatures";
+     const ROBUSTNESS2: &str = "VkPhysicalDeviceRobustness2FeaturesEXT";
+     type Clear = fn(&mut Features);
+-    let cases: [(Clear, Missing); 62] = [
++    let cases: [(Clear, Missing); 61] = [
+         (
+             |f| f.vulkan12.buffer_device_address = vk::FALSE,
+             feature(V12, "bufferDeviceAddress"),
+@@ -790,10 +789,6 @@ fn each_missing_feature_is_named() {
+             |f| f.vulkan12.shader_output_layer = vk::FALSE,
+             feature(V12, "shaderOutputLayer"),
+         ),
+-        (
+-            |f| f.vulkan12.shader_output_viewport_index = vk::FALSE,
+-            feature(V12, "shaderOutputViewportIndex"),
+-        ),
+         (
+             |f| f.core.large_points = vk::FALSE,
+             feature(CORE, "largePoints"),
+@@ -1635,6 +1630,26 @@ fn the_fill_mode_feature_is_enabled_where_reported() {
+         .contains(&VkFeature::FillModeNonSolid));
+ }
+
++/// A device without `shaderOutputViewportIndex` is above the floor, and neither it nor the
++/// translator's description is given the feature: with `multiViewport` the translator refuses a
++/// vertex function's `[[viewport_array_index]]` there (`Feature::ShaderOutputViewportIndex`), and
++/// without it the function stores no index.
++#[test]
++fn a_device_without_the_viewport_index_output_meets_the_floor() {
++    use crate::floor::shader_enables;
++    use metal2vulkan::device::VkFeature;
++    let mut device = at_the_floor();
++    device.features.vulkan12.shader_output_viewport_index = vk::FALSE;
++    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert_eq!(
++        capabilities.features.vulkan12.shader_output_viewport_index,
++        vk::FALSE
++    );
++    assert!(!shader_enables(&capabilities)
++        .features
++        .contains(&VkFeature::ShaderOutputViewportIndex));
++}
++
+ /// A device without `alphaToOne` is above the floor, and neither it nor the translator's
+ /// description is given the feature, so the translator refuses `alphaToOneEnabled` there
+ /// (`Feature::AlphaToOne`); a device that reports it is given it, and the translator sees it.
+@@ -2426,6 +2441,10 @@ fn the_readme_states_the_floor() {
+             ["Multi-viewport feature", "Structure", "Used for"],
+             MULTI_VIEWPORTS,
+         ),
++        (
++            ["Viewport-index feature", "Structure", "Used for"],
++            VIEWPORT_INDEX,
++        ),
+         (
+             ["Vertex-store feature", "Structure", "Used for"],
+             VERTEX_STORES,

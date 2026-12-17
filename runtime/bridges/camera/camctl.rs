@@ -3,6 +3,7 @@
 //!
 //! ```text
 //!   camctl [options] list                     the cameras of the back end, with the role each one gets
+//!   camctl [options] inventory                read-only oneios-camera-v1 records for native profile selection
 //!   camctl [options] capture                  opens a camera, takes frames out of the ring, writes one as a PNG
 //!   camctl [options] helper PATH              the same through the helper process (PATH = oneios-camera), the
 //!                                             way xnuhost uses it: socket, ring descriptor, frame notes
@@ -193,7 +194,7 @@ fn report(s: &Stats, f: &OcFrame, nv12: &[u8], out: &str, raw: Option<&str>, ope
     0
 }
 
-const USAGE: &str = "usage: camctl [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | capture | helper PATH-TO-oneios-camera | torch off|1..100";
+const USAGE: &str = "usage: camctl [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | inventory | capture | helper PATH-TO-oneios-camera | torch off|1..100";
 
 struct Options {
     backend: String,
@@ -288,7 +289,7 @@ fn options(args: &[String]) -> Option<Options> {
                 o.raw = Some(v.to_owned());
                 i += 1;
             }
-            ("list" | "capture", _) if o.command.is_empty() => o.command = a.to_owned(),
+            ("list" | "inventory" | "capture", _) if o.command.is_empty() => o.command = a.to_owned(),
             ("helper", Some(v)) if o.command.is_empty() => {
                 o.command = a.to_owned();
                 o.helper = Some(v.to_owned());
@@ -354,6 +355,7 @@ fn helper_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
     let n = Arc::clone(&notes);
     camera.listen(Some(Arc::new(move |event| match event {
         Event::Frame => n.note(),
+        Event::StillFrame(_) => {}
         Event::State(status) if status != 0 => n.end(status),
         Event::State(_) => {}
     })));
@@ -472,6 +474,21 @@ pub fn main() -> i32 {
         eprintln!("{USAGE}");
         return 2;
     };
+    if o.command == "inventory" {
+        let cameras = match crate::core::inventory(&o.backend) {
+            Ok(cameras) => cameras,
+            Err(e) => {
+                eprintln!("{}: no inventory: {}", o.backend, strerror(e));
+                return 1;
+            }
+        };
+        let mut emitted = false;
+        for line in cameras.iter().filter_map(CamInfo::inventory_line) {
+            println!("{line}");
+            emitted = true;
+        }
+        return i32::from(!emitted);
+    }
     let name = o.which.strip_prefix("id:").unwrap_or(&o.which);
     let default_out = truncate(&format!("/data/local/tmp/oneios-camera-{name}.png"), 127).to_owned();
     let out = o.out.clone().unwrap_or(default_out);

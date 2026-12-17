@@ -1,0 +1,24 @@
+# EXTREME: Instagram (start on its feed): 40 flicks 30 ms apart, tab hopping (home, reels, search, profile, home)
+# 3 times, reels flicked, search grid flicked; the tab bar is at y 93.1 (home 10.3, reels 30, search 69.7,
+# profile 89.4; the paper plane at 50 is never touched)
+repeat 30
+swipe 50 82 50 18 70 5; wait 30
+end
+repeat 10
+swipe 50 18 50 82 70 5; wait 30
+end
+repeat 3
+tap 30 93.1; wait 150               # reels
+tap 69.7 93.1; wait 150             # search
+tap 89.4 93.1; wait 150             # profile
+tap 10.3 93.1; wait 150             # home
+end
+tap 30 93.1; wait 400               # reels flicked
+repeat 12
+swipe 50 75 50 20 80 5; wait 60
+end
+tap 69.7 93.1; wait 400             # search grid flicked
+repeat 15
+swipe 50 80 50 25 70 5; wait 30
+end
+tap 10.3 93.1                       # home

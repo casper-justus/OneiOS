@@ -1,0 +1,11 @@
+# Home pages, Spotlight, Control Center, Notification Center back to back; one pass is about 2.5 s
+repeat 3
+swipe 90 50 10 50 80 6; wait 60     # next home page
+swipe 10 50 90 50 80 6; wait 60     # back
+swipe 50 40 50 65 100 6; wait 250   # Spotlight
+swipe 50 99.5 50 60 120 6; wait 100 # home
+swipe 92 0.5 92 45 120 6; wait 250  # Control Center
+swipe 50 99.5 50 60 120 6; wait 100 # closed
+swipe 30 0.5 30 60 120 6; wait 250  # Notification Center
+swipe 50 99.5 50 60 120 6; wait 100 # closed
+end

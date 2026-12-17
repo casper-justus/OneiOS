@@ -1,0 +1,358 @@
+# OneiOS rt patch 0067: the lane census asked the other way, a second, higher lane for the short work.
+#
+# zm162 (metal-q5, 0066's GN rows): in a photograph's 10 s cameracaptured sent 364 submissions of 1465 ms expected GPU
+# run, 88 of them (1383 ms) of bulk queues, and only 10 (403 ms) could go to a low lane: 70 are not plain (46 with
+# copies between buffers and textures, the rest fences and heaps). The long work is not what can move. The short work
+# is 276 submissions of 82 ms: the preview. This patch counts where each submission would go with a fast lane
+# (crate::lane::Fasts, Metrics::lane_fast, 16 words): fast where its queue's command buffers are known to run under
+# 1 ms, it is plain, and none of its objects is in use by a first-lane submission in flight; else the first lane, by
+# why (kept by an object, not plain and which kind); and the first-lane submissions that would wait for fast work.
+# No behaviour change: every submission goes to the device's one queue.
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index dbe692d..c96c479 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -869,6 +869,7 @@ struct Atomics {
+     bound_lifted: AtomicU64,
+     sent_past_bound: AtomicU64,
+     lane_census: [AtomicU64; crate::lane::Census::WORDS],
++    lane_fast: [AtomicU64; crate::lane::Fast::WORDS],
+     maker_wait_max_nanos: AtomicU64,
+     maker_memory_calls: AtomicU64,
+     maker_yields: AtomicU64,
+@@ -1686,6 +1687,16 @@ impl Counters {
+         }
+     }
+ 
++    /// OneiOS (rt patch 0067): a submission goes; `words` is what it adds to
++    /// [`Metrics::lane_fast`] (`crate::lane::Fasts::counts`).
++    pub(crate) fn lane_fast(&self, words: &[u64; crate::lane::Fast::WORDS]) {
++        for (total, &word) in self.atomics.lane_fast.iter().zip(words) {
++            if word != 0 {
++                total.fetch_add(word, Relaxed);
++            }
++        }
++    }
++
+     /// A pass of the block-maker thread over the pool ([`Metrics::maker_passes`]).
+     pub(crate) fn maker_pass(&self) {
+         self.atomics.maker_passes.fetch_add(1, Relaxed);
+@@ -2267,6 +2278,7 @@ impl Counters {
+             bound_lifted: a.bound_lifted.load(Relaxed),
+             sent_past_bound: a.sent_past_bound.load(Relaxed),
+             lane_census: (a.lane_census.each_ref()).map(|n| n.load(Relaxed)),
++            lane_fast: (a.lane_fast.each_ref()).map(|n| n.load(Relaxed)),
+             maker_wait_max_nanos: a.maker_wait_max_nanos.load(Relaxed),
+             maker_memory_calls: a.maker_memory_calls.load(Relaxed),
+             maker_yields: a.maker_yields.load(Relaxed),
+@@ -3080,6 +3092,17 @@ pub struct Metrics {
+     /// aliased placements (one may count in several); [12] the first-lane submissions that
+     /// would wait for a low-lane one in flight, and [13] those of them of queues not bulk.
+     pub lane_census: [u64; crate::lane::Census::WORDS],
++    /// OneiOS (rt patch 0067): where the queues' submissions would go with a second, *higher*
++    /// `VkQueue` for the short work (`crate::lane::Fasts`); all go to the one queue. [0], [1]
++    /// the submissions that would go to the fast lane (their queue's command buffers known to
++    /// run under 1 ms, plain, none of their objects in use by a first-lane submission in
++    /// flight) and the sum of their expected GPU runs in nanoseconds; [2] those of them led by
++    /// uploads; [3], [4] the short, plain ones an object in use on the first lane keeps there;
++    /// [5], [6] the short ones not plain, and why: [7] an event, [8] a copy or an upload's
++    /// textures, [9] a presentation or an imported plane, [10] a fence, a heap's block or
++    /// aliased placements; [11] the first-lane submissions that would wait for a fast one in
++    /// flight.
++    pub lane_fast: [u64; crate::lane::Fast::WORDS],
+     /// The longest of those waits, in nanoseconds of [`host_time`](crate::host_time); a maximum
+     /// since the device was made, so the difference of two reads does not apply to it.
+     pub maker_wait_max_nanos: u64,
+diff --git a/crates/metal2vulkan-runtime/src/lane.rs b/crates/metal2vulkan-runtime/src/lane.rs
+index b0ef5da..69d763b 100644
+--- a/crates/metal2vulkan-runtime/src/lane.rs
++++ b/crates/metal2vulkan-runtime/src/lane.rs
+@@ -183,10 +183,209 @@ impl Lanes {
+     }
+ }
+ 
++/// OneiOS (rt patch 0067): the same question asked the other way: a second, *higher* lane (the
++/// fast lane) for the short work, the long work staying where it is. zm162's census: of a
++/// photograph's 1383 ms of bulk work only 403 ms could go to a low lane (the rest copies between
++/// buffers and textures, fences and heaps), so the long work is not what moves; the preview's
++/// 82 ms a 10 s is. A submission would go to the fast lane only where
++///
++/// - its queue is not bulk ([`bulk`]): a command buffer of it is known to run under
++///   [`BULK_RUN`];
++/// - it is plain ([`Kind`]);
++/// - none of the objects it keeps was last used by a submission of the first lane still in
++///   flight (it would have to follow that one, so it goes to the first lane, as today).
++///
++/// A first-lane submission that uses what a fast one in flight used waits for the fast lane (a
++/// cross: short, the fast work runs ahead). Counted in
++/// [`Metrics::lane_fast`](crate::Metrics::lane_fast); every submission still goes to the
++/// device's one queue.
++#[derive(Default)]
++pub(crate) struct Fasts {
++    stamps: HashMap<u64, (bool, u64)>,
++}
++
++/// Where a submission would go with a fast lane ([`Fasts::place`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Sped {
++    /// The fast lane.
++    Fast,
++    /// The first lane: its queue is bulk.
++    Bulk,
++    /// The first lane: not bulk, not plain.
++    NotPlain,
++    /// The first lane: not bulk and plain, with an object a first-lane submission in flight
++    /// used.
++    Kept,
++}
++
++/// The index of [`Metrics::lane_fast`](crate::Metrics::lane_fast).
++pub(crate) struct Fast;
++
++impl Fast {
++    pub(crate) const FAST: usize = 0;
++    pub(crate) const FAST_RUN: usize = 1;
++    pub(crate) const LED: usize = 2;
++    pub(crate) const KEPT: usize = 3;
++    pub(crate) const KEPT_RUN: usize = 4;
++    pub(crate) const NOT_PLAIN: usize = 5;
++    pub(crate) const NOT_PLAIN_RUN: usize = 6;
++    pub(crate) const EVENT: usize = 7;
++    pub(crate) const COPY: usize = 8;
++    pub(crate) const PRESENT: usize = 9;
++    pub(crate) const ORDER: usize = 10;
++    pub(crate) const CROSS: usize = 11;
++    pub(crate) const WORDS: usize = 16;
++}
++
++impl Fasts {
++    /// As [`Lanes::place`], for the fast lane: where the submission would go, and whether it
++    /// would wait on the first lane for fast work in flight. Its objects are stamped with its
++    /// lane and value.
++    pub(crate) fn place(
++        &mut self,
++        bulk: bool,
++        kinds: u8,
++        keys: &[u64],
++        value: u64,
++        reached: u64,
++    ) -> (Sped, bool) {
++        let (mut first, mut fast) = (false, false);
++        for key in keys {
++            if let Some(&(lane, at)) = self.stamps.get(key) {
++                if at > reached {
++                    match lane {
++                        true => fast = true,
++                        false => first = true,
++                    }
++                }
++            }
++        }
++        let placed = match (bulk, kinds, first) {
++            (true, _, _) => Sped::Bulk,
++            (false, 0, false) => Sped::Fast,
++            (false, 0, true) => Sped::Kept,
++            (false, _, _) => Sped::NotPlain,
++        };
++        let on_fast = placed == Sped::Fast;
++        if self.stamps.len() + keys.len() > STAMPS {
++            self.stamps.retain(|_, &mut (_, at)| at > reached);
++        }
++        for &key in keys {
++            self.stamps.insert(key, (on_fast, value));
++        }
++        (placed, !on_fast && fast)
++    }
++
++    /// The words `placed` and `cross` add to, for a submission of expected run `run` nanoseconds
++    /// (0 where not known), not plain by `kinds`, `led` by uploads the device owed (with two
++    /// lanes they would go with it only where they too keep nothing of the first lane's).
++    pub(crate) fn counts(
++        placed: Sped,
++        cross: bool,
++        kinds: u8,
++        run: u64,
++        led: bool,
++    ) -> [u64; Fast::WORDS] {
++        let mut words = [0; Fast::WORDS];
++        match placed {
++            Sped::Fast => {
++                words[Fast::FAST] = 1;
++                words[Fast::FAST_RUN] = run;
++                words[Fast::LED] = u64::from(led);
++            }
++            Sped::Kept => {
++                words[Fast::KEPT] = 1;
++                words[Fast::KEPT_RUN] = run;
++            }
++            Sped::NotPlain => {
++                words[Fast::NOT_PLAIN] = 1;
++                words[Fast::NOT_PLAIN_RUN] = run;
++                words[Fast::EVENT] = u64::from(kinds & Kind::EVENT != 0);
++                words[Fast::COPY] = u64::from(kinds & Kind::COPY != 0);
++                words[Fast::PRESENT] = u64::from(kinds & Kind::PRESENT != 0);
++                words[Fast::ORDER] = u64::from(kinds & Kind::ORDER != 0);
++            }
++            Sped::Bulk => {}
++        }
++        words[Fast::CROSS] = u64::from(cross);
++        words
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    /// The preview and a photograph, with a fast lane: the preview's plain work goes fast past
++    /// the photograph's in flight; what uses an object the first lane has in flight stays
++    /// behind it, and what follows on those objects with it; the photograph's work that reads
++    /// what the preview wrote waits for the fast lane.
++    #[test]
++    fn a_submission_goes_fast_only_where_short_plain_and_free_of_the_first_lane() {
++        let mut fasts = Fasts::default();
++        let (preview, still, shared) = (1, 2, 3);
++        assert_eq!(
++            fasts.place(true, 0, &[still, shared], 1, 0),
++            (Sped::Bulk, false)
++        );
++        assert_eq!(fasts.place(false, 0, &[preview], 2, 0), (Sped::Fast, false));
++        assert_eq!(
++            fasts.place(false, Kind::COPY, &[preview], 3, 0),
++            (Sped::NotPlain, true)
++        );
++        // `preview` is now in use on the first lane (value 3): the next one follows it there.
++        assert_eq!(fasts.place(false, 0, &[preview], 4, 2), (Sped::Kept, false));
++        // Once 4 has ended the preview goes fast again, the photograph still in flight or not.
++        assert_eq!(fasts.place(false, 0, &[preview], 5, 4), (Sped::Fast, false));
++        // The photograph reading the preview's picture waits for the fast lane.
++        assert_eq!(
++            fasts.place(true, 0, &[still, preview], 6, 4),
++            (Sped::Bulk, true)
++        );
++        // A short job with what the photograph has in flight stays behind it.
++        assert_eq!(
++            fasts.place(false, 0, &[still, 9], 7, 5),
++            (Sped::Kept, false)
++        );
++        assert_eq!(fasts.place(false, 0, &[still], 8, 7), (Sped::Fast, false));
++    }
++
++    #[test]
++    fn the_fast_census_counts_a_short_submission_once_and_a_bulk_one_only_as_a_cross() {
++        let fast = Fasts::counts(Sped::Fast, false, 0, 300_000, true);
++        assert_eq!(
++            (fast[Fast::FAST], fast[Fast::FAST_RUN], fast[Fast::LED]),
++            (1, 300_000, 1)
++        );
++        let kept = Fasts::counts(Sped::Kept, true, 0, 300_000, false);
++        assert_eq!(
++            (kept[Fast::KEPT], kept[Fast::KEPT_RUN], kept[Fast::CROSS]),
++            (1, 300_000, 1)
++        );
++        let not = Fasts::counts(
++            Sped::NotPlain,
++            false,
++            Kind::COPY | Kind::PRESENT,
++            200_000,
++            false,
++        );
++        assert_eq!(
++            [
++                Fast::NOT_PLAIN,
++                Fast::NOT_PLAIN_RUN,
++                Fast::EVENT,
++                Fast::COPY,
++                Fast::PRESENT,
++                Fast::ORDER
++            ]
++            .map(|word| not[word]),
++            [1, 200_000, 0, 1, 1, 0]
++        );
++        let bulk = Fasts::counts(Sped::Bulk, true, Kind::COPY, 4_000_000, true);
++        assert_eq!(bulk.iter().sum::<u64>(), 1);
++        assert_eq!(bulk[Fast::CROSS], 1);
++    }
++
+     #[test]
+     fn a_queue_is_bulk_with_no_run_known_or_a_long_one() {
+         assert!(bulk(None));
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 2b21944..1b4c053 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -283,6 +283,8 @@ pub(crate) struct WorkState {
+     /// OneiOS (rt patch 0066): the last use of each object, by the lane its submission would
+     /// take (`crate::lane`), and the list a submission's objects are gathered into.
+     lanes: crate::lane::Lanes,
++    /// OneiOS (rt patch 0067): and with a second, higher one.
++    fasts: crate::lane::Fasts,
+     lane_keys: Vec<u64>,
+     /// OneiOS (rt patch 0063): where the last submission's share of the device's `VkQueue`
+     /// began, in the nanoseconds of expected GPU run its queues' shares are counted in
+@@ -736,6 +738,7 @@ impl Work {
+                 reached: 0,
+                 fenced: false,
+                 lanes: crate::lane::Lanes::default(),
++                fasts: crate::lane::Fasts::default(),
+                 lane_keys: Vec::new(),
+                 served: 0,
+                 carried: VecDeque::new(),
+@@ -2464,8 +2467,10 @@ impl WorkState {
+             (fifo.entries.front().filter(|_| partial)).and_then(|entry| entry.pending.as_ref());
+         let kinds = batch.lane_use(head, &mut self.lane_keys);
+         let bulk = crate::lane::bulk(fifo.queue.expected_run());
+-        let (placed, cross) =
+-            (self.lanes).place(bulk, kinds, &self.lane_keys, value, self.reached.max(core.done.reached()));
++        let reached = self.reached.max(core.done.reached());
++        let (placed, cross) = (self.lanes).place(bulk, kinds, &self.lane_keys, value, reached);
++        // OneiOS (rt patch 0067): and with a second, higher one for the short work.
++        let (sped, waits) = (self.fasts).place(bulk, kinds, &self.lane_keys, value, reached);
+         let run = match batch.run {
+             u64::MAX => 0,
+             run => run,
+@@ -2478,6 +2483,13 @@ impl WorkState {
+             run,
+             !uploads.is_empty(),
+         ));
++        (core.counters).lane_fast(&crate::lane::Fasts::counts(
++            sped,
++            waits,
++            kinds,
++            run,
++            !uploads.is_empty(),
++        ));
+         Some((value, uploads, batch))
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index 5ca6dd8..459b058 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -2733,6 +2733,7 @@ pub(crate) mod on_device {
+             park.wait();
+             let mut release = Release::of(&park);
+             let before = device.counters().metrics().lane_census;
++            let fast_before = device.counters().metrics().lane_fast;
+             let first = queue_fill(&bulk, &buffer, 1);
+             within(name, || first.status() != CommandBufferStatus::Committed);
+             let second = short.command_buffer().expect("a command buffer");
+@@ -2756,6 +2757,18 @@ pub(crate) mod on_device {
+                 "{name}: the short queue's fill uses the buffer of the low one in flight \
+                  (or the GPU had ended it): {crossed:?}"
+             );
++            // OneiOS (rt patch 0067): with a fast lane instead, the short fill is the one that
++            // would move, and here it may not: the buffer is the bulk fill's, in flight on the
++            // first lane.
++            use crate::lane::Fast;
++            let fast_now = device.counters().metrics().lane_fast;
++            let sped = [Fast::FAST, Fast::KEPT, Fast::NOT_PLAIN, Fast::CROSS]
++                .map(|word| fast_now[word] - fast_before[word]);
++            assert!(
++                sped == [0, 1, 0, 0] || (fenced && sped == [1, 0, 0, 0]),
++                "{name}: the short queue's fill is kept behind the bulk one in flight on its \
++                 buffer (or the GPU had ended it): {sped:?}"
++            );
+             release.now();
+             for command_buffer in [&first, &second, &round] {
+                 finished(name, command_buffer);

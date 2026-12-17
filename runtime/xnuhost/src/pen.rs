@@ -471,8 +471,7 @@ impl<S: EventSink> Source<S> {
     /// button) goes at once, with the newest position. Any other frame goes when period_ns has passed since the last
     /// send; until then it is held, a newer one replaces it (counted as coalesced), and [`tick`](Self::tick) sends the
     /// held one when its time comes. The pressure sent is the most of the frames folded together while the tip was
-    /// down. A hovering frame within a pixel of the one last sent is not sent at all. A frame like the last one sent
-    /// is not sent (unchanged).
+    /// down. Subpixel hover motion is suppressed when height and tilt are unchanged. Identical frames are dropped.
     fn frame(&mut self, n: &Sample, at: i64) {
         self.account(n, at);
         let o = self.sent;
@@ -496,7 +495,7 @@ impl<S: EventSink> Source<S> {
             self.held_pressure = 0;
             return;
         }
-        if !n.touch {
+        if !n.touch && n.distance == o.distance && n.tilt_x == o.tilt_x && n.tilt_y == o.tilt_y {
             let (dx, dy) = (n.x - o.x, n.y - o.y);
             if dx < self.pixel_x && dx > -self.pixel_x && dy < self.pixel_y && dy > -self.pixel_y {
                 self.stats.still += 1;

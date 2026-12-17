@@ -46,7 +46,9 @@ pub enum DecEvent {
     Format(CapLayout),
     /// A picture in CAPTURE buffer `index`: `bytes` used (0 with `error`), the frame's pts, how long it was in the
     /// decoder (us; 0 not known).
-    Frame { index: u32, bytes: u32, pts: i64, error: bool, decode_us: u32 },
+    /// `decode_us`: from the frame's feed to its picture placed; of it `wait_us` from the codec's output to a CAPTURE
+    /// buffer of the guest's free for it, and `place_us` the copy into that buffer (rt-spam3; 0 from an older helper)
+    Frame { index: u32, bytes: u32, pts: i64, error: bool, decode_us: u32, wait_us: u32, place_us: u32 },
     /// The drain is over: every frame fed before it came out.
     Eos,
 }
@@ -214,6 +216,63 @@ impl OutLayout {
         }
         Some(used)
     }
+
+    /// [`OutLayout::place`] in `threads` strips of rows (decoder-place-threads, rt-spam3, 2026-12-13): each strip's luma
+    /// and chroma rows copied on a thread of its own (the first on the caller's), so a 1080x1920 picture (3 MiB, read
+    /// from MediaCodec's output buffer) is never one thread's copy on the frame path. Each row's `width` samples, as
+    /// `place` copies them (its one-copy path also copies the rows' padding, which the picture does not use). One thread
+    /// or fewer: `place`.
+    pub fn place_split(&self, src: &[u8], dst: &mut [u8], threads: usize) -> Option<usize> {
+        if threads <= 1 {
+            return self.place(src, dst);
+        }
+        let cap = self.capture();
+        let used = cap.bytes() as usize;
+        if dst.len() < used || src.len() < self.source_bytes() {
+            return None;
+        }
+        let (stride, cstride) = (self.stride as usize, cap.stride as usize);
+        let (w, h, ch) = (self.width as usize, self.height as usize, self.height.div_ceil(2) as usize);
+        let (left, top, sample) = ((self.left * self.sample) as usize, self.top as usize, self.sample as usize);
+        let chroma_src = stride * self.slice as usize;
+        let (luma, chroma) = dst[..used].split_at_mut(cstride * h);
+        // rows `first..` of a plane (`plane`: its first source byte, `y0`: its first source row) into `to`
+        let rows = |plane: usize, y0: usize, first: usize, to: &mut [u8]| {
+            for (r, out) in to.chunks_mut(cstride).enumerate() {
+                let at = plane + (y0 + first + r) * stride + left;
+                let from = &src[at..at + w * sample];
+                if sample == 1 {
+                    out[..w].copy_from_slice(from);
+                } else {
+                    for (t, s) in out[..w].iter_mut().zip(from.as_chunks::<2>().0) {
+                        *t = s[1]; // the 10-bit sample's top 8 bits
+                    }
+                }
+            }
+        };
+        let (per_l, per_c) = (h.div_ceil(threads).max(1), ch.div_ceil(threads).max(1));
+        let mut lumas: Vec<_> = luma.chunks_mut(per_l * cstride).map(Some).collect();
+        let mut chromas: Vec<_> = chroma.chunks_mut(per_c * cstride).map(Some).collect();
+        let strip = |k: usize, l: Option<&mut [u8]>, c: Option<&mut [u8]>| {
+            if let Some(l) = l {
+                rows(0, top, k * per_l, l);
+            }
+            if let Some(c) = c {
+                rows(chroma_src, top / 2, k * per_c, c);
+            }
+        };
+        let strip = &strip;
+        std::thread::scope(|s| {
+            for k in 1..threads {
+                let (l, c) = (lumas.get_mut(k).and_then(Option::take), chromas.get_mut(k).and_then(Option::take));
+                if l.is_some() || c.is_some() {
+                    s.spawn(move || strip(k, l, c));
+                }
+            }
+            strip(0, lumas.first_mut().and_then(Option::take), chromas.first_mut().and_then(Option::take));
+        });
+        Some(used)
+    }
 }
 
 /// Finds the index of the next `00 00 01` Annex-B start code at or after `i` using a 3-byte skip whenever `data[i + 2]`
@@ -274,7 +333,7 @@ fn nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// AV1's leb128 at `data[at..]`: the value and its length.
-fn leb128(data: &[u8], at: usize) -> Option<(u64, usize)> {
+pub fn leb128(data: &[u8], at: usize) -> Option<(u64, usize)> {
     let mut value = 0u64;
     for i in 0..8 {
         let b = *data.get(at + i)?;
@@ -318,7 +377,12 @@ pub fn stream_headers(codec: u32, data: &[u8]) -> Option<Vec<u8>> {
                     break;
                 }
                 if kind == 1 {
-                    out.extend_from_slice(&data[at..end]); // OBU_SEQUENCE_HEADER
+                    // OBU_SEQUENCE_HEADER; decoder-av1-seq: only the last one (a frame after the av1C's may carry its own, and the
+                    // two may differ: Instagram's do), the one the decoder must see again after a drain
+                    if crate::switches::decoder_av1_seq() {
+                        out.clear();
+                    }
+                    out.extend_from_slice(&data[at..end]);
                 }
                 at = end;
             }
@@ -326,6 +390,191 @@ pub fn stream_headers(codec: u32, data: &[u8]) -> Option<Vec<u8>> {
         _ => {}
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// AV1's leb128 of `value`, at most 8 bytes.
+fn leb128_bytes(mut value: u64, out: &mut Vec<u8>) {
+    loop {
+        let b = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// decoder-av1-sizes: the frame with every OBU given its size field (the low-overhead format), or None when every OBU
+/// has one already (nothing copied). Only the last OBU can lack it (it runs to the end), as AV1 in ISOBMFF allows for a
+/// sample's last OBU. A frame that does not parse is left as it is (None).
+pub fn av1_sized(data: &[u8]) -> Option<Vec<u8>> {
+    let mut at = 0;
+    while at < data.len() {
+        let header = data[at];
+        let extension = usize::from(header & 4 != 0);
+        if header & 2 == 0 {
+            let payload = at + 1 + extension;
+            if payload > data.len() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(data.len() + 8);
+            out.extend_from_slice(&data[..at]);
+            out.push(header | 2);
+            out.extend_from_slice(&data[at + 1..payload]);
+            leb128_bytes((data.len() - payload) as u64, &mut out);
+            out.extend_from_slice(&data[payload..]);
+            return Some(out);
+        }
+        let (size, length) = leb128(data, at + 1 + extension)?;
+        at = (at + 1 + extension + length).checked_add(usize::try_from(size).ok()?)?;
+    }
+    None
+}
+
+/// decoder-av1-seq (2026-12-13): an AV1 frame that starts with more than one sequence header OBU (after any temporal
+/// delimiters) keeps only the last, or None when it has at most one (nothing copied). The guest puts the av1C's
+/// configOBUs (a sequence header) before the first frame of a session; a frame that carries its own then has two, and
+/// when they differ (Instagram's: the av1C's is not the stream's) Qualcomm's AV1 decoder gives no picture at all.
+/// The last one is the stream's own, the one its frames were coded against.
+pub fn av1_one_sequence_header(data: &[u8]) -> Option<Vec<u8>> {
+    let mut at = 0;
+    let mut headers = Vec::new();
+    while at < data.len() {
+        let header = data[at];
+        let (kind, extension) = ((header >> 3) & 0xf, usize::from(header & 4 != 0));
+        if header & 2 == 0 || !matches!(kind, 1 | 2) {
+            break; // the first OBU that is neither a sequence header nor a temporal delimiter (or has no size)
+        }
+        let (size, length) = leb128(data, at + 1 + extension)?;
+        let end = (at + 1 + extension + length).checked_add(usize::try_from(size).ok()?)?;
+        if end > data.len() {
+            return None;
+        }
+        if kind == 1 {
+            headers.push((at, end));
+        }
+        at = end;
+    }
+    if headers.len() < 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut from = 0;
+    for &(start, end) in &headers[..headers.len() - 1] {
+        out.extend_from_slice(&data[from..start]);
+        from = end;
+    }
+    out.extend_from_slice(&data[from..]);
+    Some(out)
+}
+
+/// A lasting line's part, once a decoder session (2026-12-13): an AV1 frame's OBUs as fed by the guest (type, size or
+/// "to the end" for one without its size field, at most 8) and its first 16 bytes, to compare with what an IVF feeds.
+pub fn av1_describe(data: &[u8]) -> String {
+    let mut obus = Vec::new();
+    let mut at = 0;
+    while at < data.len() && obus.len() < 8 {
+        let header = data[at];
+        let (kind, extension) = ((header >> 3) & 0xf, usize::from(header & 4 != 0));
+        if header & 2 == 0 {
+            obus.push(format!(
+                "{kind} to the end ({} bytes, no size field)",
+                data.len().saturating_sub(at + 1 + extension)
+            ));
+            break;
+        }
+        match leb128(data, at + 1 + extension) {
+            Some((size, length)) => {
+                obus.push(format!("{kind} size {size}"));
+                at = at.saturating_add(1 + extension + length).saturating_add(size as usize);
+            }
+            None => {
+                obus.push(format!("{kind} size unreadable"));
+                break;
+            }
+        }
+    }
+    let head: Vec<String> = data.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!("{} bytes, OBUs (type, size): {}; first bytes {}", data.len(), obus.join(", "), head.join(" "))
+}
+
+/// decoder-dump: an IVF file's 32-byte header (the codec's fourcc, the size; the frame count left 0, which readers ignore).
+pub fn ivf_header(codec: u32, width: u32, height: u32) -> [u8; 32] {
+    let mut h = [0u8; 32];
+    h[..4].copy_from_slice(b"DKIF");
+    h[6] = 32;
+    h[8..12].copy_from_slice(if codec == MEDIA_PIXFMT_VP9 { b"VP90" } else { b"AV01" });
+    h[12..14].copy_from_slice(&(width.min(0xffff) as u16).to_le_bytes());
+    h[14..16].copy_from_slice(&(height.min(0xffff) as u16).to_le_bytes());
+    h[16..20].copy_from_slice(&30u32.to_le_bytes());
+    h[20..24].copy_from_slice(&1u32.to_le_bytes());
+    h
+}
+
+/// decoder-dump: one session's frames as the guest fed them, saved as an IVF file ([`crate::switches::decoder_dump`]).
+pub struct Dump {
+    file: std::fs::File,
+    frames: u32,
+    pub path: String,
+}
+
+static DUMP_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+impl Dump {
+    /// A new file for a VP9 or AV1 session (None: another codec, the helper's files used up, or the file not made).
+    pub fn open(codec: u32, width: u32, height: u32) -> Option<Dump> {
+        if codec != MEDIA_PIXFMT_AV1 && codec != MEDIA_PIXFMT_VP9 {
+            return None;
+        }
+        let n = DUMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n >= crate::switches::DUMP_FILES {
+            return None;
+        }
+        let dir = crate::switches::DUMP_DIR;
+        std::fs::create_dir_all(dir).ok()?;
+        let kind = if codec == MEDIA_PIXFMT_VP9 { "vp9" } else { "av1" };
+        let path = format!("{dir}/{kind}-{width}x{height}-{}-{n}.ivf", std::process::id());
+        let mut file = std::fs::File::create(&path).ok()?;
+        std::io::Write::write_all(&mut file, &ivf_header(codec, width, height)).ok()?;
+        Some(Dump { file, frames: 0, path })
+    }
+
+    /// A frame (its pts kept); false once the session has [`crate::switches::DUMP_FRAMES`] or a write failed.
+    pub fn frame(&mut self, data: &[u8], pts: i64) -> bool {
+        if self.frames >= crate::switches::DUMP_FRAMES {
+            return false;
+        }
+        self.frames += 1;
+        let mut h = [0u8; 12];
+        h[..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        h[4..].copy_from_slice(&pts.to_le_bytes());
+        std::io::Write::write_all(&mut self.file, &h).is_ok() && std::io::Write::write_all(&mut self.file, data).is_ok()
+    }
+}
+
+/// AV1's temporal delimiter OBU (obu_type 2, obu_has_size_field 1, obu_size 0): what starts a temporal unit in the
+/// low-overhead format. AV1 in MP4 (and so VideoToolbox's samples) leaves it out; decoder-av1-td puts it back.
+pub const AV1_TD: [u8; 2] = [0x12, 0x00];
+
+/// Whether an AV1 frame starts with a temporal delimiter OBU (obu_type 2).
+pub fn starts_with_td(data: &[u8]) -> bool {
+    data.first().is_some_and(|b| (b >> 3) & 0xf == 2)
+}
+
+/// The line a decoder session says at its first AV1 frame without a temporal delimiter (rt-av1; once a session).
+pub fn td_line(what: &str, added: bool) -> String {
+    if added {
+        format!(
+            "decoder: {what}: its frames have no temporal delimiter (AV1 from MP4): one is put before each \
+             (decoder-av1-td=1)"
+        )
+    } else {
+        format!(
+            "decoder: {what}: its frames have no temporal delimiter (AV1 from MP4) and none is put before them \
+             (decoder-av1-td=0; Qualcomm's AV1 decoder takes them: its refusals were two sequence headers, decoder-av1-seq)"
+        )
+    }
 }
 
 /// MediaCodec's flags of an input or output buffer that the decoder uses.
@@ -352,6 +601,11 @@ pub struct OutInfo {
 /// Frames kept for the decode time (their pts and when they were fed), at most this many.
 const TIMED: usize = 64;
 
+/// A duration in whole microseconds (at least 1, at most u32::MAX).
+fn micros(d: std::time::Duration) -> u32 {
+    u32::try_from(d.as_micros()).unwrap_or(u32::MAX).max(1)
+}
+
 /// The decoding logic every backend shares (`dec_core`).
 pub struct Core {
     codec: u32,
@@ -361,7 +615,8 @@ pub struct Core {
     free_inputs: VecDeque<usize>,
     pending: VecDeque<(Vec<u8>, i64, u32)>,
     /// pictures decoded and waiting for a CAPTURE buffer, and the CAPTURE buffers free (index, offset, size)
-    ready: VecDeque<(usize, OutInfo)>,
+    /// pictures out of the codec waiting for a CAPTURE buffer, and when each came out (rt-spam3: the wait's time)
+    ready: VecDeque<(usize, OutInfo, Instant)>,
     captures: VecDeque<(u32, u64, u64)>,
     /// true when a 0-byte EOS output buffer arrived while decoded pictures were still waiting in `ready` for CAPTURE
     /// buffers: `DecEvent::Eos` is emitted only once `ready` drains completely.
@@ -373,6 +628,25 @@ pub struct Core {
     resend: bool,
     /// frames fed that the codec could not take (too large for its input buffer) or came out without a picture
     pub lost: u64,
+    /// output buffers of no bytes without the end of stream (released: no picture; rt-dec2's count)
+    pub empty: u64,
+    /// frames fed and pictures out of the codec since the last drain's end (or the start), for the drain's verdict
+    fed_since: u64,
+    out_since: u64,
+    /// the last drain's end not yet taken ([`Core::take_drain`]): the frames fed before it and the pictures out
+    drained: Option<(u64, u64)>,
+    /// AV1 frames fed with no temporal delimiter at their start, and those given one (decoder-av1-td; rt-av1)
+    pub td_missing: u64,
+    pub td_added: u64,
+    /// AV1 frames given a size field for their last OBU (decoder-av1-sizes), and the first frame's description, once
+    /// (taken by the backend for its line: [`av1_describe`])
+    pub sizes_added: u64,
+    /// AV1 frames that had more than one sequence header, all but the last dropped (decoder-av1-seq)
+    pub seq_dropped: u64,
+    pub first_av1: Option<String>,
+    av1_seen: bool,
+    /// decoder-dump: this session's file, while it takes frames
+    pub dump: Option<Dump>,
 }
 
 impl Core {
@@ -392,12 +666,55 @@ impl Core {
             headers: Vec::new(),
             resend: false,
             lost: 0,
+            empty: 0,
+            fed_since: 0,
+            out_since: 0,
+            drained: None,
+            td_missing: 0,
+            td_added: 0,
+            sizes_added: 0,
+            seq_dropped: 0,
+            first_av1: None,
+            av1_seen: false,
+            dump: None,
         }
     }
 
     /// A frame fed: copied straight into a free codec input buffer when none are queued, else held until one frees.
     /// Its headers are kept; after a drain the kept ones go before it.
     pub fn feed(&mut self, c: &mut dyn DecCodec, data: &[u8], pts: i64) {
+        if let Some(d) = self.dump.as_mut() {
+            if !d.frame(data, pts) {
+                self.dump = None;
+            }
+        }
+        let sized = if self.codec == MEDIA_PIXFMT_AV1 {
+            if !self.av1_seen {
+                self.av1_seen = true;
+                self.first_av1 = Some(av1_describe(data));
+            }
+            if crate::switches::decoder_av1_sizes() {
+                av1_sized(data)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if sized.is_some() {
+            self.sizes_added += 1;
+        }
+        let data = sized.as_deref().unwrap_or(data);
+        // decoder-av1-seq: one sequence header, the stream's own (the av1C's put first by the guest dropped)
+        let one = if self.codec == MEDIA_PIXFMT_AV1 && crate::switches::decoder_av1_seq() {
+            av1_one_sequence_header(data)
+        } else {
+            None
+        };
+        if one.is_some() {
+            self.seq_dropped += 1;
+        }
+        let data = one.as_deref().unwrap_or(data);
         let prepend_headers = match stream_headers(self.codec, data) {
             Some(h) => {
                 self.headers = h;
@@ -406,18 +723,32 @@ impl Core {
             None => self.resend && !self.headers.is_empty(),
         };
         self.resend = false;
+        // decoder-av1-td: a temporal delimiter first, before the headers put in front (an MP4 sample has none)
+        let td: &[u8] = if self.codec == MEDIA_PIXFMT_AV1 && !starts_with_td(data) {
+            self.td_missing += 1;
+            if crate::switches::decoder_av1_td() {
+                self.td_added += 1;
+                &AV1_TD
+            } else {
+                &[]
+            }
+        } else {
+            &[]
+        };
+        self.fed_since += 1;
         if self.fed.len() >= TIMED {
             self.fed.pop_front();
         }
         self.fed.push_back((pts, Instant::now()));
         if self.pending.is_empty() {
             if let Some(index) = self.free_inputs.pop_front() {
-                let hdr_len = if prepend_headers { self.headers.len() } else { 0 };
+                let hdr_len = td.len() + if prepend_headers { self.headers.len() } else { 0 };
                 let total = hdr_len + data.len();
                 let size = match c.input_buffer(index) {
                     Some(buf) if buf.len() >= total => {
-                        if hdr_len > 0 {
-                            buf[..hdr_len].copy_from_slice(&self.headers);
+                        buf[..td.len()].copy_from_slice(td);
+                        if prepend_headers {
+                            buf[td.len()..hdr_len].copy_from_slice(&self.headers);
                         }
                         buf[hdr_len..total].copy_from_slice(data);
                         total
@@ -433,7 +764,9 @@ impl Core {
                 return;
             }
         }
-        let mut frame = Vec::with_capacity(data.len() + if prepend_headers { self.headers.len() } else { 0 });
+        let mut frame =
+            Vec::with_capacity(td.len() + data.len() + if prepend_headers { self.headers.len() } else { 0 });
+        frame.extend_from_slice(td);
         if prepend_headers {
             frame.extend_from_slice(&self.headers);
         }
@@ -454,6 +787,7 @@ impl Core {
         self.ready.clear();
         self.eos_pending = false;
         self.resend = !self.headers.is_empty();
+        (self.fed_since, self.out_since) = (0, 0);
     }
 
     pub fn input_available(&mut self, c: &mut dyn DecCodec, index: usize) {
@@ -494,6 +828,7 @@ impl Core {
         if info.size == 0 {
             c.release_output(index);
             if info.flags & DEC_FLAG_END_OF_STREAM != 0 {
+                self.drain_ended();
                 if self.ready.is_empty() {
                     (self.sink)(DecEvent::Eos);
                 } else {
@@ -502,10 +837,27 @@ impl Core {
                     self.eos_pending = true;
                 }
             }
+            self.empty += u64::from(info.flags & DEC_FLAG_END_OF_STREAM == 0);
             return;
         }
-        self.ready.push_back((index, info));
+        self.ready.push_back((index, info, Instant::now()));
+        self.out_since += 1;
+        if info.flags & DEC_FLAG_END_OF_STREAM != 0 {
+            self.drain_ended();
+        }
         self.pump_outputs(c);
+    }
+
+    /// The end of stream came out of the codec: the drain's frames fed and pictures out, for [`Core::take_drain`].
+    fn drain_ended(&mut self) {
+        self.drained = Some((self.fed_since, self.out_since));
+        (self.fed_since, self.out_since) = (0, 0);
+    }
+
+    /// The last drain's end, once (rt-dec2): the frames fed before it and the pictures the codec gave for them. A drain
+    /// with frames fed and no picture is a component that lost them (decoder-fallback).
+    pub fn take_drain(&mut self) -> Option<(u64, u64)> {
+        self.drained.take()
     }
 
     /// A CAPTURE buffer of the guest's is free to fill.
@@ -531,16 +883,20 @@ impl Core {
 
     fn pump_outputs(&mut self, c: &mut dyn DecCodec) {
         while !self.ready.is_empty() && !self.captures.is_empty() {
-            let ((index, info), (capture, offset, size)) =
+            let ((index, info, out_at), (capture, offset, size)) =
                 (self.ready.pop_front().unwrap(), self.captures.pop_front().unwrap());
+            let wait_us = micros(out_at.elapsed());
+            let threads = crate::switches::decoder_place_threads() as usize;
+            let placing = Instant::now();
             // SAFETY: a CAPTURE buffer the guest queued: nobody touches it until the DQBUF this frame becomes.
             let dst = unsafe { self.pool.slice(offset, size) };
             let placed = match (self.layout, c.output_buffer(index), dst) {
                 (Some(layout), Some(out), Some(dst)) => {
-                    out.get(info.offset..info.offset + info.size).and_then(|src| layout.place(src, dst))
+                    out.get(info.offset..info.offset + info.size).and_then(|src| layout.place_split(src, dst, threads))
                 }
                 _ => None,
             };
+            let place_us = micros(placing.elapsed());
             c.release_output(index);
             let decode_us = self.decode_us(info.pts);
             let (bytes, error) = match placed {
@@ -550,7 +906,7 @@ impl Core {
                     (0, true)
                 }
             };
-            (self.sink)(DecEvent::Frame { index: capture, bytes, pts: info.pts, error, decode_us });
+            (self.sink)(DecEvent::Frame { index: capture, bytes, pts: info.pts, error, decode_us, wait_us, place_us });
             if info.flags & DEC_FLAG_END_OF_STREAM != 0 {
                 self.eos_pending = false;
                 (self.sink)(DecEvent::Eos);
@@ -840,6 +1196,42 @@ mod tests {
         assert_eq!(OutLayout::from_format(8, 4, Some(4), Some(2), None, None).unwrap().stride, 8);
     }
 
+    /// decoder-place-threads (rt-spam3): a picture placed in strips on several threads has every row's picture bytes
+    /// as `place` gives them, for the one-copy layout, a cropped one and a 10-bit one, at 2..8 threads and at more
+    /// threads than rows; too small either way is None as with `place`.
+    #[test]
+    fn a_picture_placed_in_strips_is_the_same_picture() {
+        let layouts = [
+            layout(1080, 1920, 1088, 1920),
+            OutLayout::from_format(64, 36, Some(96), Some(40), Some(21), Some((6, 4, 59, 33))).unwrap(),
+            OutLayout::from_format(70, 18, Some(160), Some(20), Some(crate::backend_ndk::COLOR_FORMAT_P010), None)
+                .unwrap(),
+            layout(4, 4, 8, 6),
+        ];
+        for l in layouts {
+            let mut src = vec![0u8; l.source_bytes()];
+            for (i, b) in src.iter_mut().enumerate() {
+                *b = (i * 7 + i / 251) as u8;
+            }
+            let cap = l.capture();
+            let used = cap.bytes() as usize;
+            let mut one = vec![0u8; used];
+            assert_eq!(l.place(&src, &mut one), Some(used));
+            let rows = (l.height + l.height.div_ceil(2)) as usize;
+            for threads in [2, 3, 4, 8, 64] {
+                let mut many = vec![0u8; used];
+                assert_eq!(l.place_split(&src, &mut many, threads), Some(used));
+                for r in 0..rows {
+                    let at = r * cap.stride as usize;
+                    let w = l.width as usize;
+                    assert_eq!(many[at..at + w], one[at..at + w], "{l:?} at {threads} threads, row {r}");
+                }
+            }
+            assert_eq!(l.place_split(&src[..src.len() - 1], &mut one, 4), None);
+            assert_eq!(l.place_split(&src, &mut one[..used - 1], 4), None);
+        }
+    }
+
     #[test]
     fn the_headers_of_each_codec_are_found() {
         let h264 = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9, 9, 0];
@@ -969,6 +1361,52 @@ mod tests {
         c.run();
         let got: Vec<usize> = c.out.iter().map(|(i, _)| *i).collect();
         assert_eq!(got, vec![0, usize::MAX]);
+    }
+
+    /// A codec that takes every frame and gives no picture (dec1's c2.qti.av1.decoder.low_latency, as the host saw it).
+    struct Mute(Vec<u8>);
+
+    impl DecCodec for Mute {
+        fn input_buffer(&mut self, _index: usize) -> Option<&mut [u8]> {
+            Some(&mut self.0)
+        }
+        fn queue_input(&mut self, _index: usize, _size: usize, _pts: i64, _flags: u32) -> bool {
+            true
+        }
+        fn output_buffer(&mut self, _index: usize) -> Option<&[u8]> {
+            None
+        }
+        fn release_output(&mut self, _index: usize) {}
+    }
+
+    /// rt-dec2: a drain's verdict (frames fed, pictures out) is taken once at its end; outputs of no bytes are counted;
+    /// a restart starts the count again.
+    #[test]
+    fn a_drain_says_its_frames_fed_and_pictures_out() {
+        let mut mem = vec![0u8; 4096];
+        let (sink, got) = sink();
+        let mut core = Core::new(MEDIA_PIXFMT_AV1, pool(&mut mem), sink);
+        let mut c = Mute(vec![0; 64]);
+        for i in 0..3 {
+            core.input_available(&mut c, i);
+        }
+        core.feed(&mut c, &[0x32, 2, 1, 1], 1);
+        core.feed(&mut c, &[0x32, 2, 1, 2], 2);
+        core.drain(&mut c);
+        assert_eq!(core.take_drain(), None);
+        core.output_available(&mut c, 0, OutInfo { size: 0, ..OutInfo::default() }); // no bytes, no end
+        core.output_available(&mut c, 1, OutInfo { flags: DEC_FLAG_END_OF_STREAM, ..OutInfo::default() });
+        assert_eq!(core.take_drain(), Some((2, 0)));
+        assert_eq!(core.take_drain(), None);
+        assert_eq!(core.empty, 1);
+        assert_eq!(*got.lock().unwrap(), [DecEvent::Eos]);
+        // after the restart, one frame and its picture: (1, 1)
+        core.flushed();
+        core.input_available(&mut c, 0);
+        core.feed(&mut c, &[0x32, 2, 1, 3], 3);
+        core.output_available(&mut c, 0, OutInfo { size: 16, pts: 3, ..OutInfo::default() });
+        core.output_available(&mut c, 1, OutInfo { flags: DEC_FLAG_END_OF_STREAM, ..OutInfo::default() });
+        assert_eq!(core.take_drain(), Some((1, 1)));
     }
 
     #[test]
@@ -1155,5 +1593,170 @@ mod tests {
             let got: Vec<&[u8]> = nal_units(data).collect();
             assert_eq!(got, expected, "mismatch for {data:02x?}");
         }
+    }
+
+    /// A codec that keeps what was queued in its input buffers (rt-av1).
+    struct Recorder {
+        inputs: Vec<Vec<u8>>,
+        queued: Vec<(Vec<u8>, u32)>,
+    }
+
+    impl DecCodec for Recorder {
+        fn input_buffer(&mut self, index: usize) -> Option<&mut [u8]> {
+            self.inputs.get_mut(index).map(Vec::as_mut_slice)
+        }
+        fn queue_input(&mut self, index: usize, size: usize, _pts: i64, flags: u32) -> bool {
+            self.queued.push((self.inputs[index][..size].to_vec(), flags));
+            true
+        }
+        fn output_buffer(&mut self, _index: usize) -> Option<&[u8]> {
+            None
+        }
+        fn release_output(&mut self, _index: usize) {}
+    }
+
+    /// decoder-av1-sizes (2026-12-13): an MP4 sample's last OBU without its size field gets one; a frame whose OBUs all
+    /// have one is not copied; the first frame of a session is described once.
+    /// decoder-av1-seq: of the sequence headers before a frame (the av1C's, then the stream's own) only the last is fed, and
+    /// the one sent again after a drain is that one. The shape is Instagram's first frames (two sequence headers that
+    /// differ, then the frame OBU); the switch is only read here and in `stream_headers`.
+    #[test]
+    fn an_av1_frame_keeps_only_its_last_sequence_header_with_the_switch() {
+        let two = [0x0a, 2, 0x11, 0x22, 0x0a, 2, 0x33, 0x44, 0x32, 1, 0x55];
+        assert_eq!(av1_one_sequence_header(&two).unwrap(), [0x0a, 2, 0x33, 0x44, 0x32, 1, 0x55]);
+        let td = [0x12, 0, 0x0a, 1, 0x11, 0x0a, 1, 0x33, 0x30, 0x55];
+        assert_eq!(av1_one_sequence_header(&td).unwrap(), [0x12, 0, 0x0a, 1, 0x33, 0x30, 0x55]);
+        assert_eq!(av1_one_sequence_header(&[0x0a, 2, 0x33, 0x44, 0x32, 1, 0x55]), None, "one: left as it is");
+        assert_eq!(av1_one_sequence_header(&[0x32, 1, 0x55, 0x0a, 1, 1, 0x0a, 1, 2]), None, "only before the frame");
+        assert_eq!(av1_one_sequence_header(&[0x0a, 9, 1]), None, "a frame that does not parse is left as it is");
+        crate::switches::set_decoder_av1_seq(true);
+        assert_eq!(stream_headers(MEDIA_PIXFMT_AV1, &two).unwrap(), [0x0a, 2, 0x33, 0x44]);
+        let mut bytes = vec![0u8; 4096];
+        let (s, _) = sink();
+        let mut core = Core::new(MEDIA_PIXFMT_AV1, pool(&mut bytes), s);
+        let mut c = Recorder { inputs: vec![vec![0; 64]; 4], queued: Vec::new() };
+        core.input_available(&mut c, 0);
+        core.feed(&mut c, &two, 0);
+        let b = &c.queued[0].0;
+        assert_eq!(b.strip_prefix(&AV1_TD[..]).unwrap_or(b), [0x0a, 2, 0x33, 0x44, 0x32, 1, 0x55]);
+        assert_eq!(core.seq_dropped, 1);
+        crate::switches::set_decoder_av1_seq(false);
+        assert_eq!(stream_headers(MEDIA_PIXFMT_AV1, &two).unwrap(), [0x0a, 2, 0x11, 0x22, 0x0a, 2, 0x33, 0x44]);
+    }
+
+    /// decoder-dump: the file it writes (a header, then each frame's size, pts and bytes) is an IVF `encctl decode` reads.
+    #[test]
+    fn a_dump_is_an_ivf_encctl_reads() {
+        let mut f = ivf_header(MEDIA_PIXFMT_AV1, 1080, 1920).to_vec();
+        for (pts, frame) in [(0i64, vec![0x0a, 1, 0]), (33, vec![0x32, 0x01, 0x42])] {
+            f.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            f.extend_from_slice(&pts.to_le_bytes());
+            f.extend_from_slice(&frame);
+        }
+        let (codec, w, h, frames) = crate::encctl_decode::read_ivf(&f).unwrap();
+        assert_eq!((codec, w, h), (MEDIA_PIXFMT_AV1, 1080, 1920));
+        assert_eq!(frames, [&[0x0a, 1, 0][..], &[0x32, 0x01, 0x42][..]]);
+        assert_eq!(&ivf_header(MEDIA_PIXFMT_VP9, 640, 360)[8..12], b"VP90");
+        assert!(Dump::open(MEDIA_PIXFMT_H264, 640, 360).is_none(), "VP9 and AV1 only");
+    }
+
+    #[test]
+    fn an_av1_frames_last_obu_gets_its_size_only_with_the_switch() {
+        // sized: a sequence header (type 1, 2 bytes) and a frame OBU (type 6, 2 bytes)
+        assert_eq!(av1_sized(&[0x0a, 2, 0xaa, 0xbb, 0x32, 2, 1, 1]), None);
+        // the frame OBU without its size (0x30: type 6, no size field) runs to the end: 3 bytes
+        let mp4 = [0x0a, 2, 0xaa, 0xbb, 0x30, 1, 2, 3];
+        assert_eq!(av1_sized(&mp4).unwrap(), [0x0a, 2, 0xaa, 0xbb, 0x32, 3, 1, 2, 3]);
+        // with an extension byte (0x34: type 6, extension, no size), and a payload of 200 bytes (leb128 0xc8 0x01)
+        let mut ext = vec![0x34, 0x08];
+        ext.extend(std::iter::repeat_n(7u8, 200));
+        let got = av1_sized(&ext).unwrap();
+        assert_eq!(&got[..4], &[0x36, 0x08, 0xc8, 0x01]);
+        assert_eq!(got.len(), 204);
+        assert_eq!(leb128(&got, 2), Some((200, 2)));
+        assert_eq!(av1_sized(&[0x32, 9, 1]), None, "a frame that does not parse is left as it is");
+        let d = av1_describe(&mp4);
+        assert!(
+            d.starts_with(
+                "8 bytes, OBUs (type, size): 1 size 2, 6 to the end (3 bytes, no size field); first bytes 0a 02"
+            ),
+            "{d}"
+        );
+        for on in [false, true] {
+            crate::switches::set_decoder_av1_sizes(on);
+            let mut bytes = vec![0u8; 4096];
+            let (s, _) = sink();
+            let mut core = Core::new(MEDIA_PIXFMT_AV1, pool(&mut bytes), s);
+            let mut c = Recorder { inputs: vec![vec![0; 64]; 4], queued: Vec::new() };
+            core.input_available(&mut c, 0);
+            core.feed(&mut c, &mp4, 0);
+            assert!(core.first_av1.take().unwrap().contains("6 to the end"));
+            core.feed(&mut c, &[0x30, 4, 4], 1); // held: no input buffer free
+            core.input_available(&mut c, 1);
+            assert!(core.first_av1.is_none(), "once a session");
+            // the decoder-av1-td test runs beside this one and may have that switch on: its delimiter is left out here
+            let q = |i: usize| -> Vec<u8> {
+                let b = &c.queued[i].0;
+                b.strip_prefix(&AV1_TD[..]).unwrap_or(b).to_vec()
+            };
+            if on {
+                assert_eq!(q(0), [0x0a, 2, 0xaa, 0xbb, 0x32, 3, 1, 2, 3]);
+                assert_eq!(q(1), [0x32, 2, 4, 4]);
+                assert_eq!(core.sizes_added, 2);
+            } else {
+                assert_eq!(q(0), mp4.to_vec());
+                assert_eq!(core.sizes_added, 0);
+            }
+            // the sequence header is found and kept either way (it has its size)
+        }
+        crate::switches::set_decoder_av1_sizes(false);
+    }
+
+    /// decoder-av1-td (rt-av1): an AV1 frame from MP4 (no temporal delimiter) gets one first, before the sequence
+    /// header the guest or the core puts in front; a frame that has one, and the other codecs, are left as they are.
+    #[test]
+    fn an_av1_frame_without_a_temporal_delimiter_gets_one_only_with_the_switch() {
+        // the guest's first frame: the av1C's sequence header (OBU type 1, size 2), then a frame OBU (type 6, size 2)
+        let first = [0x0a, 2, 0xaa, 0xbb, 0x32, 2, 1, 1];
+        let next = [0x32, 2, 2, 2];
+        let with_td = [0x12, 0, 0x32, 2, 3, 3];
+        for on in [false, true] {
+            crate::switches::set_decoder_av1_td(on);
+            let mut bytes = vec![0u8; 4096];
+            let (s, _) = sink();
+            let mut core = Core::new(MEDIA_PIXFMT_AV1, pool(&mut bytes), s);
+            let mut c = Recorder { inputs: vec![vec![0; 64]; 8], queued: Vec::new() };
+            core.input_available(&mut c, 0);
+            core.feed(&mut c, &first, 0); // straight into the free buffer
+            core.feed(&mut c, &next, 1); // held, then queued from pending
+            core.feed(&mut c, &with_td, 2);
+            core.input_available(&mut c, 1);
+            core.input_available(&mut c, 2);
+            // after a drain the kept sequence header goes before the next frame: after the delimiter
+            core.flushed();
+            core.input_available(&mut c, 3);
+            core.feed(&mut c, &next, 3);
+            let got: Vec<Vec<u8>> = c.queued.iter().map(|(b, _)| b.clone()).collect();
+            let td: &[u8] = if on { &AV1_TD } else { &[] };
+            assert_eq!(got[0], [td, &first[..]].concat(), "on={on}");
+            assert_eq!(got[1], [td, &next[..]].concat(), "on={on}");
+            assert_eq!(got[2], with_td.to_vec(), "a frame with its delimiter is left as it is");
+            assert_eq!(got[3], [td, &first[..4], &next[..]].concat(), "on={on}: delimiter, kept header, frame");
+            assert_eq!((core.td_missing, core.td_added), (3, if on { 3 } else { 0 }));
+        }
+        crate::switches::set_decoder_av1_td(false);
+        // other codecs: never
+        crate::switches::set_decoder_av1_td(true);
+        let mut bytes = vec![0u8; 4096];
+        let (s, _) = sink();
+        let mut core = Core::new(MEDIA_PIXFMT_VP9, pool(&mut bytes), s);
+        let mut c = Recorder { inputs: vec![vec![0; 64]; 1], queued: Vec::new() };
+        core.input_available(&mut c, 0);
+        core.feed(&mut c, &next, 0);
+        assert_eq!(c.queued[0].0, next.to_vec());
+        assert_eq!(core.td_missing, 0);
+        crate::switches::set_decoder_av1_td(false);
+        assert!(td_line("AV1 1080x1920", true).contains("one is put before each (decoder-av1-td=1)"));
+        assert!(td_line("AV1 1080x1920", false).contains("decoder-av1-seq"));
     }
 }

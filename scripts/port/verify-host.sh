@@ -11,6 +11,7 @@
 #   SM-S911* dm1q SM8550   Galaxy S23 (docs/s23.md, issue #111)    Adreno 740, KGSL
 #   SM-S906* g0q  SM8450   Galaxy S22+ (docs/s22.md)                Adreno 730, KGSL (kernel 5.10, no udmabuf)
 #   SM-A566* a56x s5e8855  Galaxy A56 (docs/a56.md)                      Xclipse 540, amdgpu
+#   SM-A356B a35x s5e8835 Galaxy A35 5G (docs/a35.md)                   Mali-G68 (2D)
 #   SM-A556* a55x s5e8845  Galaxy A55 (docs/a55.md)                      Xclipse 530, sgpu/amdgpu (2D)
 #   Mi A3    laurel_sprout SM6125/trinket Xiaomi Mi A3 (docs/laurel-sprout.md) Adreno 610, KGSL (4.14 often lacks udmabuf -> 2D)
 # Stand-in (host tests, scripts/port/test-verify-host.sh): VERIFY_HOST_GETPROP names the getprop to run,
@@ -44,9 +45,10 @@ case "$MODEL" in
     ;;
   SC-51G*|SCG36*) HOST=s26 WANT_DEVICE=m1q WANT_SOC=SM8850 ;;
   SM-A566*) HOST=a56 WANT_DEVICE=a56x WANT_SOC=s5e8855 ;;
+  SM-A356B) HOST=a35 WANT_DEVICE=a35x WANT_SOC=s5e8835 ;;
   SM-A556*) HOST=a55 WANT_DEVICE=a55x WANT_SOC=s5e8845 ;;
   "Mi A3"*) HOST=xiaomi-mi-a3 WANT_DEVICE=laurel_sprout WANT_SOC=SM6125 ;;
-  *) echo "verify-host: unsupported model (need SM-S928, SM-S938, SM-S931, SM-S936, SM-S948, SM-F741, SM-S911, SM-S906, SM-S942/SM-S941/SC-51G/SCG36, SM-A566, SM-A556 or Mi A3)" >&2; exit 2 ;;
+  *) echo "verify-host: unsupported model (need SM-S928, SM-S938, SM-S931, SM-S936, SM-S948, SM-F741, SM-S911, SM-S906, SM-S942/SM-S941/SC-51G/SCG36, SM-A566, SM-A556, SM-A356B or Mi A3)" >&2; exit 2 ;;
 esac
 if [ "$HOST" = xiaomi-mi-a3 ]; then
   case "$SOC:$BOARD" in

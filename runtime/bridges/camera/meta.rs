@@ -18,20 +18,39 @@ pub const CAM_META_DOUBLE: u8 = 4;
 pub const CAM_META_RATIONAL: u8 = 5;
 
 pub const CAM_TAG_AE_TARGET_FPS_RANGE: u32 = 0x10005;
+pub const CAM_TAG_AE_AVAILABLE_MODES: u32 = 0x10013;
 pub const CAM_TAG_AE_AVAILABLE_FPS_RANGES: u32 = 0x10014;
+pub const CAM_TAG_AE_COMPENSATION_RANGE: u32 = 0x10015;
+pub const CAM_TAG_AE_COMPENSATION_STEP: u32 = 0x10016;
+pub const CAM_TAG_AF_AVAILABLE_MODES: u32 = 0x10017;
+pub const CAM_TAG_CONTROL_MAX_REGIONS: u32 = 0x1001c;
+pub const CAM_TAG_AE_LOCK_AVAILABLE: u32 = 0x10024;
+pub const CAM_TAG_CONTROL_ZOOM_RATIO_RANGE: u32 = 0x1002e;
 pub const CAM_TAG_FLASH_MODE: u32 = 0x40002;
 pub const CAM_TAG_FLASH_INFO_AVAILABLE: u32 = 0x50000;
 pub const CAM_TAG_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL: u32 = 0x50002;
 pub const CAM_TAG_FLASH_INFO_STRENGTH_DEFAULT_LEVEL: u32 = 0x50003;
 pub const CAM_TAG_LENS_FACING: u32 = 0x80005;
+pub const CAM_TAG_LENS_APERTURES: u32 = 0x90000;
 pub const CAM_TAG_FOCAL_LENGTHS: u32 = 0x90002;
+pub const CAM_TAG_LENS_MINIMUM_FOCUS_DISTANCE: u32 = 0x90005;
 pub const CAM_TAG_CAPABILITIES: u32 = 0xc000c;
+pub const CAM_TAG_AVAILABLE_REQUEST_KEYS: u32 = 0xc000d;
 pub const CAM_TAG_STREAM_CONFIGURATIONS: u32 = 0xd000a;
 pub const CAM_TAG_SENSOR_ORIENTATION: u32 = 0xe000e;
+pub const CAM_TAG_ACTIVE_ARRAY_SIZE: u32 = 0xf0000;
+pub const CAM_TAG_SENSITIVITY_RANGE: u32 = 0xf0001;
+pub const CAM_TAG_EXPOSURE_TIME_RANGE: u32 = 0xf0003;
 pub const CAM_TAG_PHYSICAL_SIZE: u32 = 0xf0005;
 pub const CAM_TAG_PIXEL_ARRAY_SIZE: u32 = 0xf0006;
 pub const CAM_TAG_BUFFER_MANAGEMENT: u32 = 0x150002;
 pub const CAM_TAG_LOGICAL_MULTI_CAMERA_PHYSICAL_IDS: u32 = 0x1a0000;
+
+/// High-resolution dedicated still lane limits (kept separate from `OC_MAX_WIDTH` / `OC_MAX_HEIGHT` so the
+/// VirtIO preview transport and C header ABI stay unchanged while still photos capture up to 12 MP 4096x3072 NV12).
+pub const CAM_STILL_MAX_WIDTH: u32 = 4096;
+pub const CAM_STILL_MAX_HEIGHT: u32 = 3072;
+pub const CAM_STILL_FRAME_BYTES_MAX: u32 = CAM_STILL_MAX_WIDTH * CAM_STILL_MAX_HEIGHT * 3 / 2;
 
 pub const FLASH_MODE_OFF: u8 = 0;
 pub const FLASH_MODE_SINGLE: u8 = 1;
@@ -39,6 +58,8 @@ pub const FLASH_MODE_TORCH: u8 = 2;
 
 /// REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA
 pub const CAPABILITY_LOGICAL_MULTI_CAMERA: u8 = 11;
+/// REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR
+pub const CAPABILITY_MANUAL_SENSOR: u8 = 1;
 /// ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION_HIDL_DEVICE_3_5 (all streams HAL-managed).
 /// Value 1 (SESSION_CONFIGURABLE, AIDL v2+) defers to per-stream `HalStream.enableHalBufferManager`.
 pub const BUFFER_MANAGEMENT_HIDL_3_5: u8 = 0;
@@ -88,6 +109,12 @@ impl Entry<'_> {
     }
     pub fn f32_at(&self, i: usize) -> f32 {
         f32::from_ne_bytes(self.word(i))
+    }
+    pub fn i64_at(&self, i: usize) -> i64 {
+        i64::from_ne_bytes(self.data[i * 8..i * 8 + 8].try_into().unwrap())
+    }
+    pub fn rational_at(&self, i: usize) -> (i32, i32) {
+        (self.i32_at(i * 2), self.i32_at(i * 2 + 1))
     }
     /// The entry when it is of type `ty` with at least `min` values.
     fn of(self, ty: u8, min: u32) -> Option<Self> {
@@ -191,17 +218,46 @@ pub struct CamInfo {
     pub role: Role,
     pub facing: i32,
     pub orientation: i32,
+    /// Distinguishes a declared zero-degree mount from absent metadata.
+    pub orientation_known: bool,
     pub logical: bool,
     pub hal_buffers: bool,
     pub flash_available: bool,
     pub flash_max_level: i32,
     pub flash_default_level: i32,
     pub focal_mm: f32,
+    /// Widest advertised aperture, expressed as the f-number.
+    pub aperture: Option<f32>,
     pub physical_w: f32,
     pub physical_h: f32,
     pub equiv35: f32,
     pub pixel_w: i32,
     pub pixel_h: i32,
+    /// `ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE` `[left, top, width, height]` (metering/crop coordinate space).
+    pub active_array: [i32; 4],
+    /// `ANDROID_CONTROL_AE_COMPENSATION_RANGE` `[min_step, max_step]` (default `[-12, 12]` when absent).
+    pub ae_comp_range: [i32; 2],
+    /// `ANDROID_CONTROL_AE_COMPENSATION_STEP` `(numerator, denominator)` EV per step (default `(1, 3)` when absent).
+    pub ae_comp_step: (i32, i32),
+    /// `ANDROID_CONTROL_AE_LOCK_AVAILABLE` (`true` by default when absent).
+    pub ae_lock_available: bool,
+    /// `ANDROID_CONTROL_MAX_REGIONS` `[ae, _, af]` counts (`1` by default when absent).
+    pub max_ae_regions: i32,
+    pub max_af_regions: i32,
+    /// `ANDROID_CONTROL_AF_AVAILABLE_MODES` (empty when absent / unknown).
+    pub af_modes: Vec<u8>,
+    /// `ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE` in diopters (`Some(0.0)` = fixed focus, `None` = absent).
+    pub min_focus_distance: Option<f32>,
+    /// Whether characteristics advertise the manual distance request. `None` means no metadata for the decision.
+    pub manual_focus_supported: Option<bool>,
+    /// AE OFF needs manual sensor controls. Missing characteristics leave support unknown.
+    pub manual_exposure_supported: Option<bool>,
+    /// `ANDROID_CONTROL_ZOOM_RATIO_RANGE` `(min, max)` when advertised by the HAL.
+    pub zoom_range: Option<(f32, f32)>,
+    /// `ANDROID_SENSOR_INFO_SENSITIVITY_RANGE` `(min_iso, max_iso)` when advertised.
+    pub iso_range: Option<(i32, i32)>,
+    /// `ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE` `(min_ns, max_ns)` when advertised.
+    pub exposure_time_range: Option<(i64, i64)>,
     /// YUV_420_888 outputs (at most [`CAM_MAX_SIZES`])
     pub sizes: Vec<(i32, i32)>,
     /// fps ranges, (lo, hi) (at most [`CAM_MAX_FPS`])
@@ -256,23 +312,95 @@ impl CamInfo {
         if let Some(e) = meta.entry(CAM_TAG_LENS_FACING).and_then(|e| e.of(CAM_META_BYTE, 1)) {
             self.facing = i32::from(e.data[0]);
         }
-        if let Some(e) = meta.entry(CAM_TAG_SENSOR_ORIENTATION).and_then(|e| e.of(CAM_META_INT32, 1)) {
-            self.orientation = e.i32_at(0);
-        }
-        if let Some(e) = meta.entry(CAM_TAG_FOCAL_LENGTHS).and_then(|e| e.of(CAM_META_FLOAT, 1)) {
-            self.focal_mm = e.f32_at(0);
-        }
-        if let Some(e) = meta.entry(CAM_TAG_PHYSICAL_SIZE).and_then(|e| e.of(CAM_META_FLOAT, 2)) {
-            (self.physical_w, self.physical_h) = (e.f32_at(0), e.f32_at(1));
-        }
-        if let Some(e) = meta.entry(CAM_TAG_PIXEL_ARRAY_SIZE).and_then(|e| e.of(CAM_META_INT32, 2)) {
-            (self.pixel_w, self.pixel_h) = (e.i32_at(0), e.i32_at(1));
-        }
-        if let Some(e) = meta.entry(CAM_TAG_CAPABILITIES).and_then(|e| e.of(CAM_META_BYTE, 0)) {
-            if e.data.contains(&CAPABILITY_LOGICAL_MULTI_CAMERA) {
-                self.logical = true;
+        let orientation = meta.entry(CAM_TAG_SENSOR_ORIENTATION).and_then(|e| e.of(CAM_META_INT32, 1));
+        self.orientation = orientation.map_or(0, |e| e.i32_at(0));
+        self.orientation_known = orientation.is_some() && matches!(self.orientation, 0 | 90 | 180 | 270);
+        self.focal_mm =
+            meta.entry(CAM_TAG_FOCAL_LENGTHS).and_then(|e| e.of(CAM_META_FLOAT, 1)).map_or(0.0, |e| e.f32_at(0));
+        self.aperture = meta.entry(CAM_TAG_LENS_APERTURES).and_then(|e| e.of(CAM_META_FLOAT, 1)).and_then(|e| {
+            (0..e.count as usize).map(|i| e.f32_at(i)).filter(|v| v.is_finite() && *v > 0.0).reduce(f32::min)
+        });
+        (self.physical_w, self.physical_h) = meta
+            .entry(CAM_TAG_PHYSICAL_SIZE)
+            .and_then(|e| e.of(CAM_META_FLOAT, 2))
+            .map_or((0.0, 0.0), |e| (e.f32_at(0), e.f32_at(1)));
+        (self.pixel_w, self.pixel_h) = meta
+            .entry(CAM_TAG_PIXEL_ARRAY_SIZE)
+            .and_then(|e| e.of(CAM_META_INT32, 2))
+            .map_or((0, 0), |e| (e.i32_at(0), e.i32_at(1)));
+        self.active_array = [0, 0, self.pixel_w, self.pixel_h];
+        if let Some(e) = meta.entry(CAM_TAG_ACTIVE_ARRAY_SIZE).and_then(|e| e.of(CAM_META_INT32, 4)) {
+            let (l, t, w, h) = (e.i32_at(0), e.i32_at(1), e.i32_at(2), e.i32_at(3));
+            if w > 0 && h > 0 {
+                self.active_array = [l, t, w, h];
             }
         }
+        self.ae_comp_range = [-12, 12];
+        if let Some(e) = meta.entry(CAM_TAG_AE_COMPENSATION_RANGE).and_then(|e| e.of(CAM_META_INT32, 2)) {
+            let (lo, hi) = (e.i32_at(0), e.i32_at(1));
+            if lo <= hi {
+                self.ae_comp_range = [lo, hi];
+            }
+        }
+        self.ae_comp_step = (1, 3);
+        if let Some(e) = meta.entry(CAM_TAG_AE_COMPENSATION_STEP).and_then(|e| e.of(CAM_META_RATIONAL, 1)) {
+            let (num, den) = e.rational_at(0);
+            if num > 0 && den > 0 {
+                self.ae_comp_step = (num, den);
+            }
+        }
+        self.ae_lock_available =
+            meta.entry(CAM_TAG_AE_LOCK_AVAILABLE).and_then(|e| e.of(CAM_META_BYTE, 1)).is_none_or(|e| e.data[0] != 0);
+        self.max_ae_regions = 1;
+        self.max_af_regions = 1;
+        if let Some(e) = meta.entry(CAM_TAG_CONTROL_MAX_REGIONS).and_then(|e| e.of(CAM_META_INT32, 3)) {
+            self.max_ae_regions = e.i32_at(0).max(0);
+            self.max_af_regions = e.i32_at(2).max(0);
+        }
+        self.af_modes.clear();
+        if let Some(e) = meta.entry(CAM_TAG_AF_AVAILABLE_MODES).and_then(|e| e.of(CAM_META_BYTE, 1)) {
+            self.af_modes.extend_from_slice(e.data);
+        }
+        self.min_focus_distance = meta
+            .entry(CAM_TAG_LENS_MINIMUM_FOCUS_DISTANCE)
+            .and_then(|e| e.of(CAM_META_FLOAT, 1))
+            .map(|e| e.f32_at(0))
+            .filter(|d| d.is_finite() && *d >= 0.0);
+        let keys = meta.entry(CAM_TAG_AVAILABLE_REQUEST_KEYS).and_then(|e| e.of(CAM_META_INT32, 1));
+        let has_key = |tag| keys.map(|e| (0..e.count as usize).any(|i| e.i32_at(i) as u32 == tag));
+        let manual_sensor = meta
+            .entry(CAM_TAG_CAPABILITIES)
+            .and_then(|e| e.of(CAM_META_BYTE, 1))
+            .map(|e| e.data.contains(&CAPABILITY_MANUAL_SENSOR));
+        self.manual_focus_supported = has_key(crate::backend_hal::TAG_LENS_FOCUS_DISTANCE).or(manual_sensor);
+        let ae_off =
+            meta.entry(CAM_TAG_AE_AVAILABLE_MODES).and_then(|e| e.of(CAM_META_BYTE, 1)).map(|e| e.data.contains(&0));
+        let manual_keys = has_key(crate::backend_hal::TAG_SENSOR_SENSITIVITY)
+            .zip(has_key(crate::backend_hal::TAG_SENSOR_EXPOSURE_TIME))
+            .map(|(iso, time)| iso && time);
+        self.manual_exposure_supported = match (ae_off, manual_keys) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            _ => ae_off.or(manual_keys).or(manual_sensor),
+        };
+        self.zoom_range = meta
+            .entry(CAM_TAG_CONTROL_ZOOM_RATIO_RANGE)
+            .and_then(|e| e.of(CAM_META_FLOAT, 2))
+            .map(|e| (e.f32_at(0), e.f32_at(1)))
+            .filter(|&(lo, hi)| lo.is_finite() && hi.is_finite() && lo > 0.0 && hi >= lo);
+        self.iso_range = meta
+            .entry(CAM_TAG_SENSITIVITY_RANGE)
+            .and_then(|e| e.of(CAM_META_INT32, 2))
+            .map(|e| (e.i32_at(0), e.i32_at(1)))
+            .filter(|&(lo, hi)| lo > 0 && hi >= lo);
+        self.exposure_time_range = meta
+            .entry(CAM_TAG_EXPOSURE_TIME_RANGE)
+            .and_then(|e| e.of(CAM_META_INT64, 2))
+            .map(|e| (e.i64_at(0), e.i64_at(1)))
+            .filter(|&(lo, hi)| lo > 0 && hi >= lo);
+        self.logical = meta
+            .entry(CAM_TAG_CAPABILITIES)
+            .and_then(|e| e.of(CAM_META_BYTE, 0))
+            .is_some_and(|e| e.data.contains(&CAPABILITY_LOGICAL_MULTI_CAMERA));
         // The HAL asks for its buffers itself (requestStreamBuffers) for all streams only when this says
         // HIDL_DEVICE_3_5 (0). For SESSION_CONFIGURABLE (1, AIDL v2+), HalStream.enableHalBufferManager decides.
         self.hal_buffers = meta
@@ -323,6 +451,44 @@ impl CamInfo {
         self.equiv35 = if self.focal_mm > 0.0 && diagonal > 0.0 { self.focal_mm * 43.27 / diagonal } else { 0.0 };
     }
 
+    /// The same versioned, whitespace-delimited record for stopped sync and live helper enumeration.
+    /// Keep absent metadata distinct from zero (a real fixed-focus lens or a zero-degree mount).
+    pub(crate) fn inventory_line(&self) -> Option<String> {
+        if matches!(self.role, Role::Other | Role::None) {
+            return None;
+        }
+        fn id_hex(id: &str) -> String {
+            use std::fmt::Write;
+            if id.is_empty() {
+                return "-".into();
+            }
+            let mut encoded = String::with_capacity(id.len() * 2);
+            for b in id.as_bytes() {
+                let _ = write!(encoded, "{b:02x}");
+            }
+            encoded
+        }
+        fn value(v: Option<impl ToString>) -> String {
+            v.map_or_else(|| "-".to_owned(), |n| n.to_string())
+        }
+        let positive = |v: f32| value((v.is_finite() && v > 0.0).then_some(v));
+        let facing = match self.facing {
+            OC_FACING_BACK => "back",
+            OC_FACING_FRONT => "front",
+            _ => return None,
+        };
+        let still = self.pick_still_size(0, 0);
+        // Pixel array (including inactive margins), never an output size or the preview crop.
+        let pitch = if self.pixel_w > 0 { self.physical_w * 1000.0 / self.pixel_w as f32 } else { 0.0 };
+        Some(format!(
+            "oneios-camera-v1 role={} id_hex={} parent_hex={} facing={} logical={} orientation={} still_w={} still_h={} min_focus_d={} equiv35_mm={} pixel_um={} focal_mm={} aperture={}",
+            self.role.name(), id_hex(&self.id), id_hex(&self.parent), facing, u8::from(self.logical),
+            value(self.orientation_known.then_some(self.orientation)), value(still.map(|s| s.0)), value(still.map(|s| s.1)),
+            value(self.min_focus_distance.filter(|d| d.is_finite() && *d >= 0.0)),
+            positive(self.equiv35), positive(pitch), positive(self.focal_mm), positive(self.aperture.unwrap_or(0.0)),
+        ))
+    }
+
     /// The S24 Ultra's rear lenses are 13, 24, 67 and 111 mm equivalent. The limits sit between them.
     fn natural_role(&self) -> Role {
         match self.facing {
@@ -342,10 +508,82 @@ impl CamInfo {
     /// The picture size to use for a request (`cam_pick_size`): the same size if the camera has it, else the
     /// largest with the same shape that is not larger, else the largest that fits the transport.
     pub fn pick_size(&self, width: i32, height: i32) -> Option<(i32, i32)> {
+        self.pick_size_within(width, height, OC_MAX_WIDTH as i32, OC_MAX_HEIGHT as i32)
+    }
+
+    /// Picks the best dedicated YUV still capture size up to [`CAM_STILL_MAX_WIDTH`] x [`CAM_STILL_MAX_HEIGHT`]
+    /// (4096x3072 / 12 MP). Passing `(0, 0)` (or `>= CAM_STILL_MAX_*`) selects the highest advertised even
+    /// YUV_420_888 still size that fits the still ring lane (preferring 4:3 on equal area).
+    pub fn pick_still_size(&self, width: i32, height: i32) -> Option<(i32, i32)> {
+        let (max_w, max_h) = (CAM_STILL_MAX_WIDTH as i32, CAM_STILL_MAX_HEIGHT as i32);
+        if width <= 0 || height <= 0 || (width >= max_w && height >= max_h) {
+            return self
+                .sizes
+                .iter()
+                .copied()
+                .filter(|&(w, h)| w > 0 && h > 0 && w <= max_w && h <= max_h && w & 1 == 0 && h & 1 == 0)
+                .max_by_key(|&(w, h)| {
+                    let area = i64::from(w) * i64::from(h);
+                    let is_4_3 = i64::from(w) * 3 == i64::from(h) * 4;
+                    (area, u8::from(is_4_3), w)
+                });
+        }
+        self.pick_size_within(width, height, max_w, max_h)
+    }
+
+    /// Descending smaller advertised YUV_420_888 still sizes tried when the HAL refuses a high-res still stream
+    /// alongside preview (e.g. `4000x3000 -> 3840x2160 -> 1920x1080`), stopping at `min_w x min_h` and capped to
+    /// at most 4 candidates so stream setup stays fast.
+    pub fn fallback_still_sizes(&self, width: i32, height: i32, min_w: i32, min_h: i32) -> Vec<(i32, i32)> {
+        let (max_w, max_h) = (CAM_STILL_MAX_WIDTH as i32, CAM_STILL_MAX_HEIGHT as i32);
+        let cur_area = i64::from(width) * i64::from(height);
+        let min_area = i64::from(min_w.max(0)) * i64::from(min_h.max(0));
+        let mut cands: Vec<(i32, i32)> = self
+            .sizes
+            .iter()
+            .copied()
+            .filter(|&(w, h)| {
+                let area = i64::from(w) * i64::from(h);
+                w > 0
+                    && h > 0
+                    && w <= max_w
+                    && h <= max_h
+                    && w & 1 == 0
+                    && h & 1 == 0
+                    && area < cur_area
+                    && area >= min_area
+            })
+            .collect();
+        cands.sort_by_key(|&(w, h)| std::cmp::Reverse((i64::from(w) * i64::from(h), w)));
+        cands.dedup();
+        // Prefer standard milestones (4K, ~5MP, 1080p, preview size) so we don't burn retries on obscure sizes.
+        let mut picked = Vec::with_capacity(4);
+        for &(w, h) in &cands {
+            if picked.len() >= 3 {
+                break;
+            }
+            let prev_area = picked.last().map_or(cur_area, |&(pw, ph)| i64::from(pw) * i64::from(ph));
+            let area = i64::from(w) * i64::from(h);
+            // Keep sizes that step down meaningfully (<= 75% of previous) or hit exact 1080p / min preview size.
+            if area * 4 <= prev_area * 3 || (w == 1920 && h == 1080) || (w == min_w && h == min_h) {
+                picked.push((w, h));
+            }
+        }
+        if let Some(&smallest) = cands.last() {
+            if !picked.contains(&smallest) && picked.len() < 4 {
+                picked.push(smallest);
+            }
+        }
+        picked
+    }
+
+    /// Picks the best even advertised size matching `width` x `height` (exact match, else largest same-aspect <= asked,
+    /// else largest overall) within `max_w` x `max_h`.
+    pub fn pick_size_within(&self, width: i32, height: i32, max_w: i32, max_h: i32) -> Option<(i32, i32)> {
         let mut best: Option<(i32, i32)> = None;
         let mut fallback: Option<(i32, i32)> = None;
         for &(w, h) in &self.sizes {
-            if w <= 0 || h <= 0 || w > OC_MAX_WIDTH as i32 || h > OC_MAX_HEIGHT as i32 || w & 1 != 0 || h & 1 != 0 {
+            if w <= 0 || h <= 0 || w > max_w || h > max_h || w & 1 != 0 || h & 1 != 0 {
                 continue;
             }
             if w == width && h == height {
@@ -480,6 +718,20 @@ pub(crate) mod tests {
 
         pub fn bytes(&mut self, tag: u32, values: &[u8]) -> &mut Self {
             self.add(tag, CAM_META_BYTE, values.len() as u32, values)
+        }
+
+        pub fn i64s(&mut self, tag: u32, values: &[i64]) -> &mut Self {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            self.add(tag, CAM_META_INT64, values.len() as u32, &bytes)
+        }
+
+        pub fn rationals(&mut self, tag: u32, values: &[(i32, i32)]) -> &mut Self {
+            let mut bytes = Vec::with_capacity(values.len() * 8);
+            for &(num, den) in values {
+                bytes.extend_from_slice(&num.to_ne_bytes());
+                bytes.extend_from_slice(&den.to_ne_bytes());
+            }
+            self.add(tag, CAM_META_RATIONAL, values.len() as u32, &bytes)
         }
 
         /// The header written; the buffer cut to its size.
@@ -685,5 +937,123 @@ pub(crate) mod tests {
         let mut list: Vec<CamInfo> = phone.iter().map(|c| c.0.clone()).collect();
         assign_roles(&mut list);
         assert_eq!(list.iter().map(|c| c.role).collect::<Vec<_>>(), phone.iter().map(|c| c.1).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn manual_exposure_needs_ae_off_and_both_sensor_keys_when_advertised() {
+        use crate::backend_hal::{ControlCaps, TAG_SENSOR_EXPOSURE_TIME, TAG_SENSOR_SENSITIVITY};
+
+        let keys = [TAG_SENSOR_SENSITIVITY as i32, TAG_SENSOR_EXPOSURE_TIME as i32];
+        let mut info = CamInfo::default();
+        for (modes, available, supported) in
+            [(&[0, 1][..], &keys[..], true), (&[1][..], &keys[..], false), (&[0, 1][..], &keys[..1], false)]
+        {
+            let m = Builder::new()
+                .bytes(CAM_TAG_AE_AVAILABLE_MODES, modes)
+                .i32s(CAM_TAG_AVAILABLE_REQUEST_KEYS, available)
+                .i32s(CAM_TAG_AE_COMPENSATION_RANGE, &[0, 0])
+                .finish();
+            info.read(&m[..]);
+            let caps = ControlCaps::from_cam_info(&info, 1920, 1080);
+            assert_eq!(caps.manual_exposure_supported, Some(supported));
+            assert_eq!(caps.ae_comp_range, [0, 0]);
+        }
+        info.read(&Builder::new().finish()[..]);
+        assert_eq!(info.manual_exposure_supported, None);
+    }
+
+    #[test]
+    fn inventory_keeps_physical_routes_and_reported_sensor_units() {
+        let meta = Builder::new()
+            .bytes(CAM_TAG_LENS_FACING, &[OC_FACING_BACK as u8])
+            .i32s(CAM_TAG_SENSOR_ORIENTATION, &[0])
+            .f32s(CAM_TAG_FOCAL_LENGTHS, &[20.0])
+            .f32s(CAM_TAG_LENS_APERTURES, &[f32::NAN, 4.0, 2.8, -1.0])
+            .f32s(CAM_TAG_PHYSICAL_SIZE, &[8.0, 6.0])
+            .i32s(CAM_TAG_PIXEL_ARRAY_SIZE, &[8000, 6000])
+            .i32s(CAM_TAG_ACTIVE_ARRAY_SIZE, &[0, 0, 3984, 2988])
+            .f32s(CAM_TAG_LENS_MINIMUM_FOCUS_DISTANCE, &[0.0])
+            .i32s(CAM_TAG_STREAM_CONFIGURATIONS, &[0x23, 8000, 6000, 0, 0x23, 4000, 3000, 0])
+            .finish();
+        let mut c = CamInfo::named("6\n=", "0");
+        c.read(&meta[..]);
+        assert!(c.inventory_line().is_none());
+        assign_roles(std::slice::from_mut(&mut c));
+        let row = c.inventory_line().unwrap();
+        assert_eq!(row, "oneios-camera-v1 role=tele3 id_hex=360a3d parent_hex=30 facing=back logical=0 orientation=0 still_w=4000 still_h=3000 min_focus_d=0 equiv35_mm=86.54 pixel_um=1 focal_mm=20 aperture=2.8");
+        c.role = Role::Other;
+        assert!(c.inventory_line().is_none());
+    }
+
+    #[test]
+    fn inventory_omits_unreported_optics_and_never_reuses_old_values() {
+        let mut c = CamInfo::named("0", "");
+        let valid = Builder::new()
+            .bytes(CAM_TAG_CAPABILITIES, &[CAPABILITY_LOGICAL_MULTI_CAMERA])
+            .i32s(CAM_TAG_SENSOR_ORIENTATION, &[270])
+            .f32s(CAM_TAG_FOCAL_LENGTHS, &[6.3])
+            .f32s(CAM_TAG_LENS_APERTURES, &[1.7])
+            .f32s(CAM_TAG_PHYSICAL_SIZE, &[8.0, 6.0])
+            .i32s(CAM_TAG_PIXEL_ARRAY_SIZE, &[4000, 3000])
+            .f32s(CAM_TAG_LENS_MINIMUM_FOCUS_DISTANCE, &[10.0])
+            .finish();
+        c.read(&valid[..]);
+        assert!(c.logical);
+        let sparse = Builder::new()
+            .bytes(CAM_TAG_LENS_FACING, &[0])
+            .f32s(CAM_TAG_LENS_APERTURES, &[f32::INFINITY, 0.0])
+            .finish();
+        c.read(&sparse[..]);
+        assign_roles(std::slice::from_mut(&mut c));
+        assert_eq!(c.inventory_line().unwrap(), "oneios-camera-v1 role=front id_hex=30 parent_hex=- facing=front logical=0 orientation=- still_w=- still_h=- min_focus_d=- equiv35_mm=- pixel_um=- focal_mm=- aperture=-");
+    }
+
+    #[test]
+    fn physical_lens_negotiates_stills_independently_of_previous_lens() {
+        let mut tele = CamInfo::named("7", "0");
+        tele.sizes = vec![(4080, 3060), (1920, 1080), (1440, 1080)];
+        // Formerly, the wire header from a different lens constrained Camera3's choice.
+        assert_eq!(tele.pick_still_size(4000, 3000), Some((1440, 1080)));
+        assert_eq!(tele.pick_still_size(CAM_STILL_MAX_WIDTH as i32, CAM_STILL_MAX_HEIGHT as i32), Some((4080, 3060)));
+    }
+
+    #[test]
+    fn control_characteristics_and_high_res_still_selection() {
+        let streams =
+            [0x23, 4000, 3000, 0, 0x23, 3840, 2160, 0, 0x23, 2560, 1920, 0, 0x23, 1920, 1080, 0, 0x23, 1280, 720, 0];
+        let m = Builder::new()
+            .i32s(CAM_TAG_PIXEL_ARRAY_SIZE, &[16320, 12240])
+            .i32s(CAM_TAG_ACTIVE_ARRAY_SIZE, &[16, 12, 4000, 3000])
+            .i32s(CAM_TAG_AE_COMPENSATION_RANGE, &[-20, 20])
+            .rationals(CAM_TAG_AE_COMPENSATION_STEP, &[(1, 10)])
+            .bytes(CAM_TAG_AF_AVAILABLE_MODES, &[0, 1, 2, 3, 4])
+            .i32s(CAM_TAG_CONTROL_MAX_REGIONS, &[1, 0, 1])
+            .bytes(CAM_TAG_AE_LOCK_AVAILABLE, &[1])
+            .f32s(CAM_TAG_LENS_MINIMUM_FOCUS_DISTANCE, &[10.0])
+            .i32s(CAM_TAG_AVAILABLE_REQUEST_KEYS, &[crate::backend_hal::TAG_LENS_FOCUS_DISTANCE as i32])
+            .f32s(CAM_TAG_CONTROL_ZOOM_RATIO_RANGE, &[0.6, 100.0])
+            .i32s(CAM_TAG_SENSITIVITY_RANGE, &[50, 3200])
+            .i64s(CAM_TAG_EXPOSURE_TIME_RANGE, &[100_000, 30_000_000_000])
+            .i32s(CAM_TAG_STREAM_CONFIGURATIONS, &streams)
+            .finish();
+        let mut info = CamInfo::default();
+        info.read(&m[..]);
+        assert_eq!(info.active_array, [16, 12, 4000, 3000]);
+        assert_eq!(info.ae_comp_range, [-20, 20]);
+        assert_eq!(info.ae_comp_step, (1, 10));
+        assert!(info.ae_lock_available);
+        assert_eq!((info.max_ae_regions, info.max_af_regions), (1, 1));
+        assert_eq!(info.af_modes, vec![0, 1, 2, 3, 4]);
+        assert_eq!(info.min_focus_distance, Some(10.0));
+        assert_eq!(info.manual_focus_supported, Some(true));
+        assert_eq!(info.zoom_range, Some((0.6, 100.0)));
+        assert_eq!(info.iso_range, Some((50, 3200)));
+        assert_eq!(info.exposure_time_range, Some((100_000, 30_000_000_000)));
+        // High-res still selection picks 4000x3000 (12 MP) and offers sensible fallback steps down to 1080p.
+        assert_eq!(info.pick_still_size(4096, 3072), Some((4000, 3000)));
+        assert_eq!(info.pick_still_size(0, 0), Some((4000, 3000)));
+        assert_eq!(info.pick_still_size(4000, 3000), Some((4000, 3000)));
+        let fb = info.fallback_still_sizes(4000, 3000, 1920, 1080);
+        assert!(fb.contains(&(3840, 2160)) && fb.contains(&(1920, 1080)));
     }
 }

@@ -149,6 +149,7 @@ pub struct Source {
     pub timesync: Vec<Item>,
     uuidtext_index: HashMap<Uuid, Node>,
     dsc_index: HashMap<Uuid, Node>,
+    supplemental_dsc: Option<(Uuid, Vec<u8>)>,
     /// The apfs-fuse mount the files are read through (`--apfs fuse`); unmounted when the source is dropped.
     mount: Option<oneios_image::apfs::fuse::Mount>,
 }
@@ -394,8 +395,17 @@ impl Source {
             timesync,
             uuidtext_index,
             dsc_index,
+            supplemental_dsc: None,
             mount: None,
         })
+    }
+
+    pub fn attach_dyld(&mut self, main: &Path) -> Result<()> {
+        let (uuid, bytes) = crate::dyld::strings(main)?;
+        if !self.dsc_index.contains_key(&uuid) {
+            self.supplemental_dsc = Some((uuid, bytes));
+        }
+        Ok(())
     }
 
     pub fn string_files(&self) -> (usize, usize) {
@@ -475,7 +485,12 @@ pub struct File<'a> {
 
 impl SourceFile for File<'_> {
     fn read(&self) -> Result<Vec<u8>, Error> {
-        self.store.read(&self.item.node)
+        let bytes = self.store.read(&self.item.node)?;
+        if self.item.label.ends_with(".tracev3") {
+            Ok(super::personas::compatible(bytes))
+        } else {
+            Ok(bytes)
+        }
     }
     fn source_path(&self) -> &str {
         &self.item.label
@@ -504,13 +519,18 @@ impl FileProvider for Source {
     fn read_dsc(&self, uuid: &Uuid) -> Result<Vec<u8>, Error> {
         match self.dsc_index.get(uuid) {
             Some(node) => self.store.read(node),
-            None => Err(Error::from(ErrorKind::NotFound)),
+            None => self
+                .supplemental_dsc
+                .as_ref()
+                .filter(|(id, _)| id == uuid)
+                .map(|(_, bytes)| bytes.clone())
+                .ok_or_else(|| Error::from(ErrorKind::NotFound)),
         }
     }
     fn uuidtext_uuids(&self) -> impl Iterator<Item = Uuid> {
         sorted(&self.uuidtext_index)
     }
     fn dsc_uuids(&self) -> impl Iterator<Item = Uuid> {
-        sorted(&self.dsc_index)
+        sorted(&self.dsc_index).chain(self.supplemental_dsc.iter().map(|(uuid, _)| *uuid))
     }
 }

@@ -248,6 +248,8 @@ pub struct Machine {
     /// holds only this property (no compatible: nothing matches it). None: no /baseband, as before.
     pub imei: Option<String>,
     pub native_cellular: bool,
+    /// The opt-in S26 Ultra variant of the guest baseband descriptor.
+    pub s26_baseband_node: bool,
     /// /product udid-version (24A446 V54's is 2: MobileGestalt's UniqueDeviceID is then CHIPID-ECID; without it adid
     /// and MobileGestaltHelper log `missing value for property udid-version`). None: no property, as before.
     pub udid_version: Option<u32>,
@@ -350,6 +352,7 @@ impl Default for Machine {
             mlb_serial_number: None,
             imei: None,
             native_cellular: false,
+            s26_baseband_node: false,
             udid_version: None,
             model_number: None,
             production_fuses: false,
@@ -882,19 +885,35 @@ impl Machine {
             0
         };
         self.product(root.add("product"), id_product, cameras);
-        // xnuhost's identity-imei=: /baseband device-imei only (the node an iPhone keeps its IMEI in).
+        self.baseband(&mut root);
+        self.arm_io(root.add("arm-io"), cameras)?;
+        Ok(root)
+    }
+
+    fn baseband(&self, root: &mut Node) {
+        let imei = self.imei.as_deref().and_then(imei_property);
+        if !self.native_cellular && imei.is_none() {
+            return;
+        }
+        let bb = root.add("baseband");
         if self.native_cellular {
-            let bb = root.add("baseband");
             bb.put_str("compatible", "baseband,n41");
             bb.put_str("device_type", "baseband");
             bb.put_u32("class", 3);
-            bb.put_u32("imeisv", 13);
+            bb.put_u32("imeisv", if self.s26_baseband_node { 14 } else { 13 });
+            if self.s26_baseband_node {
+                // Only scalar compatibility properties: this virtual board has no Apple GPIO, SMC,
+                // power-controller links, or firmware configuration blob to import.
+                bb.put_u32("smc-thermal-report-version", 2);
+                bb.put_u32("backpowering-pin-count", 0);
+                bb.put_u32("default-options", 4);
+            }
         }
-        if let Some(p) = self.imei.as_deref().and_then(imei_property) {
-            root.add("baseband").put("device-imei", p);
+        if let Some(value) = imei {
+            bb.put("device-imei", value);
+        } else if self.native_cellular && self.s26_baseband_node {
+            bb.put("device-imei", [0u8; 32]); // No real handset identifier requested from Android.
         }
-        self.arm_io(root.add("arm-io"), cameras)?;
-        Ok(root)
     }
 
     fn chosen(&self, chosen: &mut Node) -> Result<(), Error> {
@@ -1436,6 +1455,33 @@ mod memory_class_tests {
         // The default is off (no test of this crate sets the variable).
         assert!(std::env::var_os(MEMORY_CLASS_ENV).is_none());
         assert_eq!(Machine::default().memory_class, MemoryClass::Off);
+    }
+
+    #[test]
+    fn s26_baseband_is_gated_and_uses_one_node_without_host_identity() {
+        let mut m = Machine { s26_baseband_node: true, ..Default::default() };
+        let mut root = Node::new("device-tree");
+        m.baseband(&mut root);
+        assert!(root.children.is_empty());
+
+        m.native_cellular = true;
+        m.baseband(&mut root);
+        assert_eq!(root.children.len(), 1);
+        let node = &root.children[0];
+        assert_eq!(node.name(), b"baseband");
+        assert_eq!(node.get("compatible").and_then(|p| p.str()), Some("baseband,n41"));
+        assert_eq!(node.get("imeisv").and_then(|p| p.u32()), Some(14));
+        assert_eq!(node.get("device-imei").unwrap().value, [0u8; 32]);
+        assert!(node.get("interrupt-parent").is_none());
+        assert!(node.get("config").is_none());
+
+        let mut root = Node::new("device-tree");
+        m.s26_baseband_node = false;
+        m.imei = Some("000000000000000".into());
+        m.baseband(&mut root);
+        assert_eq!(root.children.len(), 1);
+        assert_eq!(root.children[0].get("imeisv").and_then(|p| p.u32()), Some(13));
+        assert_eq!(root.children[0].get("device-imei").unwrap().value[0], b'0');
     }
 
     /// Off (the default): no property and the same tree, so the S24 Ultra's /product and identity hash stay as they

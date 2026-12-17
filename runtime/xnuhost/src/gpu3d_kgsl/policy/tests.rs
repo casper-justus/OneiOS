@@ -267,6 +267,55 @@ fn levels() {
     }
 }
 
+#[test]
+fn deadline_retries_governor_only_after_cold_miss_backoff() {
+    for has_mid in [false, true] {
+        let mut p = Policy::new(Mode::Deadline);
+        if has_mid {
+            p.configure_mid(25);
+        }
+        let start = 1000 * MS;
+        p.cold_us = 500; // previously measured cheap idle redraws at Governor
+        frame(&mut p, Class::Render, start, 0, 500);
+        assert_eq!(p.level, Level::Governor);
+        let t = start + 110 * MS;
+        let (_, miss) = p.frame_start(Class::Render, t, 0);
+        assert!(miss.cold && miss.level == Level::Governor);
+        p.frame_done(&miss, 8000); // over the 80% fit margin: old EMA still predicted ~2.4 ms
+        let boost = if has_mid { Level::Mid } else { Level::Top };
+        for i in 1..=u64::from(COLD_MISS_RECHECK_FRAMES) {
+            let (_, f) = p.frame_start(Class::Render, t + i * 110 * MS, 0);
+            assert_eq!(f.level, boost, "cold retry {i} dropped the miss too early");
+            p.frame_done(&f, 1500);
+        }
+        let (_, f) = p.frame_start(Class::Render, t + (u64::from(COLD_MISS_RECHECK_FRAMES) + 1) * 110 * MS, 0);
+        assert_eq!(f.level, Level::Governor, "the stale cold miss should not pin clocks");
+        p.frame_done(&f, 1000);
+        assert_eq!(p.cold_miss_us, 0);
+        assert_eq!(p.cold_us, 625);
+    }
+}
+
+#[test]
+fn only_deadline_cold_render_samples_affect_miss_backoff() {
+    let f = Frame { level: Level::Governor, cold: true, render: true, budget_us: 8333 };
+    for mode in [Mode::Hold, Mode::Governor] {
+        let mut p = Policy::new(mode);
+        p.frame_done(&f, 8000);
+        assert_eq!(p.cold_miss_left, 0);
+    }
+    let mut p = Policy::new(Mode::Deadline);
+    p.frame_done(&Frame { cold: false, ..f }, 8000);
+    p.frame_done(&Frame { render: false, ..f }, 8000);
+    assert_eq!(p.cold_miss_left, 0);
+    p.frame_done(&f, 8000);
+    let boosted = Frame { level: Level::Mid, ..f };
+    p.frame_done(&Frame { cold: false, ..boosted }, 1000);
+    p.frame_done(&Frame { render: false, ..boosted }, 1000);
+    p.frame_done(&boosted, 8000); // an over-fit boost is not evidence to retry the slower level
+    assert_eq!(p.cold_miss_left, COLD_MISS_RECHECK_FRAMES);
+}
+
 /// The lowest level's rules (lowest_for) and the top that ends a lowest level when other work comes (frame_start).
 #[test]
 fn lowest() {

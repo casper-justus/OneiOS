@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 11:00:00 +0530
+Subject: [PATCH] Skip the synthetic scratch clear on a full Reims window draw
+
+ScanoutDraw::pass_load only requests DontCare when the display quad
+covers every drawable pixel, with no discard or blending. The runtime
+changes it to CLEAR to supply zero on first use for guest scratch
+colours. Preserve the original action for this host-owned output only.
+Keep explicit black clears, Load, partial renders and guest targets.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 243b2a4..bd9d884 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1697,6 +1697,23 @@ impl Pass {
+             pass.area[axis] = area;
+             pass.reach[axis] = area.next_multiple_of(REACH).min(level[axis]);
+         }
++        // Reims ScanoutDraw::pass_load requests DontCare only when the display
++        // shader replaces every window pixel without blending or discarding.
++        // Undo target()'s scratch-colour clear only for that whole-window pass.
++        // Letterboxing and a powered-off panel explicitly request Clear.
++        if cfg!(any(target_os = "android", test))
++            && d.color_attachments[0].load_action == LoadAction::DontCare
++            && d.color_attachments[0].store_action == StoreAction::Store
++            && pass.depth.is_none()
++            && pass.stencil.is_none()
++            && pass.planes.is_empty()
++        {
++            if let [Some(t)] = pass.colors.as_mut_slice() {
++                if pass.area == t.attachment.extent && t.texture.window_target() {
++                    t.load = vk::AttachmentLoadOp::DONT_CARE;
++                }
++            }
++        }
+         pass.render_area = vk::Rect2D {
+             offset: vk::Offset2D { x: 0, y: 0 },
+             extent: vk::Extent2D {
+diff --git a/crates/metal2vulkan-runtime/src/tests/present.rs b/crates/metal2vulkan-runtime/src/tests/present.rs
+index 535381f..a303193 100644
+--- a/crates/metal2vulkan-runtime/src/tests/present.rs
++++ b/crates/metal2vulkan-runtime/src/tests/present.rs
+@@ -484,6 +484,29 @@ mod on_device {
+                     unsafe { drawable.drawable_acquired() }
+                         .unwrap_or_else(|error| panic!("{name}: an acquire: {error}"));
+                     settled(&device);
++                    let mut check = RenderPassDescriptor::default();
++                    check.color_attachments[0].texture = Some(drawable.clone());
++                    check.color_attachments[0].store_action = StoreAction::Store;
++                    for (action, width, expected) in [
++                        (LoadAction::Load, 0, vk::AttachmentLoadOp::LOAD),
++                        (LoadAction::Clear, 0, vk::AttachmentLoadOp::CLEAR),
++                        (LoadAction::DontCare, 1, vk::AttachmentLoadOp::CLEAR),
++                        (
++                            LoadAction::DontCare,
++                            0,
++                            if usage == TextureUsage::RENDER_TARGET {
++                                vk::AttachmentLoadOp::DONT_CARE
++                            } else {
++                                vk::AttachmentLoadOp::CLEAR
++                            },
++                        ),
++                    ] {
++                        check.color_attachments[0].load_action = action;
++                        check.render_target_width = width;
++                        let mapped = crate::pass::Pass::check(&device, &check).expect("pass");
++                        assert!(mapped.colors[0].as_ref().unwrap().load == expected);
++                    }
++                    drop(check);
+                     let before = counters.metrics();
+                     let command_buffer = queue.command_buffer().expect("a command buffer");
+                     presenting.frame(command_buffer, clear, from);
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 5723273..b54ec41 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -6833,6 +6833,16 @@ impl TextureInner {
+ }
+
+ impl Texture {
++    /// Only the window sink wraps acquired swapchain images. Guest render targets,
++    /// including linear IOSurfaces and memoryless scratch attachments, never qualify.
++    pub(crate) fn window_target(&self) -> bool {
++        self.inner.descriptor.usage == TextureUsage::RENDER_TARGET
++            && self
++                .inner
++                .image_of()
++                .is_some_and(|image| image.drawable.is_some())
++    }
++
+     /// Of a texture buffer ([`Buffer::new_texture`] of a [`TextureType::TextureBuffer`]): a
+     /// handle of the buffer whose bytes its texels are, and its first texel's offset there. `None`
+     /// for any other texture.

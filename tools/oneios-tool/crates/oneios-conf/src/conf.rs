@@ -2,8 +2,8 @@
 //! changed one switch at a time with every other line kept.
 //!
 //! xnuhost's rules, which the checks follow: a line is trimmed of C blanks; an empty line or one that starts with `#`
-//! is skipped; any other line must be `KEY=VALUE` with a key xnuhost reads and a value it takes, else the whole file
-//! is refused and the session does not start (`xnuhost: FILE:N: bad setting KEY`). A key given twice: the last line
+//! is skipped. The editor requires `KEY=VALUE` even where the session loader skips a malformed line with a warning.
+//! A known key with an invalid value can prevent startup. A key given twice: the last line
 //! wins (text-fixup and the disks add one each). `boot-args-add=`'s words are added to the boot arguments, each
 //! unless `boot-args=` names it already; of a word given twice in it the first is used.
 
@@ -74,12 +74,15 @@ pub fn parse(cat: &Catalog, text: &str) -> Parsed {
             continue;
         };
         let Some((key, value)) = kv else {
-            p.errors.push(Note {
-                line: n,
-                message: format!(
-                    "{line:?} is not KEY=VALUE (ignored with a warning by xnuhost; older xnuhost refuses the file)"
-                ),
-            });
+            let message = match cat.known(line) {
+                Known::Switch(s) if s.rule.place == Place::BootArg => {
+                    format!("Put {line} in boot-args-add. {}", s.rule.value_error(line, true))
+                }
+                Known::Switch(s) => s.rule.value_error(line, true),
+                Known::Key(k) => k.rule.value_error(line, true),
+                _ => "Use KEY=VALUE for a setting or start a comment with #.".into(),
+            };
+            p.errors.push(Note { line: n, message });
             p.unknown.push(line.to_string());
             continue;
         };
@@ -108,15 +111,9 @@ pub fn parse(cat: &Catalog, text: &str) -> Parsed {
                 continue;
             }
         };
-        if let Some(rule) = rule {
-            if let Err(takes) = check(rule, value) {
-                p.errors.push(Note {
-                    line: n,
-                    message: format!("{key}={value}: {key} takes {takes}; xnuhost refuses the file"),
-                });
-            }
-        }
-        if let Some(s) = cat.switch(key).filter(|s| s.warning.is_some() && value != s.default) {
+        if let Some(rule) = rule.filter(|r| check(r, value).is_err()) {
+            p.errors.push(Note { line: n, message: rule.value_error(key, value.is_empty()) });
+        } else if let Some(s) = cat.switch(key).filter(|s| s.warning.is_some() && value != s.default) {
             p.warnings
                 .push(Note { line: n, message: format!("{key}={value}: {}", s.warning.as_deref().unwrap_or("")) });
         }
@@ -154,9 +151,11 @@ pub fn parse(cat: &Catalog, text: &str) -> Parsed {
             p.boot_args_add.push((name.to_string(), v.to_string()));
             match cat.switch(name) {
                 Some(s) if s.rule.place == Place::BootArg => {
-                    if let Err(takes) = check(&s.rule, v) {
-                        p.errors
-                            .push(Note { line: n, message: format!("boot-args-add: {word}: {name} takes {takes}") });
+                    if check(&s.rule, v).is_err() {
+                        p.errors.push(Note {
+                            line: n,
+                            message: format!("boot-args-add: {}", s.rule.value_error(name, v.is_empty())),
+                        });
                     } else if s.warning.is_some() && v != s.default {
                         p.warnings.push(Note {
                             line: n,
@@ -213,6 +212,52 @@ impl Parsed {
 
 /// One change: a switch (or another key) to a value, or back to its default (None: its line or word removed).
 pub type Change = (String, Option<String>);
+
+/// Build a draft from one broken assignment per requested key. Unlike `set`,
+/// this never adds a setting or replaces a working value. The writer checks
+/// the whole candidate against the catalog before touching the file.
+pub(crate) fn repair(cat: &Catalog, text: &str, pairs: &[String]) -> Result<String, String> {
+    let mut out = text.to_owned();
+    for pair in pairs {
+        let (name, value) = pair.split_once('=').ok_or("Give each repair as NAME=VALUE.")?;
+        if name.starts_with("identity-") {
+            return Err("Edit identity settings directly in the file.".into());
+        }
+        let rule = match cat.known(name) {
+            Known::Switch(s) if s.rule.place == Place::Conf => &s.rule,
+            Known::Key(k) if !k.many && name != "boot-args-add" => &k.rule,
+            _ => return Err(format!("Cannot safely repair {name}. Edit the line directly.")),
+        };
+        if value.is_empty()
+            || value.contains(['\r', '\n'])
+            || value.trim_matches(C_SPACE) != value
+            || check(rule, value).is_err()
+        {
+            return Err(rule.value_error(name, value.is_empty()));
+        }
+        let mut target = None;
+        let mut offset = 0;
+        for raw in out.split_inclusive('\n') {
+            let base = offset;
+            offset += raw.len();
+            let Some((line, kv)) = key_value(raw) else { continue };
+            if kv.map_or(line, |(k, _)| k) != name {
+                continue;
+            }
+            if target.is_some() || kv.is_some_and(|(_, v)| check(rule, v).is_ok()) {
+                return Err(format!("{name} is already valid or appears more than once. Review it before editing."));
+            }
+            if kv.is_some_and(|(_, v)| v.contains(['#', '=']) || v.contains(char::is_whitespace)) {
+                return Err(format!("Review the extra text on the {name} line before editing."));
+            }
+            let start = base + raw.len() - raw.trim_start_matches(C_SPACE).len();
+            target = Some(start..start + line.len());
+        }
+        let range = target.ok_or_else(|| format!("No line for {name}. Use conf set to add a setting."))?;
+        out.replace_range(range, pair);
+    }
+    Ok(out)
+}
 
 /// The text with the changes made; every other line as it was. A conf switch is its own `key=value` line (the last
 /// of its lines kept in its place, the others removed; else added at the end); a boot-arg switch is a word of the
@@ -275,7 +320,9 @@ fn like(raw: &str, line: String) -> String {
 }
 
 fn set_line(out: &mut Vec<String>, name: &str, value: Option<&str>) {
-    let at: Vec<usize> = (0..out.len()).filter(|&i| line_key(&out[i]) == Some(name)).collect();
+    let at: Vec<usize> = (0..out.len())
+        .filter(|&i| key_value(&out[i]).is_some_and(|(line, kv)| kv.map_or(line, |(key, _)| key) == name))
+        .collect();
     let keep = match (value, at.last()) {
         (Some(v), Some(&last)) => {
             out[last] = like(&out[last], format!("{name}={v}"));
@@ -363,6 +410,55 @@ mod tests {
         // a missing file reads as an empty one
         let p = parse(&cat(), "");
         assert!(p.set.is_empty() && p.errors.is_empty());
+    }
+
+    #[test]
+    fn missing_value_is_separate_from_warnings_and_has_explicit_choices() {
+        let cat = cat();
+        for broken in ["native-cellular", "native-cellular="] {
+            let text = format!("{}display-hz=120\n{broken}\n", "# comment\n".repeat(9));
+            let parsed = parse(&cat, &text);
+            assert_eq!(parsed.errors.len(), 1);
+            let error = &parsed.errors[0];
+            assert_eq!(error.line, 11);
+            assert!(error.message.contains("needs a value"));
+            assert!(error.message.contains("native-cellular=1") && error.message.contains("native-cellular=0"));
+            assert!(parsed.warnings.iter().any(|n| n.line == 10));
+            for value in ["0", "1"] {
+                let pair = format!("native-cellular={value}");
+                let fixed = repair(&cat, &text, &[pair]).unwrap();
+                assert!(parse(&cat, &fixed).errors.is_empty());
+                assert_eq!(edit(&cat, &text, &[("native-cellular".into(), Some(value.into()))]).unwrap(), fixed);
+            }
+        }
+        assert!(parse(&cat, "boot-args-add=\n").errors.is_empty());
+        assert!(parse(&cat, "boot-args-add=-v oneios-pool-cut=\n").errors[0].message.contains("oneios-pool-cut=0"));
+    }
+
+    #[test]
+    fn repair_never_guesses_a_target_or_adds_lines() {
+        let cat = cat();
+        for text in [
+            "# native-cellular",
+            "native-cellular=0",
+            "native-cellular=0 # keep my note",
+            "native-cellular=1display-hz=120",
+            "native-cellular\nnative-cellular=",
+            "native-cellular\nnative-cellular=1",
+        ] {
+            assert!(repair(&cat, text, &["native-cellular=1".into()]).is_err());
+        }
+        for pair in [
+            "native-cellular",
+            "native-cellular=",
+            "native-cellular=2",
+            "native-cellular=1\npen=auto",
+            "unknown=1",
+            "oneios-pool-cut=1",
+            "boot-args-add=-v",
+        ] {
+            assert!(repair(&cat, "native-cellular\nunknown\noneios-pool-cut\nboot-args-add\n", &[pair.into()]).is_err());
+        }
     }
 
     #[test]

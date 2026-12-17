@@ -61,6 +61,32 @@ fn ms(n: u64) {
 }
 
 #[test]
+fn enclosure_warning_distinguishes_junctions_without_masking_case_or_battery() {
+    let l = Limits::default();
+    let sample = Raw { skin: 387, soc: 1060, battery: 356, ..Raw::default() };
+    let junction = decide(&l, &sample, None);
+    assert_eq!((junction.level, junction.reason, junction.enclosure_level()), (TRAPPING, BY_SOC, HEAVY));
+    let case = decide(&l, &Raw { skin: 460, ..sample.clone() }, Some(&junction));
+    assert_eq!((case.level, case.enclosure_level()), (TRAPPING, TRAPPING));
+    assert_eq!(case.cap, junction.cap);
+    assert!(junction.changed(&case, 0));
+    assert!(case.changed(&junction, 0));
+    let warm = decide(&l, &Raw { skin: 451, ..sample.clone() }, Some(&case));
+    assert_eq!(warm.enclosure_level(), TRAPPING);
+    for raw in [
+        Raw { battery: 500, ..sample.clone() },
+        Raw { battery: UNKNOWN, ..sample.clone() },
+        Raw { skin: UNKNOWN, ..sample.clone() },
+    ] {
+        let fallback = decide(&l, &raw, Some(&junction));
+        assert_eq!(fallback.enclosure_level(), TRAPPING);
+        assert!(junction.changed(&fallback, 0));
+    }
+    let stop = decide(&l, &Raw { skin: 500, ..sample }, None);
+    assert_eq!((stop.enclosure_level(), stop.cap), (SLEEPING, CAP_CRITICAL));
+}
+
+#[test]
 fn parse() {
     assert_eq!(parse_limits::<5>("39,42,44,46,50"), Some([390, 420, 440, 460, 500]));
     let v = parse_limits::<5>("38.5, 41,43,45,49\n").unwrap();
@@ -766,4 +792,150 @@ fn clocks_read_with_stat_reuses_discovered_policies() {
     assert_eq!(c2.policies[0].top_khz, 2_000_000);
     let line = Clocks::line(&c1, &c2).unwrap();
     assert!(line.contains("policy0 (cpu0-1) busy 15%, mean 1750 of 2000 MHz"), "{line}");
+    assert!(!line.contains("ceiling"), "no scaling_max_freq: none said: {line}");
+    // a ceiling under the top (a thermal cooling device, One UI's limit): said with the later sample's value
+    b.put("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "1200000\n");
+    let mut c3 = Clocks::read_with_stat(&b.0, stat2.as_deref(), Some(&c1));
+    c3.ms = c1.ms + 30_000;
+    assert_eq!(c3.policies[0].max_khz, 1_200_000);
+    let line = Clocks::line(&c1, &c3).unwrap();
+    assert!(line.ends_with(", at the top 75%, under half 25%, ceiling now 1200 MHz"), "{line}");
+    // at the top: not said
+    b.put("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "2000000\n");
+    let c4 = Clocks::read_with_stat(&b.0, stat2.as_deref(), Some(&c1));
+    assert!(!Clocks::line(&c1, &c4).unwrap().contains("ceiling"));
+}
+
+/// The processes line (procs.rs) on a fake /proc: xnuhost, its task factory and two iOS tasks, our camera helper, a
+/// kernel worker, and One UI's camera provider named by its command line; 30 s at 100 ticks a second on 8 CPUs.
+#[test]
+fn processes_line() {
+    let b = Base::new("procs");
+    let stat = |pid: i32, comm: &str, ppid: i32, ticks: u64| {
+        format!(
+            "{pid} ({comm}) S {ppid} {pid} {pid} 0 -1 4194560 100 0 0 0 {} {} 0 0 20 0 3 0 1 2 3\n",
+            ticks / 2,
+            ticks - ticks / 2
+        )
+    };
+    let all = |t: [u64; 7]| {
+        b.put("/proc/self/stat", &stat(4242, "xnuhost", 1, t[0]));
+        b.put("/proc/4242/stat", &stat(4242, "xnuhost", 1, t[0]));
+        b.put("/proc/4300/stat", &stat(4300, procs::TASKS_COMM, 4242, 1));
+        b.put("/proc/4301/stat", &stat(4301, procs::TASKS_COMM, 4300, t[1]));
+        b.put("/proc/4302/stat", &stat(4302, procs::TASKS_COMM, 4300, t[2]));
+        b.put("/proc/4400/stat", &stat(4400, "oneios-camera", 4242, t[3]));
+        // a kworker's name carries the workqueue it ran last: another name, the same kworker
+        let kw = if t[4] == 100 { "kworker/u16:3-events" } else { "kworker/u16:3+kgsl_worker" };
+        b.put("/proc/77/stat", &stat(77, kw, 2, t[4]));
+        // the provider's two threads: one spins, one sleeps
+        b.put("/proc/900/task/900/stat", &stat(900, "provider-servic", 1, t[5] / 10));
+        b.put("/proc/900/task/905/stat", &stat(905, "pal_loop", 1, t[5] - t[5] / 10));
+        b.put(
+            "/proc/900/task/905/status",
+            &format!("Name:\tpal_loop\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t5\n", t[5] * 10),
+        );
+        b.put("/proc/900/task/905/syscall", "running\n");
+        b.put("/proc/900/stat", &stat(900, "provider-servic", 1, t[5]));
+        b.put("/proc/900/cmdline", "/vendor/bin/hw/vendor.samsung.hardware.camera.provider-service_64\0-x\0");
+        b.put("/proc/901/stat", &stat(901, "surface (flinger)", 1, t[6]));
+    };
+    assert_eq!(procs::parse_stat(&stat(901, "a) (b", 1, 10)).unwrap().1.comm, "a) (b");
+    all([100, 100, 100, 100, 100, 100, 100]);
+    let was = Procs::read(&b.0, &[900]);
+    assert_eq!(was.me, 4242);
+    assert_eq!(procs::kind(&was, 4301), Kind::Task);
+    assert_eq!(procs::kind(&was, 4300), Kind::Task);
+    assert_eq!(procs::kind(&was, 4400), Kind::Ours);
+    assert_eq!(procs::kind(&was, 77), Kind::Kernel);
+    assert_eq!(procs::kind(&was, 900), Kind::Host);
+    // 24000 ticks of 8 CPUs in 30 s: 3000 = 100% of one
+    all([100 + 1890, 100 + 2700, 100 + 900, 100 + 450, 100 + 300, 100 + 3600, 100 + 1200]);
+    let now = Procs::read(&b.0, &[900]);
+    assert_eq!(procs::busiest_host(&was, &now, 1), [900]);
+    let name = |pid: i32| procs::read_program(&b.0, pid);
+    let line = procs::line(&was, &now, 24000, 8, 30, &name).unwrap();
+    assert!(
+        line.starts_with(
+            "30 s processes: xnuhost 63%; iOS's task processes 120% in 3 (pid 4301 90%, pid 4302 30%); ours 15% \
+             (oneios-camera 15%); kernel threads 10% (kworker kgsl_worker 10%); the rest of the host 160% \
+             (vendor.samsung.hardware.camera.provider-service_64 120%, surface (flinger) 40%); read in "
+        ),
+        "{line}"
+    );
+    assert_eq!(procs::line(&was, &now, 0, 8, 30, &name), None);
+    assert_eq!(procs::hot(&was, &now, 24000, 8), [900, 901]);
+    let pname = |pid: i32| procs::read_program(&b.0, pid).unwrap_or_default();
+    let doing = |pid: i32, tid: i32| procs::read_doing(&b.0, pid, tid);
+    // 3600 ticks of the provider in 30 s: its pal_loop thread 3240 (108%), 36000 switches in 30 s
+    assert_eq!(
+        procs::threads_line(&was, &now, 24000, 8, 30, &pname, &doing).as_deref(),
+        Some(
+            "30 s busy threads: vendor.samsung.hardware.camera.provider-service_64[900] 120%: thread 'pal_loop' 108% S, \
+             1200 switches/s, in running (user space); 2 threads, by name 'pal_loop' 108% in 1, \
+             'provider-servic' 12% in 1"
+        )
+    );
+    assert_eq!(procs::kernel_group("irq/245-kgsl_3d0"), "irq kgsl_3d0");
+    assert_eq!(procs::kernel_group("kworker/3:1H"), "kworker");
+    assert_eq!(procs::kernel_group("crtc_commit:203"), "crtc_commit:203");
+    assert_eq!(procs::syscall_name("73"), "ppoll");
+    assert_eq!(procs::thread_group("CamX-Thread-12"), "CamX-Thread");
+    assert_eq!(procs::thread_group("HwBinder:1500_2"), "HwBinder");
+    assert_eq!(procs::thread_group("binder:1500_3"), "binder");
+    assert_eq!(procs::thread_group("1234"), "1234");
+    assert_eq!(procs::program(b"app_process\0/system/bin\0OneiOSDisplay\0--lib\0/x.so\0"), "app_process OneiOSDisplay");
+    assert_eq!(procs::program(b"/system/bin/surfaceflinger\0"), "surfaceflinger");
+}
+
+/// Our display helper runs as app_process (the switch starts it, no descendant of xnuhost): the processes line counts
+/// it as ours by the class it runs (zm137's "app_process 24%" in the rest of the host).
+#[test]
+fn processes_line_display_helper_is_ours() {
+    let p = |ppid: i32, comm: &str, ticks: u64| Proc { ppid, comm: comm.into(), state: 'S', ticks, start: 1 };
+    let mut was = Procs { me: 10, ..Procs::default() };
+    was.procs.insert(10, p(1, "xnuhost", 0));
+    was.procs.insert(20, p(1, "app_process", 0));
+    let mut now = was.clone();
+    now.procs.insert(20, p(1, "app_process", 720));
+    let name = |pid: i32| (pid == 20).then(|| "app_process OneiOSDisplay".to_owned());
+    let line = procs::line(&was, &now, 24000, 8, 30, &name).unwrap();
+    assert!(
+        line.contains("; ours 24% (app_process OneiOSDisplay 24%);") && line.contains("the rest of the host 0%"),
+        "{line}"
+    );
+}
+
+#[test]
+fn exynos_sysfs_cluster_and_memory_temperatures() {
+    let b = Base::new("exynos-zones");
+    b.zone(0, "CPUCL0", 42_000);
+    b.zone(1, "CPUCL1", 50_000);
+    b.zone(2, "CPUCL2", 65_000);
+    b.zone(3, "MIF", 70_000);
+    b.zone(4, "CPUCL2-trip", 105_000);
+    b.zone(5, "cpu-hw-trip-0", 105_000);
+
+    let samsung = Sensors::find(&b.0).unwrap();
+    assert_eq!(samsung.zones.len(), 4);
+    let raw = samsung.read();
+    assert_eq!((raw.cpu, raw.ddr, raw.soc, raw.soc_zone.as_str()), (650, 700, 700, "MIF"));
+
+    let treble = TrebleZones::find(&b.0).unwrap();
+    assert_eq!(treble.zones.len(), 4);
+    let (raw, _) = treble.read();
+    assert_eq!((raw.cpu, raw.ddr, raw.soc, raw.soc_zone.as_str()), (650, 700, 700, "MIF"));
+}
+
+#[test]
+fn detailed_load_requires_ultra_identity() {
+    let mut facts = crate::hw::HostFacts { soc_model: "SM8750".into(), ..Default::default() };
+    assert!(!session::detailed_load(&facts));
+    for model in ["SM-S928B", "SM-S931B", "SM-S938B", "SM-S938U"] {
+        facts.model = model.into();
+        assert_eq!(session::detailed_load(&facts), model.starts_with("SM-S938"));
+    }
+    facts.model.clear();
+    facts.device = "pa3q".into();
+    assert!(session::detailed_load(&facts));
 }

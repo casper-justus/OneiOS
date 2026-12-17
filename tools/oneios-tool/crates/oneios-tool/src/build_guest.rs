@@ -33,6 +33,8 @@ enum Build {
     A446,
     #[value(name = "24B156")]
     B156,
+    #[value(name = "24B91034", alias = "duo")]
+    B91034,
 }
 
 impl Build {
@@ -40,18 +42,26 @@ impl Build {
         match self {
             Self::A446 => "24A446",
             Self::B156 => "24B156",
+            Self::B91034 => "24B91034",
+        }
+    }
+
+    fn device(self) -> &'static str {
+        match self {
+            Self::B91034 => "iPhone19,4",
+            Self::A446 | Self::B156 => "iPhone18,2",
         }
     }
 
     fn target(self) -> String {
-        format!("iPhone18,2 {}", self.id())
+        format!("{} {}", self.device(), self.id())
     }
 }
 
 #[derive(Args)]
 struct GuestOutput {
-    /// Target iPhone18,2 firmware build.
-    #[arg(long, value_enum, default_value = "24B156")]
+    /// Target iPhone firmware build.
+    #[arg(long, alias = "profile", value_enum, default_value = "24B156")]
     build: Build,
     /// Directory for generated guest components.
     #[arg(long)]
@@ -674,4 +684,11 @@ fn build_camera(root: &Path, out: &Path) -> Result<()> {
     metal::addon(&out.join("H9ISP.gpuaddon"), None, Some(&out), None)?;
     println!("built {}", plugin.display());
     Ok(())
+}
+
+#[test]
+fn duo_profile() {
+    for spec in ["duo", "24B91034"] {
+        assert_eq!(Build::from_str(spec, false).unwrap().target(), "iPhone19,4 24B91034");
+    }
 }

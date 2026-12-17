@@ -1,0 +1,339 @@
+# Textures placed in a Shared heap (OneiOS zm51). Device::heap_source refused every texture in a
+# Shared block (Gap::HeapTexture: "No recorded stream makes a Shared heap"), but iOS 27's camera
+# does: CMImaging's FigMetalAllocator backs its allocations with a 260 MiB Shared MTLHeap
+# ('FigMetalAllocatorBackend-Shared-PhotonicEngine'), and NRF's DenoiseFusePipelineV4 places its
+# fusion pyramids there (R16Float textureY and RG16Float textureUV per level, usage
+# read|write|render target) with newTextureWithDescriptor:offset:. Each came back nil
+# (FigMetalAllocatorBackend "returned retTex is nil"), DenoiseFusePipelineV4.m:741 asserted,
+# addFrame answered -73465 and every photograph failed -12780. Metal places a heap texture in a
+# Shared heap on Apple's unified memory. Now:
+# - heap_source refuses only an exported block (memory dedicated to its buffer); a Shared block of
+#   the pool is taken, its memory not dedicated to anything.
+# - Bind::Heap carries the block's MemoryClass, and heap_fit asks the image's memoryTypeBits for
+#   that class's type (Private as before; Shared in a Shared heap), else Gap::HeapTexture as
+#   before. heap_texture_size_and_align still answers for a Private heap. Turnip lists every
+#   memory type for an optimal image; lavapipe does too (the heap test places one).
+# - The image's bytes are only the GPU's (an optimal image: the host reaches them through
+#   replace_region/get_bytes copies), so the Shared type's host caching does not touch them.
+# - DeviceOptions::shared_heap_textures_refused (false by default) refuses them all again: the
+#   off switch (OneiOS: oneios-shared-heap-textures=0).
+# Tests: tests/heap.rs takes a whole Shared block and places a texture in a heap range of it where
+# the image takes the Shared type (round trip of its bytes; else the gap), for heap textures and
+# heap textures for views. README.md: the heap textures line.
+# (OneiOS userland/metal/rt/README.md, its 0051 row; docs/gpu.md, "Textures in a Shared heap".)
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 2ac0699..3172882 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -2153,7 +2153,8 @@ made, with no lock, and never rewritten for layouts.
+ - A drawable's texture (see "Presenting") has no view of another pixel format
+   (`Gap::TextureView`), and a draw that reads it as an attachment of its own pass is `Gap::Draw`
+   of `AttachmentRead`: the swapchain's image lists no other format and has no feedback usage.
+-  Heap textures are placed only in Private heaps (`Gap::HeapTexture` for a Shared block).
++  Heap textures are placed in Private heaps, and in Shared ones where the optimal image takes
++  the Shared memory type (OneiOS rt patch 0051; `Gap::HeapTexture` where it does not).
+ - A texture of Metal's 4:2:2 chroma-pair formats, `GBGR422` and `BGRG422`, is
+   `Gap::TextureFormat` at every make and at `heap_texture_size_and_align`. Vulkan's 4:2:2 formats
+   (`G8B8G8R8_422_UNORM`, `B8G8R8G8_422_UNORM`) are viewed only through a sampler Y′CbCr
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 96f3292..6d31765 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -415,6 +415,8 @@ pub(crate) struct Core {
+     pub(crate) ycbcr_share: bool,
+     /// [`DeviceOptions::ycbcr_narrow`] (rt patch 0049).
+     pub(crate) ycbcr_narrow: bool,
++    /// [`DeviceOptions::shared_heap_textures_refused`] (rt patch 0051).
++    pub(crate) shared_heap_textures_refused: bool,
+     /// The compiled kernels by content, which every compute pipeline state of a content shares.
+     pub(crate) kernels: KernelMap,
+     /// The runtime's own kernels made so far (`crate::own`).
+@@ -544,6 +546,10 @@ pub struct DeviceOptions {
+     /// `RGB10A2Unorm`, half the bytes, every code exact ([`crate::ycbcr::held_format`]). False,
+     /// the default: in `RGBA16Float`, as before the patch.
+     pub ycbcr_narrow: bool,
++    /// OneiOS (rt patch 0051): a texture placed in a Shared heap is refused (`Gap::HeapTexture`),
++    /// as before the patch. False, the default: it lies in the heap's Shared block where the
++    /// image takes that memory type (`Device::new_heap_texture`). The off switch of the patch.
++    pub shared_heap_textures_refused: bool,
+     /// For the device tests: what the block-maker thread does with the internals asked of it,
+     /// from its first work on.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1018,6 +1024,7 @@ impl Device {
+             dont_care_stores: options.dont_care_stores,
+             ycbcr_share: options.ycbcr_share,
+             ycbcr_narrow: options.ycbcr_narrow,
++            shared_heap_textures_refused: options.shared_heap_textures_refused,
+             kernels: KernelMap::new(),
+             own: crate::own::OwnKernels::default(),
+             ycbcr: crate::ycbcr::YcbcrPipeline::default(),
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index 246a039..83abcac 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -1322,12 +1322,13 @@ pub enum Gap {
+     /// A heap texture the runtime does not place
+     /// ([`Device::new_heap_texture`](crate::Device::new_heap_texture),
+     /// [`Device::new_heap_texture_for_views`](crate::Device::new_heap_texture_for_views) and
+-    /// [`Device::heap_texture_size_and_align`](crate::Device::heap_texture_size_and_align)): in a
+-    /// Shared block, or an exported one, whose memory is dedicated to its buffer
++    /// [`Device::heap_texture_size_and_align`](crate::Device::heap_texture_size_and_align)): in
++    /// an exported block, whose memory is dedicated to its buffer
+     /// (`VUID-vkBindImageMemory-memory-10926`), or one whose image the device requires an
+-    /// allocation of its own for, or that does not take the Private memory type. No recorded
+-    /// stream makes a Shared heap, and every optimal image measured on the lab's devices takes
+-    /// the Private type.
++    /// allocation of its own for, or that does not take the heap block's memory type (Private,
++    /// or Shared in a Shared heap). Every optimal image measured on the lab's devices takes the
++    /// Private type; OneiOS's photographs place textures in a Shared heap (CMImaging's
++    /// FigMetalAllocator, zm51), which Turnip's optimal images take (rt patch 0051).
+     ///
+     /// Basis: ours (heap textures are built for Private heaps of placeable images).
+     HeapTexture {
+diff --git a/crates/metal2vulkan-runtime/src/tests/heap.rs b/crates/metal2vulkan-runtime/src/tests/heap.rs
+index 7dbd581..5782fc0 100644
+--- a/crates/metal2vulkan-runtime/src/tests/heap.rs
++++ b/crates/metal2vulkan-runtime/src/tests/heap.rs
+@@ -2,8 +2,10 @@
+ //! answer is the device's image's own size rounded to its buffer-image granularity; textures
+ //! placed first-fit by that answer in one heap range of a Private block take no allocation and no
+ //! texture block, and each keeps its own bytes; a texture may alias another; a placement past the
+-//! heap's end, one off the image's alignment, a heap range past its block and a heap in a Shared
+-//! block are refused; and every gauge reads zero after teardown. A compute encoder's `use_heap`
++//! heap's end, one off the image's alignment and a heap range past its block are refused, a
++//! heap in a Shared block takes the texture where the image takes the Shared memory type (rt
++//! patch 0051) and refuses it otherwise; and every gauge reads zero after teardown. A compute
++//! encoder's `use_heap`
+ //! holds the heap's block for its command buffer once, past the consumer's release, until the
+ //! command buffer retires, and a released block's number names nothing. A texture for views
+ //! placed in a heap takes no allocation, and its view writes and reads the heap's bytes. On no
+@@ -23,6 +25,13 @@ mod on_device {
+     use std::time::{Duration, Instant};
+ 
+     const SIDE: u32 = 256;
++
++    /// The memory types the device's optimal image of `d` takes.
++    fn image_type_bits(device: &crate::Device, d: &TextureDescriptor) -> u32 {
++        (device.heap_image_type_bits(d))
++            .unwrap_or_else(|error| panic!("the image's types: {error}"))
++    }
++
+     const MIB: u64 = 1 << 20;
+ 
+     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+@@ -145,23 +154,53 @@ mod on_device {
+                 ..heap
+             };
+             refused(outside, 0, "a heap past its block");
+-            let shared = (device.take_block(MemoryClass::Shared, 1))
++            let shared = (device.take_block(MemoryClass::Shared, MemoryClass::Shared.block_len()))
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+             let in_shared = HeapRange {
+                 block: shared.id,
+                 ..heap
+             };
+-            match device.new_heap_texture(&d, None, in_shared, 0) {
++            // A Shared heap's texture lies in its Shared block where the image takes that memory
++            // type (rt patch 0051), else it is the gap.
++            let shared_bit = 1u32 << device.core().memory_type(MemoryClass::Shared);
++            let takes_shared = image_type_bits(&device, &d) & shared_bit != 0;
++            match device.new_heap_texture_for_views(&d, in_shared, 0) {
++                Ok(texture) => {
++                    assert!(
++                        takes_shared,
++                        "{name}: a Shared heap's texture, not its type"
++                    );
++                    // It keeps its bytes there, as a Private heap's textures do.
++                    let bytes = vec![0x5a; len];
++                    (texture.replace_region(
++                        whole,
++                        0,
++                        0,
++                        crate::HostBytes::from(&bytes[..]),
++                        row,
++                        0,
++                    ))
++                    .unwrap_or_else(|error| panic!("{name}: a Shared heap's texture: {error}"));
++                    let mut read = vec![0; len];
++                    (texture.get_bytes(&mut read, row, len as u64, whole, 0, 0))
++                        .unwrap_or_else(|error| panic!("{name}: a Shared heap's texture: {error}"));
++                    assert!(
++                        read == bytes,
++                        "{name}: a Shared heap's texture lost its bytes"
++                    );
++                }
+                 Err(Error::Unsupported(Gap::HeapTexture { pixel_format })) => {
++                    assert!(!takes_shared, "{name}: a Shared heap's texture refused");
+                     assert_eq!(pixel_format, PixelFormat::RGBA8Unorm, "{name}")
+                 }
+                 Err(error) => panic!("{name}: a Shared heap: {error}"),
+-                Ok(_) => panic!("{name}: a Shared heap's texture was made"),
+             }
+             println!(
+-                "heap: {name}: {} textures of {fit:?} in {} bytes, granularity {granularity}",
++                "heap: {name}: {} textures of {fit:?} in {} bytes, granularity {granularity}; \
++                 a Shared heap's texture {}",
+                 textures.len(),
+-                heap.len
++                heap.len,
++                if takes_shared { "placed" } else { "refused" }
+             );
+             drop((textures, alias));
+             for block in [block, shared] {
+@@ -264,16 +303,23 @@ mod on_device {
+                     Ok(_) => panic!("{name}: off the alignment: made"),
+                 }
+             }
+-            let shared = (device.take_block(MemoryClass::Shared, 1))
++            let shared = (device.take_block(MemoryClass::Shared, MemoryClass::Shared.block_len()))
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+             let in_shared = HeapRange {
+                 block: shared.id,
+                 ..heap
+             };
++            let shared_bit = 1u32 << device.core().memory_type(MemoryClass::Shared);
++            let takes_shared = image_type_bits(&device, &d) & shared_bit != 0;
+             match device.new_heap_texture_for_views(&d, in_shared, 0) {
+-                Err(Error::Unsupported(Gap::HeapTexture { .. })) => {}
++                Ok(_) => assert!(
++                    takes_shared,
++                    "{name}: a Shared heap's texture, not its type"
++                ),
++                Err(Error::Unsupported(Gap::HeapTexture { .. })) => {
++                    assert!(!takes_shared, "{name}: a Shared heap's texture refused")
++                }
+                 Err(error) => panic!("{name}: a Shared heap: {error}"),
+-                Ok(_) => panic!("{name}: a Shared heap's texture was made"),
+             }
+             println!(
+                 "heap views: {name}: a texture for views at {offset} in a heap of {} bytes \
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index a52ae34..0feb42a 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1251,7 +1251,24 @@ impl Device {
+         // SAFETY: the device is live, and `plan` was checked against its image format query.
+         unsafe { (core.device).get_device_image_memory_requirements(&query, &mut needs) };
+         let requirements = needs.memory_requirements;
+-        heap_fit(core, descriptor, &requirements, &dedicated)
++        heap_fit(core, descriptor, &requirements, &dedicated, MemoryClass::Private)
++    }
++
++    /// The memory types the device's optimal image of `descriptor` takes, as
++    /// [`Device::heap_texture_size_and_align`] asks them (the heap tests).
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn heap_image_type_bits(
++        &self,
++        descriptor: &TextureDescriptor,
++    ) -> Result<u32, Error> {
++        let (shape, plan, _) = self.prepare(descriptor)?;
++        let mut list = plan.format_list();
++        let info = image_info(descriptor, &shape, &plan, &mut list);
++        let mut needs = vk::MemoryRequirements2::default();
++        let query = vk::DeviceImageMemoryRequirements::default().create_info(&info);
++        // SAFETY: the device is live, and `plan` was checked against its image format query.
++        unsafe { (self.core().device).get_device_image_memory_requirements(&query, &mut needs) };
++        Ok(needs.memory_requirements.memory_type_bits)
+     }
+ 
+     /// `minimumLinearTextureAlignmentForPixelFormat:`: the device's linear row rounding, the
+@@ -1342,9 +1359,11 @@ impl Device {
+     /// holds the block.
+     ///
+     /// Err: as [`Device::new_texture`]; [`Error::NoSuchBlock`] for a block the consumer does not
+-    /// hold; [`Gap::HeapTexture`] for a Shared block or an exported one
+-    /// ([`Device::new_exported_block`](crate::Device::new_exported_block)), or as
+-    /// [`Device::heap_texture_size_and_align`]; [`Refusal::HeapTexturePlace`] for a heap range
++    /// hold; [`Gap::HeapTexture`] for an exported block
++    /// ([`Device::new_exported_block`](crate::Device::new_exported_block)), an image that does
++    /// not take the block's memory type (a Shared block's where the device's optimal images do
++    /// not list it), or as [`Device::heap_texture_size_and_align`];
++    /// [`Refusal::HeapTexturePlace`] for a heap range
+     /// that leaves its block, or an image that does not fit in the heap at `offset` or is not
+     /// aligned there as the device requires.
+     pub fn new_heap_texture(
+@@ -1380,9 +1399,15 @@ impl Device {
+     }
+ 
+     /// The source of a texture placed at `offset` in `heap`: the heap's block, which the consumer
+-    /// holds and which is a Private block of the pool's memory.
++    /// holds and which is a block of the pool's memory, Private or Shared. OneiOS (rt patch
++    /// 0051): a Shared heap's texture lies in its Shared block where the image takes that memory
++    /// type (`heap_fit`), as Metal places a texture in a Shared heap on Apple's unified memory;
++    /// before, every Shared block was refused, and CMImaging's photo pyramids in a 260 MiB Shared
++    /// heap ('FigMetalAllocatorBackend-Shared-PhotonicEngine') came back nil (OneiOS zm51: NRF's
++    /// DenoiseFusePipeline asserted, -73465, every photograph -12780).
++    /// `DeviceOptions::shared_heap_textures_refused` refuses them all again.
+     ///
+-    /// Err: [`Error::NoSuchBlock`]; [`Gap::HeapTexture`] for a Shared or exported block.
++    /// Err: [`Error::NoSuchBlock`]; [`Gap::HeapTexture`] for an exported block.
+     fn heap_source(
+         &self,
+         descriptor: &TextureDescriptor,
+@@ -1390,7 +1415,8 @@ impl Device {
+         offset: u64,
+     ) -> Result<Source<'static>, Error> {
+         let block = self.block(heap.block)?;
+-        if block.memory.class != MemoryClass::Private || block.memory.own.is_some() {
++        let shared = block.memory.class == MemoryClass::Shared;
++        if block.memory.own.is_some() || (shared && self.core().shared_heap_textures_refused) {
+             return Err(Error::Unsupported(Gap::HeapTexture {
+                 pixel_format: descriptor.pixel_format,
+             }));
+@@ -1715,6 +1741,7 @@ impl Device {
+             Source::Plain | Source::Managed(..) | Source::Converted(..) => (Bind::Pooled, None),
+             Source::Heap(block, heap, offset) => {
+                 let bind = Bind::Heap {
++                    class: block.memory.class,
+                     memory: block.memory.device_memory(),
+                     base: block.memory.base(),
+                     block_len: block.memory.len,
+@@ -3405,8 +3432,9 @@ enum Bind {
+         reach: Option<u64>,
+     },
+     /// `offset` in `heap`, whose block of `block_len` bytes lies at `base` in the allocation
+-    /// `memory`.
++    /// `memory`, of `class`'s memory type.
+     Heap {
++        class: MemoryClass,
+         memory: vk::DeviceMemory,
+         base: u64,
+         block_len: u64,
+@@ -3449,16 +3477,17 @@ fn image_info<'a, 'b: 'a>(
+ /// buffer-image granularity, so that no buffer shares a granularity page with the image.
+ ///
+ /// Err: [`Gap::HeapTexture`] where the image requires an allocation of its own or does not take
+-/// the Private memory type.
++/// the memory type of `class` (the heap block's; Private for the device's answer of a size).
+ fn heap_fit(
+     core: &Core,
+     d: &TextureDescriptor,
+     requirements: &vk::MemoryRequirements,
+     dedicated: &vk::MemoryDedicatedRequirements,
++    class: MemoryClass,
+ ) -> Result<SizeAndAlign, Error> {
+-    let private = 1 << core.memory_type(MemoryClass::Private);
++    let typed = 1 << core.memory_type(class);
+     if dedicated.requires_dedicated_allocation != vk::FALSE
+-        || requirements.memory_type_bits & private == 0
++        || requirements.memory_type_bits & typed == 0
+     {
+         return Err(Error::Unsupported(Gap::HeapTexture {
+             pixel_format: d.pixel_format,
+@@ -3580,6 +3609,7 @@ impl Made {
+             }
+             (Backing::InBlock, memory, base + at)
+         } else if let Bind::Heap {
++            class,
+             memory,
+             base,
+             block_len,
+@@ -3587,7 +3617,7 @@ impl Made {
+             offset,
+         } = bind
+         {
+-            let fit = heap_fit(core, d, &requirements, &dedicated)?;
++            let fit = heap_fit(core, d, &requirements, &dedicated, class)?;
+             let refused = Error::Refused(Refusal::HeapTexturePlace {
+                 offset,
+                 size: fit.size,

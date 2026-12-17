@@ -10,7 +10,7 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 tar --zstd -tf "$archive" > "$dir/list"
 [[ $(head -1 "$dir/list") == runtime.json ]]
-if grep -Ev '^(runtime\.json|NOTICE|LICENSE|(bin|lib|scripts)/[^/].*|kernel/([0-9A-Z]+/)?(xnu\.macho(\.build\.json)?|gpuaddon(\.cdhashes)?))$' "$dir/list"; then
+if grep -Ev '^(runtime\.json|NOTICE|LICENSE(\.ikernel)?|(bin|lib|scripts)/[^/].*|kernel/([0-9A-Z]+/)?(xnu\.macho(\.build\.json)?|gpuaddon(\.cdhashes)?))$' "$dir/list"; then
   echo "unexpected archive member" >&2; exit 1
 fi
 tar --zstd -xOf "$archive" runtime.json > "$dir/runtime.json"
@@ -29,7 +29,20 @@ default_build=$(jq -r '.kernel.profile | split("-")[-1]' "$dir/runtime.json")
 other_build=$(jq -r --arg d "$default_build" '[.kernels[].build] | map(select(. != $d)) | if length == 1 then .[0] else empty end' \
   "$dir/runtime.json")
 [[ -n "$other_build" ]] || { echo "runtime.json names no single non-default kernel build" >&2; exit 1; }
-files=(kernel/xnu.macho kernel/xnu.macho.build.json kernel/gpuaddon kernel/gpuaddon.cdhashes
+# Check actual native bytes against runtime.json, including the empty wire marker.
+mapfile -t native < scripts/release/ikernel-members.txt
+tar --zstd -xf "$archive" -C "$dir" -- "${native[@]}"
+for f in "${native[@]}"; do
+  [[ -f "$dir/$f" && ! -L "$dir/$f" ]] || { echo "missing native file $f" >&2; exit 1; }
+  digest=$(sha256sum "$dir/$f" | cut -d' ' -f1)
+  size=$(stat -c %s "$dir/$f")
+  [[ $size -gt 0 || $f == */wire-version-3 ]] || { echo "empty native file $f" >&2; exit 1; }
+  jq -e --arg f "$f" --arg sha "$digest" --argjson size "$size" \
+    'any(.files[]; .path == $f and .size == $size and .sha256 == $sha)' "$dir/runtime.json" >/dev/null ||
+    { echo "native file $f missing or mismatched in manifest" >&2; exit 1; }
+done
+files=(
+  kernel/xnu.macho kernel/xnu.macho.build.json kernel/gpuaddon kernel/gpuaddon.cdhashes
   "kernel/$other_build/xnu.macho" "kernel/$other_build/xnu.macho.build.json"
   "kernel/$other_build/gpuaddon" "kernel/$other_build/gpuaddon.cdhashes"
   lib/guest/NativeAdrenoMetal.bundle/NativeAdrenoMetal lib/guest/NativeAdrenoMetal.build.json
@@ -54,4 +67,4 @@ if ! "$ONEIOS_TOOL" ios check-release-addons "$dir" --source "$root"; then
   fi
   echo "::warning::Auth add-on incomplete: this CI artifact is not publishable as a complete release."
 fi
-echo "Verified runtime structure: both kernels, both Adreno/camera sets and boot addons, plus A56 Metal/GL"
+echo "Verified runtime structure: native iKernel GPU stack, both kernels, both Adreno/camera sets and boot addons, plus A56 Metal/GL"

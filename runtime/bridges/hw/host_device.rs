@@ -86,7 +86,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
-static TABLE: [HostDevice; 14] = [
+static TABLE: [HostDevice; 22] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -106,7 +106,7 @@ static TABLE: [HostDevice; 14] = [
     // up under load and to 0 at idle with full hardware clocks available), sensors-hz=20, ram-session-reserve=2048M,
     // thermal-cap-uclamp-max=640 + thermal-cap-dwell-ms=30000 (keeps case safeguard without holding 43% for 2 min),
     // and hosted 0115/0117/0122/0125/prox/baro + oneios-fault-around=8 (Boot 15k showed 5.1M TLB fills/30s with
-    // fault-around=0). Confirmed SM-S928 Takeover DRM also enables gpu-kgsl-ui-rb=1 and display-drm-gpu-blit=1 via
+    // fault-around=0). Confirmed SM-S928 Takeover DRM also enables gpu-kgsl-ui-rb=1 via
     // xnuhost's host layer. Explicit xnuhost.conf or CLI settings always win.
     // env (2026-12-06, Boot11 S24 Ultra A/B proof): ONEIOS_CPU_FAST_FIRST=1 + ONEIOS_CPU_PIN_CORE_CTL=1 dropped first
     // frame 79 s -> 44 s (-44%), host IRQ CPU 47-64% -> 12-25%, active scroll hit 45-49 fps (p50 10.5 ms), touch read
@@ -680,6 +680,181 @@ static TABLE: [HostDevice; 14] = [
         env: NONE,
         takeover: false,
     },
+    HostDevice {
+        name: "galaxy-a35",
+        label: "Galaxy A35 5G (SM-A356B, Exynos 1380)",
+        models: &["SM-A356B"],
+        devices: &["a35x"],
+        socs: &["s5e8835"],
+        platforms: &["s5e8835", "erd8835"],
+        config: &[
+            "gpu=2d",
+            "session-mode=hosted",
+            "panel-fallback=1080x2340@120",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+            "return-graceful-ms=4000",
+            "astc=0",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+        ],
+        env: NONE,
+        takeover: false,
+    },
+    // Galaxy S23+ (SM-S916*, dm2q, SM8550 / Adreno 740). Experimental profile-only entry (not phone-booted);
+    // shares SM8550/Adreno 740 Turnip/KGSL GPU support with galaxy-s23 while staying takeover: false until verified.
+    HostDevice {
+        name: "galaxy-s23-plus",
+        label: "Galaxy S23+ (SM-S916, SM8550)",
+        models: &["SM-S916"],
+        devices: &["dm2q"],
+        socs: &[],
+        platforms: &[],
+        config: &[
+            "panel-fallback=1080x2340@120",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
+            "cpu-ui-hold-ms=250",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+        takeover: false,
+    },
+    // Galaxy S23 Ultra (SM-S918*, dm3q, SM8550 / Adreno 740). Experimental profile-only entry (not phone-booted);
+    // QHD+ 1440x3088@120 panel and S Pen digitizer, takeover: false until phone-verified.
+    HostDevice {
+        name: "galaxy-s23-ultra",
+        label: "Galaxy S23 Ultra (SM-S918, SM8550)",
+        models: &["SM-S918"],
+        devices: &["dm3q"],
+        socs: &[],
+        platforms: &[],
+        config: &[
+            "panel-fallback=1440x3088@120",
+            "pen=auto",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
+            "cpu-ui-hold-ms=250",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+        takeover: false,
+    },
+    // Galaxy Z Flip5 (SM-F731*, b5q, SM8550 / Adreno 740). Experimental foldable profile (main panel 1080x2640@120;
+    // cover display / hinge handling and future foldable iPhone Duo IPSW support remain experimental; not phone-booted).
+    HostDevice {
+        name: "galaxy-flip5",
+        label: "Galaxy Z Flip5 (SM-F731, SM8550)",
+        models: &["SM-F731"],
+        devices: &["b5q"],
+        socs: &[],
+        platforms: &[],
+        config: &[
+            "panel-fallback=1080x2640@120",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+        takeover: false,
+    },
+    // Galaxy Z Flip7 (SM-F766*, b7r/b7q). Experimental foldable profile (main panel 1080x2520@120; Treble fallback
+    // for Exynos/Snapdragon variants; not phone-booted).
+    HostDevice {
+        name: "galaxy-flip7",
+        label: "Galaxy Z Flip7 (SM-F766)",
+        models: &["SM-F766"],
+        devices: &["b7r", "b7q"],
+        socs: &[],
+        platforms: &[],
+        config: &[
+            "panel-fallback=1080x2520@120",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+        ],
+        env: NONE,
+        takeover: false,
+    },
+    // Galaxy Z Fold5 (SM-F946*, q5q, SM8550 / Adreno 740). Experimental foldable profile targeting the inner unfolded
+    // panel (1812x2176@120) and future foldable iPhone Duo IPSW support; takeover: false until phone-verified.
+    HostDevice {
+        name: "galaxy-fold5",
+        label: "Galaxy Z Fold5 (SM-F946, SM8550)",
+        models: &["SM-F946"],
+        devices: &["q5q"],
+        socs: &[],
+        platforms: &[],
+        config: &[
+            "ipsw-profile=24B91034",
+            "panel-fallback=1812x2176@120",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
+            "cpu-ui-hold-ms=250",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+        takeover: false,
+    },
+    // Galaxy Z Fold6 (SM-F956*, q6q, SM8650 / Adreno 750). Experimental foldable profile targeting the inner unfolded
+    // panel (1856x2160@120) and future foldable iPhone Duo IPSW support; takeover: false until phone-verified.
+    HostDevice {
+        name: "galaxy-fold6",
+        label: "Galaxy Z Fold6 (SM-F956, SM8650)",
+        models: &["SM-F956"],
+        devices: &["q6q"],
+        socs: &[],
+        platforms: &[],
+        config: &[
+            "ipsw-profile=24B91034",
+            "panel-fallback=1856x2160@120",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
+            "cpu-ui-hold-ms=250",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+        takeover: false,
+    },
+    // Galaxy Z Fold7 (SM-F966*, q7q, SM8750 / Adreno 830). Experimental foldable profile targeting the inner unfolded
+    // panel (1968x2184@120) and future foldable iPhone Duo IPSW support; takeover: false until phone-verified.
+    HostDevice {
+        name: "galaxy-fold7",
+        label: "Galaxy Z Fold7 (SM-F966, SM8750)",
+        models: &["SM-F966"],
+        devices: &["q7q"],
+        socs: &[],
+        platforms: &[],
+        config: &[
+            "ipsw-profile=24B91034",
+            "panel-fallback=1968x2184@120",
+            "hw-backend-haptics=treble",
+            "hw-backend-fallback=1",
+            "gpu-level=hold",
+            "gpu-anim-hold-ms=1200",
+            "cpu-ui-hold-ms=250",
+            "sensors-hz=20",
+            "ram-session-reserve=2048M",
+        ],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+        takeover: false,
+    },
 ];
 
 /// The table, in match order (the home device first).
@@ -816,6 +991,15 @@ fn compatible_has(list: &str, name: &str) -> bool {
 /// The entry the facts match and the fact that matched it: "ro.product.model=SM-S928B".
 pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
     let any_case = |list: &[&str], value: &str| !value.is_empty() && list.iter().any(|s| s.eq_ignore_ascii_case(value));
+    // A35 defaults are confined to the exact model and board verified by the contributor.
+    if let Some(e) = TABLE.iter().find(|e| {
+        e.name == "galaxy-a35"
+            && any_case(e.models, &f.model)
+            && any_case(e.devices, &f.device)
+            && any_case(e.socs, &f.soc_model)
+    }) {
+        return Some((e, format!("ro.product.model={}", f.model)));
+    }
     // Do not apply this unverified port to other SM8450 phones or the Exynos S22+.
     if let Some(e) = TABLE.iter().find(|e| {
         e.name == "galaxy-s22-plus"
@@ -825,7 +1009,7 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
     }) {
         return Some((e, format!("ro.product.model={}", f.model)));
     }
-    let candidates = || TABLE.iter().filter(|e| e.name != "galaxy-s22-plus");
+    let candidates = || TABLE.iter().filter(|e| !matches!(e.name, "galaxy-s22-plus" | "galaxy-a35"));
     if !f.model.is_empty() {
         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
         let hw_agrees = |e: &&HostDevice| {

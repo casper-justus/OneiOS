@@ -1,0 +1,105 @@
+From 3dc829668c653173f1fd89a46faa56bd5e809fc7 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 23:27:22 +0530
+Subject: [PATCH] OneiOS: map nil MTLStencilDescriptor to Always instead of
+ Never
+
+RgfxStencilOf(nil) returned an all-zero RgfxStencilDescriptor (stencil_compare = 0 =
+MTLCompareFunctionNever, read_mask = 0, write_mask = 0), and decode unconditionally
+wrapped both faces in Some(...). rt_stencil then passed CompareFunction::Never to
+metal2vulkan, which enabled stencil testing with VK_COMPARE_OP_NEVER and discarded
+every fragment on any face with a nil MTLStencilDescriptor whenever the pass had a
+stencil attachment (making the RenderBox Lock Screen clock invisible, matching OneiOS
+hosted Batch 8 abi/shader.rs).
+
+Fix both sides:
+1. Host (rt_platform/state.rs::rt_stencil): map an all-zero wire StencilDesc to
+   rt::StencilDescriptor::default() (Always, Keep, 0xFFFF_FFFF masks) while keeping
+   explicit Never descriptors with non-zero masks or operations intact, so libreims_vgpu.so
+   fixes existing guest bundles immediately.
+2. Guest (RgfxDepthStencilState.mm::RgfxStencilOf): serialize nil with
+   MTLCompareFunctionAlways (7) and 0xFFFFFFFF masks.
+---
+ .../src/rt_platform/state.rs                  | 40 +++++++++++++++++++
+ guest/bundle/src/RgfxDepthStencilState.mm     |  6 +++
+ 2 files changed, 46 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/state.rs b/crates/reims-vgpu-vulkan/src/rt_platform/state.rs
+index ac279b8..f5ab50c 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/state.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/state.rs
+@@ -128,7 +128,24 @@ pub fn rt_sampler_descriptor(d: &SamplerDesc) -> Result<rt::SamplerDescriptor, S
+ }
+ 
+ /// rt's stencil descriptor of a face's `s`, every value set in field order.
++///
++/// The wire format sends a fixed `RgfxStencilDescriptor` per face; guest bundles without the nil
++/// fix serialize a nil `MTLStencilDescriptor` as all zeroes (`stencil_compare_function == 0 ==
++/// Never`, `Keep`, `read_mask == 0`, `write_mask == 0`). Under Metal a nil face keeps the default
++/// descriptor (`Always`, `Keep`, masks `u32::MAX`), whereas `Never` enables `VK_COMPARE_OP_NEVER`
++/// and discards every fragment whenever the pass has a stencil attachment (e.g. RenderBox Lock
++/// Screen clock, Clock/Safari icons). Treat an all-zero wire descriptor as Metal's default while
++/// preserving explicit `Never` descriptors with non-zero masks or operations.
+ fn rt_stencil(s: &StencilDesc) -> Result<rt::StencilDescriptor, String> {
++    if s.stencil_compare_function == 0
++        && s.stencil_failure_operation == 0
++        && s.depth_failure_operation == 0
++        && s.depth_stencil_pass_operation == 0
++        && s.read_mask == 0
++        && s.write_mask == 0
++    {
++        return Ok(rt::StencilDescriptor::default());
++    }
+     let mut out = rt::StencilDescriptor::default();
+     out.stencil_compare_function = value("stencil compare function", s.stencil_compare_function)?;
+     out.stencil_failure_operation =
+@@ -347,6 +364,29 @@ mod tests {
+         };
+         let named = rt_depth_stencil_descriptor(&bad);
+         assert_eq!(named, Err("depth failure operation 8".to_owned()));
++
++        // A nil MTLStencilDescriptor serialized as all zeroes on the wire maps to Metal's default
++        // (Always, Keep, all-ones masks), while an explicit Never with non-zero mask stays Never.
++        let nil_wire = DepthStencilDesc {
++            depth_compare_function: Some(7),
++            depth_write_enabled: Some(false),
++            front: Some(StencilDesc::default()),
++            back: Some(StencilDesc {
++                stencil_compare_function: 0,
++                stencil_failure_operation: 0,
++                depth_failure_operation: 0,
++                depth_stencil_pass_operation: 0,
++                read_mask: 0xff,
++                write_mask: 0,
++            }),
++        };
++        let out = rt_depth_stencil_descriptor(&nil_wire).expect("nil-wire stencil");
++        assert_eq!(out.front_face_stencil, rt::StencilDescriptor::default());
++        assert_eq!(
++            out.back_face_stencil.stencil_compare_function,
++            rt::CompareFunction::Never
++        );
++        assert_eq!(out.back_face_stencil.read_mask, 0xff);
+     }
+ 
+     /// Sampler and depth-stencil states on the GPU the test holds: one the guest does not place
+diff --git a/guest/bundle/src/RgfxDepthStencilState.mm b/guest/bundle/src/RgfxDepthStencilState.mm
+index 561abe8..2389de4 100644
+--- a/guest/bundle/src/RgfxDepthStencilState.mm
++++ b/guest/bundle/src/RgfxDepthStencilState.mm
+@@ -12,6 +12,12 @@ RgfxStencilDescriptor RgfxStencilOf(MTLStencilDescriptor *s)
+ {
+ 	RgfxStencilDescriptor out = {};
+ 	if (s == nil) {
++		// Metal's default for a nil MTLStencilDescriptor: Always, Keep/Keep/Keep, masks all-ones.
++		// Leaving out zero-initialized would encode MTLCompareFunctionNever (0), causing Vulkan
++		// stencil test to discard every fragment when a render pass carries a stencil attachment.
++		out.stencil_compare = static_cast<uint32_t>(MTLCompareFunctionAlways);
++		out.read_mask = 0xFFFFFFFFu;
++		out.write_mask = 0xFFFFFFFFu;
+ 		return out;
+ 	}
+ 	out.stencil_compare = static_cast<uint32_t>(s.stencilCompareFunction);
+-- 
+2.56.1
+

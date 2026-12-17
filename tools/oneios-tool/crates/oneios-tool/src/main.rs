@@ -13,11 +13,16 @@ mod build_all;
 mod build_bars;
 mod build_guest;
 mod build_helpers;
+mod build_ikernel;
+mod build_ikernel_gpu;
+mod build_ikernel_guest;
 mod build_kernel;
 mod build_kit;
 mod build_package;
 mod build_progress;
 mod build_runtime;
+#[allow(dead_code)]
+mod jailbreak;
 
 #[derive(Subcommand)]
 enum BuildCommand {
@@ -29,6 +34,8 @@ enum BuildCommand {
     Kernel(build_kernel::Args),
     /// Build the Android runtime and display helpers
     Runtime,
+    /// Build the Rust ikernel, ikernel-gpuhost, and pinned iDroid artifacts for Android ARM64
+    Ikernel(build_ikernel::Args),
     /// Build the guest Metal and camera plugins or pack a boot addon
     Guest,
     /// Assemble and verify an iOS image set
@@ -297,6 +304,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("sapd-patch") {
         std::process::exit(oneios_sapd::main(&args[3..]));
     }
+    if args.get(1).map(String::as_str) == Some("sapd") && args.get(2).map(String::as_str) == Some("native") {
+        std::process::exit(oneios_sapd::native::main(&args[3..]));
+    }
     // `sapd kit-fetch` (oneios-sapd kit): the SAPD kit and Apple's four pinned SAP files into an empty directory
     // on the phone (docs/releases.md, "The SAPD kit")
     if args.get(1).map(String::as_str) == Some("sapd") && args.get(2).map(String::as_str) == Some("kit-fetch") {
@@ -342,6 +352,13 @@ fn main() {
                 Ok(root) => build_kernel::main(args, &root),
                 Err(error) => {
                     eprintln!("build kernel: {error}");
+                    2
+                }
+            },
+            Tool::Build { command: BuildCommand::Ikernel(args), .. } => match build_root() {
+                Ok(root) => build_ikernel::main(args, &root),
+                Err(error) => {
+                    eprintln!("build ikernel: {error}");
                     2
                 }
             },
@@ -402,4 +419,28 @@ fn main() {
         },
     };
     std::process::exit(status);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_wires_ikernel_build_and_phone_diff() {
+        assert!(Top::try_parse_from(["oneios-tool", "build", "ikernel", "ref"]).is_ok());
+        assert!(Top::try_parse_from(["oneios-tool", "build", "ikernel", "fwprep", "--fwprep-ref"]).is_ok());
+        assert!(Top::try_parse_from(["oneios-tool", "build", "ikernel", "guest", "--guest-parts", "audio,dns"]).is_ok());
+        assert!(Top::try_parse_from([
+            "oneios-tool",
+            "phone",
+            "ikernel",
+            "diff",
+            "--log",
+            "trap,missing",
+            "--raw",
+            "/usr/local/bin/hello",
+            "arg1",
+        ])
+        .is_ok());
+    }
 }

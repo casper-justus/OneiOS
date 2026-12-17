@@ -18,9 +18,16 @@
 //! change. The legacy path offers one guest motion frame per accelerometer sample. The coalesced path bounds
 //! attempts at the configured cadence even if the hub delivers more samples.
 
+mod motion_handoff;
+mod motion_source;
 pub mod pb;
 pub mod qrtr;
+mod raw_motion;
 pub mod sns;
+pub use motion_handoff::{MotionChannels, MotionHandoff};
+pub use motion_source::MotionSource;
+pub use raw_motion::{MotionSampleTime, RawMotionAxes, RawMotionFn, RawMotionSample};
+
 #[cfg(test)]
 mod tests;
 
@@ -85,6 +92,9 @@ pub struct Options {
     pub motion: bool,
     /// Bound delivery to hz, keeping the latest accelerometer sample while guest buffers are busy.
     pub coalesce_motion: bool,
+    /// The motion sensors' batch period in ms (0: none, a report a sample, as before): the hub sends a stream's samples
+    /// in one report per period, capped at 1000 ms.
+    pub batch_ms: u32,
     pub light: bool,
     pub pressure: bool,
     pub proximity: bool,
@@ -99,6 +109,7 @@ impl Default for Options {
             light_index: None,
             motion: true,
             coalesce_motion: false,
+            batch_ms: 0,
             light: true,
             pressure: true,
             proximity: true,
@@ -327,7 +338,18 @@ struct Answer {
 
 impl Sensor {
     fn request(&mut self, service: &Server, suid: &Suid, msg_id: u32, payload: &[u8]) -> io::Result<u16> {
-        let req = sns::client_request(suid, msg_id, payload, sns::DELIVERY_WAKEUP);
+        self.request_batched(service, suid, msg_id, payload, None)
+    }
+
+    fn request_batched(
+        &mut self,
+        service: &Server,
+        suid: &Suid,
+        msg_id: u32,
+        payload: &[u8],
+        batch_us: Option<u32>,
+    ) -> io::Result<u16> {
+        let req = sns::client_request_batched(suid, msg_id, payload, sns::DELIVERY_WAKEUP, batch_us);
         let txn = self.txn;
         self.txn = self.txn.wrapping_add(1).max(1);
         let q = sns::qmi_request(txn, &req, true)
@@ -346,7 +368,21 @@ impl Sensor {
         timeout: Duration,
         done: impl Fn(&Answer) -> bool,
     ) -> io::Result<Answer> {
-        let txn = self.request(service, suid, msg_id, payload)?;
+        self.ask_batched(service, suid, msg_id, payload, None, timeout, done)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ask_batched(
+        &mut self,
+        service: &Server,
+        suid: &Suid,
+        msg_id: u32,
+        payload: &[u8],
+        batch_us: Option<u32>,
+        timeout: Duration,
+        done: impl Fn(&Answer) -> bool,
+    ) -> io::Result<Answer> {
+        let txn = self.request_batched(service, suid, msg_id, payload, batch_us)?;
         let deadline = Instant::now() + timeout;
         let mut buf = vec![0u8; qrtr::MAX_PACKET];
         let mut a = Answer::default();
@@ -379,15 +415,32 @@ impl Sensor {
         }
     }
 
-    fn start(&mut self, service: &Server, hz: f32) -> io::Result<()> {
+    /// Streams the sensor; a motion sensor with `batch_us` asks for that batch period first and waits for the hub's
+    /// answer (at most `timeout`): refused or unanswered, it asks again as before, without one. Returns whether the
+    /// hub refused the batch period (for the log, once).
+    fn start(&mut self, service: &Server, hz: f32, batch_us: Option<u32>, timeout: Duration) -> io::Result<bool> {
         let suid = self.suid;
+        let mut batched = false;
+        let mut refused = false;
         if self.on_change {
             self.request(service, &suid, sns::MSG_ONCHANGE_CONFIG, &[])?;
         } else {
-            self.request(service, &suid, sns::MSG_SENSOR_CONFIG, &sns::sensor_config(hz))?;
+            let config = sns::sensor_config(hz);
+            let batch = batch_us.filter(|_| matches!(self.kind, Kind::Accel | Kind::Gyro | Kind::Mag));
+            if batch.is_some() {
+                match self.ask_batched(service, &suid, sns::MSG_SENSOR_CONFIG, &config, batch, timeout, |_| true) {
+                    Ok(a) if a.result.is_some_and(|(r, _)| r == 0) => batched = true,
+                    Ok(_) => refused = true,
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => refused = true,
+                    Err(e) => return Err(e),
+                }
+            }
+            if !batched {
+                self.request(service, &suid, sns::MSG_SENSOR_CONFIG, &config)?;
+            }
         }
         self.active = true;
-        Ok(())
+        Ok(refused)
     }
 
     fn stop(&mut self, service: &Server) {
@@ -431,6 +484,8 @@ pub struct Hub {
     sensors: Mutex<Vec<Sensor>>,
     hz: u32,
     coalesce_motion: bool,
+    batch_us: Option<u32>,
+    timeout: Duration,
     wake: OwnedFd,
     active: AtomicBool,
     stop: AtomicBool,
@@ -494,12 +549,18 @@ pub fn list(
     Ok((service, out))
 }
 
-/// The running hub, for [`display`].
-static ACTIVE: Mutex<Option<Weak<Hub>>> = Mutex::new(None);
+struct ActiveHub {
+    hub: Weak<Hub>,
+    follows_hosted_display: bool,
+}
+
+/// One worker per process. The native source controls its own activation.
+static ACTIVE: Mutex<Option<ActiveHub>> = Mutex::new(None);
 
 /// iOS's display went on or off (the bridge device's power message): streams stop while it is off.
 pub fn display(on: bool) {
-    let hub = lock(&ACTIVE).as_ref().and_then(Weak::upgrade);
+    let hub =
+        lock(&ACTIVE).as_ref().filter(|active| active.follows_hosted_display).and_then(|active| active.hub.upgrade());
     if let Some(h) = hub {
         h.set_active(on);
     }
@@ -608,6 +669,17 @@ impl Hub {
                 }
             }
             let (suid, attrs) = cands.swap_remove(pick);
+            // Discovery requests can still produce indications after their first answer. Close
+            // their client before opening the client used for sensor configs and samples.
+            drop(s.socket);
+            s.socket = match Socket::open() {
+                Ok(socket) => socket,
+                Err(e) => {
+                    br_error!("sensors: {}: stream socket: {}", kind.name(), xh_core::sys::error_text(&e));
+                    continue;
+                }
+            };
+            s.txn = 1;
             s.suid = suid;
             s.on_change = matches!(kind, Kind::Light | Kind::Proximity)
                 || attrs.as_ref().is_some_and(|a| a.stream_type == Some(sns::STREAM_ON_CHANGE));
@@ -627,6 +699,8 @@ impl Hub {
             sensors: Mutex::new(sensors),
             hz: o.hz.clamp(5, 200),
             coalesce_motion: o.coalesce_motion,
+            batch_us: (o.batch_ms != 0).then(|| o.batch_ms.min(1000) * 1000),
+            timeout: o.timeout,
             wake,
             active: AtomicBool::new(true),
             stop: AtomicBool::new(false),
@@ -654,13 +728,35 @@ impl Hub {
 
     /// Streams on a thread of its own with all optional sensor listeners (motion, light, barometer, proximity).
     pub fn start_with(self: &Arc<Hub>, listeners: Listeners) -> bool {
+        self.start_worker(listeners, None)
+    }
+
+    /// Stream physical motion without the hosted guest's aggregated frames or fixed-point units.
+    /// Only the accelerometer, gyroscope, and magnetometer are started.
+    pub fn start_with_raw_motion(self: &Arc<Hub>, motion: RawMotionFn) -> bool {
+        if ![Kind::Accel, Kind::Gyro, Kind::Mag].into_iter().any(|kind| self.has(kind)) {
+            return false;
+        }
+        self.start_worker(Listeners::default(), Some(motion))
+    }
+
+    fn start_worker(self: &Arc<Hub>, listeners: Listeners, raw_motion: Option<RawMotionFn>) -> bool {
+        let mut thread = lock(&self.thread);
+        if thread.is_some() || self.stop.load(Relaxed) {
+            return false;
+        }
+        let mut active = lock(&ACTIVE);
+        if active.as_ref().is_some_and(|owner| owner.hub.strong_count() != 0) {
+            return false;
+        }
+        let follows_hosted_display = raw_motion.is_none();
         let me = Arc::clone(self);
-        let Ok(handle) = xh_core::thread::spawn("sensors", move || me.worker(listeners)) else {
+        let Ok(handle) = xh_core::thread::spawn("sensors", move || me.worker(listeners, raw_motion)) else {
             br_error!("sensors: the hub's thread did not start: nothing is streamed");
             return false;
         };
-        *lock(&self.thread) = Some(handle);
-        *lock(&ACTIVE) = Some(Arc::downgrade(self));
+        *thread = Some(handle);
+        *active = Some(ActiveHub { hub: Arc::downgrade(self), follows_hosted_display });
         true
     }
 
@@ -688,7 +784,10 @@ impl Hub {
         for s in lock(&self.sensors).iter_mut() {
             s.stop(&service);
         }
-        *lock(&ACTIVE) = None;
+        let mut active = lock(&ACTIVE);
+        if active.as_ref().is_some_and(|owner| std::ptr::eq(owner.hub.as_ptr(), self)) {
+            *active = None;
+        }
     }
 
     fn rate(&self, sensor: &Sensor) -> f32 {
@@ -708,13 +807,19 @@ impl Hub {
                 self.counts.requested_rate[s.kind.index()]
                     .store(if s.on_change { 0 } else { u64::from(hz.to_bits()) }, Relaxed);
                 self.counts.physical_rate[s.kind.index()].store(0, Relaxed);
-                if let Err(e) = s.start(&service, hz) {
-                    br_error!(
-                        "sensors: {}: the stream could not be asked for: {}",
-                        s.kind.name(),
-                        xh_core::sys::error_text(&e)
-                    );
-                    s.dead = true;
+                match s.start(&service, hz, self.batch_us, self.timeout) {
+                    Ok(false) => (),
+                    Ok(true) => {
+                        br_info!("sensors: {}: batch request refused or timed out, streaming unbatched", s.kind.name());
+                    }
+                    Err(e) => {
+                        br_error!(
+                            "sensors: {}: the stream could not be asked for: {}",
+                            s.kind.name(),
+                            xh_core::sys::error_text(&e)
+                        );
+                        s.dead = true;
+                    }
                 }
             } else if !on {
                 s.stop(&service);
@@ -722,9 +827,10 @@ impl Hub {
         }
     }
 
-    fn worker(&self, listeners: Listeners) {
+    fn worker(&self, listeners: Listeners, raw_motion: Option<RawMotionFn>) {
         let mut sensors = std::mem::take(&mut *lock(&self.sensors));
         sensors.retain(|sensor| match sensor.kind {
+            Kind::Light if raw_motion.is_some() => false,
             Kind::Pressure => listeners.pressure.is_some(),
             Kind::Proximity => listeners.proximity.is_some(),
             _ => true,
@@ -807,9 +913,9 @@ impl Hub {
                 if p.revents == 0 || sensors[i].dead || self.stop.load(Relaxed) {
                     continue;
                 }
-                // Bound each turn with coalescing enabled: a hot motion socket must not starve
+                // Bound each turn with coalescing or raw delivery: a hot motion socket must not starve
                 // the delivery deadline, ALS, proximity or the shutdown eventfd.
-                let mut remaining = if cadence.is_some() { 32 } else { usize::MAX };
+                let mut remaining = if cadence.is_some() || raw_motion.is_some() { 32 } else { usize::MAX };
                 while remaining != 0 {
                     remaining -= 1;
                     let s = &mut sensors[i];
@@ -831,7 +937,17 @@ impl Hub {
                     }
                     let kind = s.kind;
                     let range = s.attrs.as_ref().and_then(|a| a.range);
-                    self.take(kind, range, &buf[..p.len], &mut m, &listeners, &mut cadence, on);
+                    self.take(
+                        kind,
+                        s.suid,
+                        range,
+                        &buf[..p.len],
+                        &mut m,
+                        &listeners,
+                        &mut cadence,
+                        on,
+                        raw_motion.as_ref(),
+                    );
                 }
             }
             if let (Some(c), Some(f)) = (&mut cadence, &listeners.motion) {
@@ -872,12 +988,14 @@ impl Hub {
     fn take(
         &self,
         kind: Kind,
+        suid: Suid,
         range: Option<(f32, f32)>,
         d: &[u8],
         m: &mut Motion,
         listeners: &Listeners,
         cadence: &mut Option<MotionCadence>,
         on: bool,
+        raw_motion: Option<&RawMotionFn>,
     ) {
         match sns::parse(d) {
             Some(Sns::Response { result, error, .. }) if result != 0 => {
@@ -886,12 +1004,24 @@ impl Hub {
                 }
             }
             Some(Sns::Report { payload, .. }) => {
-                let Some((_, events)) = sns::events(payload) else { return };
+                let Some((from, events)) = sns::events(payload) else { return };
+                if from != suid {
+                    for e in events.iter().filter(|e| e.msg_id == sns::MSG_ERROR_EVENT) {
+                        if let Some(code) = sns::error_event(e.payload) {
+                            br_info!(
+                                "sensors: SSC error event {code} ({}) from SUID {from} on the {} client (stream SUID {suid})",
+                                sns::error_name(code),
+                                kind.name()
+                            );
+                        }
+                    }
+                    return;
+                }
                 for e in events {
                     if e.msg_id == sns::MSG_ERROR_EVENT {
                         match sns::error_event(e.payload) {
                             Some(code) => br_info!(
-                                "sensors: {}: the hub's error event {code} ({})",
+                                "sensors: {}: the hub's error event {code} ({}) from stream SUID {suid}",
                                 kind.name(),
                                 sns::error_name(code)
                             ),
@@ -923,6 +1053,15 @@ impl Hub {
                         continue;
                     }
                     self.counts.samples[kind.index()].fetch_add(1, Relaxed);
+                    if let Some(raw) = raw_motion {
+                        if on && e.msg_id == sns::MSG_SENSOR_EVENT {
+                            if let Some(sample) = RawMotionSample::from_ssc(kind, &v, e.timestamp) {
+                                raw(sample);
+                            }
+                        }
+                        // Never replace a physical event with a previously read value from another channel.
+                        continue;
+                    }
                     let three = |v: &[f32]| [v[0], *v.get(1).unwrap_or(&0.0), *v.get(2).unwrap_or(&0.0)];
                     match kind {
                         Kind::Accel => {

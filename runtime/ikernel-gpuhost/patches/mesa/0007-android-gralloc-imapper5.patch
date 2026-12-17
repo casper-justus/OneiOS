@@ -1,0 +1,304 @@
+From: YMGPwcca <37042810+YMGPwcca@users.noreply.github.com>
+Subject: [PATCH] u_gralloc: verify SM8850 linear RGB layouts with IMapper5
+
+Preserve the original device-qualified IMapper5 metadata checks.
+
+diff --git a/src/util/u_gralloc/u_gralloc.c b/src/util/u_gralloc/u_gralloc.c
+index 960986fb89e998705f9c1c7f5c0b8e1789f1dc50..6976b1d1cd214f03362a57fbce35095f3b3f6f30 100644
+--- a/src/util/u_gralloc/u_gralloc.c
++++ b/src/util/u_gralloc/u_gralloc.c
+@@ -17,6 +17,283 @@
+ #include "util/u_atomic.h"
+ #include "util/u_memory.h"
+ 
++#if defined(__ANDROID__) && defined(__aarch64__) && defined(HAS_FREEDRENO)
++
++#include <dlfcn.h>
++#include <inttypes.h>
++#include <limits.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#include <unistd.h>
++
++/*
++ * Narrow experiment for SM8850's mapper.qti.so RGB scanout.
++ * Do not infer LINEAR from an unfamiliar native_handle_t.
++ * Require consistent, explicit IMapper5 metadata.
++ */
++
++struct s26_mapper {
++   uint32_t version;
++   void *preceding_ops[8];
++   int32_t (*get)(const native_handle_t *, int64_t, void *, size_t);
++};
++
++_Static_assert(offsetof(struct s26_mapper, get) == 72,
++               "unexpected AIMapper v5 ABI");
++
++static simple_mtx_t s26_mapper_mutex = SIMPLE_MTX_INITIALIZER;
++static struct s26_mapper *s26_mapper_instance;
++static bool s26_mapper_attempted;
++
++static struct s26_mapper *
++s26_get_mapper(void)
++{
++   simple_mtx_lock(&s26_mapper_mutex);
++
++   if (!s26_mapper_attempted) {
++      s26_mapper_attempted = true;
++
++      void *vndk = dlopen("libvndksupport.so", RTLD_NOW);
++
++      if (vndk) {
++         typedef void *(*sphal_fn)(const char *, int);
++         sphal_fn sphal =
++            (sphal_fn)dlsym(vndk, "android_load_sphal_library");
++
++         void *lib = sphal
++            ? sphal("mapper.qti.so", RTLD_NOW)
++            : NULL;
++
++         if (lib) {
++            typedef int32_t (*load_fn)(struct s26_mapper **);
++            load_fn load =
++               (load_fn)dlsym(lib, "AIMapper_loadIMapper");
++
++            struct s26_mapper *m = NULL;
++
++            if (load && load(&m) == 0 &&
++                m && m->version == 5 && m->get) {
++               s26_mapper_instance = m;
++               mesa_logi("S26_IMAPPER5: mapper.qti.so ready");
++            }
++         }
++      }
++
++      if (!s26_mapper_instance)
++         mesa_logw("S26_IMAPPER5: mapper unavailable");
++   }
++
++   struct s26_mapper *result = s26_mapper_instance;
++
++   simple_mtx_unlock(&s26_mapper_mutex);
++   return result;
++}
++
++struct s26_reader {
++   const uint8_t *p;
++   size_t left;
++   bool ok;
++};
++
++static bool
++s26_take(struct s26_reader *r, void *out, size_t n)
++{
++   if (!r->ok || n > r->left) {
++      r->ok = false;
++      return false;
++   }
++
++   if (out)
++      memcpy(out, r->p, n);
++
++   r->p += n;
++   r->left -= n;
++   return true;
++}
++
++static int64_t
++s26_i64(struct s26_reader *r)
++{
++   int64_t value = 0;
++   s26_take(r, &value, sizeof(value));
++   return value;
++}
++
++static bool
++s26_string(struct s26_reader *r, const char *expected)
++{
++   int64_t n = s26_i64(r);
++
++   if (!r->ok || n < 0 || (uint64_t)n > r->left) {
++      r->ok = false;
++      return false;
++   }
++
++   bool same = !expected ||
++      (strlen(expected) == (size_t)n &&
++       memcmp(r->p, expected, (size_t)n) == 0);
++
++   return s26_take(r, NULL, (size_t)n) && same;
++}
++
++static bool
++s26_metadata(struct s26_mapper *m,
++             const native_handle_t *h,
++             int64_t type,
++             uint8_t *data,
++             size_t capacity,
++             struct s26_reader *r)
++{
++   int32_t n = m->get(h, type, data, capacity);
++
++   if (n <= 0 || (size_t)n > capacity)
++      return false;
++
++   *r = (struct s26_reader) {
++      .p = data,
++      .left = (size_t)n,
++      .ok = true
++   };
++
++   return s26_string(
++             r, "android.hardware.graphics.common.StandardMetadataType")
++          && s26_i64(r) == type && r->ok;
++}
++
++static bool
++s26_scalar(struct s26_mapper *m,
++           const native_handle_t *h,
++           int64_t type,
++           void *value,
++           size_t size)
++{
++   uint8_t data[256];
++   struct s26_reader r;
++
++   return s26_metadata(m, h, type, data, sizeof(data), &r)
++          && s26_take(&r, value, size)
++          && r.left == 0;
++}
++
++static bool
++s26_verified_linear_rgb(
++   struct u_gralloc_buffer_handle *hnd,
++   struct u_gralloc_buffer_basic_info *info)
++{
++   const native_handle_t *h = hnd->handle;
++
++   /* Exact handle family observed on this SM8850 firmware. */
++   if (!h || h->numFds != 2 || h->numInts != 34 ||
++       h->data[2] != 0 || h->data[3] != 1 ||
++       h->data[0] < 0 ||
++       (hnd->hal_format != 1 && hnd->hal_format != 2))
++      return false;
++
++   struct s26_mapper *m = s26_get_mapper();
++   if (!m)
++      return false;
++
++   uint32_t fourcc = 0;
++   uint64_t modifier = DRM_FORMAT_MOD_INVALID;
++   uint64_t allocation = 0;
++   uint64_t layers = 0;
++
++   if (!s26_scalar(m, h, 7, &fourcc, sizeof(fourcc)) ||
++       !s26_scalar(m, h, 8, &modifier, sizeof(modifier)) ||
++       !s26_scalar(m, h, 10, &allocation, sizeof(allocation)) ||
++       !s26_scalar(m, h, 5, &layers, sizeof(layers)))
++      return false;
++
++   if (modifier != DRM_FORMAT_MOD_LINEAR ||
++       layers != 1 ||
++       fourcc != (uint32_t)get_fourcc_from_hal_format(hnd->hal_format))
++      return false;
++
++   uint8_t data[2048];
++   struct s26_reader r;
++
++   /* COMPRESSION must explicitly be the standard NONE value. */
++   if (!s26_metadata(m, h, 12, data, sizeof(data), &r) ||
++       !s26_string(&r, "android.hardware.graphics.common.Compression") ||
++       s26_i64(&r) != 0 || !r.ok || r.left != 0)
++      return false;
++
++   /* PLANE_LAYOUTS: exactly one uncompressed RGB plane. */
++   if (!s26_metadata(m, h, 15, data, sizeof(data), &r) ||
++       s26_i64(&r) != 1)
++      return false;
++
++   int64_t components = s26_i64(&r);
++
++   if (components != (hnd->hal_format == 1 ? 4 : 3))
++      return false;
++
++   for (int64_t i = 0; i < components; i++) {
++      if (!s26_string(&r, NULL))
++         return false;
++
++      (void)s26_i64(&r); /* component type */
++      (void)s26_i64(&r); /* offset in bits */
++      (void)s26_i64(&r); /* size in bits */
++   }
++
++   int64_t offset = s26_i64(&r);
++   int64_t increment = s26_i64(&r);
++   int64_t stride = s26_i64(&r);
++   int64_t width = s26_i64(&r);
++   int64_t height = s26_i64(&r);
++   int64_t plane_size = s26_i64(&r);
++   int64_t horizontal = s26_i64(&r);
++   int64_t vertical = s26_i64(&r);
++
++   if (!r.ok || r.left != 0 ||
++       width <= 0 || width > INT_MAX / 4 ||
++       height <= 0 || height > INT_MAX ||
++       offset != 0 || increment != 32 ||
++       horizontal != 1 || vertical != 1 ||
++       stride < width * 4 || stride > INT_MAX ||
++       stride != (int64_t)hnd->pixel_stride * 4 ||
++       plane_size <= 0 ||
++       (uint64_t)plane_size != allocation ||
++       (uint64_t)(stride * height) > allocation)
++      return false;
++
++   off_t fd_size = lseek(h->data[0], 0, SEEK_END);
++
++   if (fd_size < 0)
++      return false;
++
++   (void)lseek(h->data[0], 0, SEEK_SET);
++
++   if ((uint64_t)fd_size != allocation)
++      return false;
++
++   uint64_t old_modifier = info->modifier;
++
++   *info = (struct u_gralloc_buffer_basic_info) {
++      .drm_fourcc = fourcc,
++      .modifier = DRM_FORMAT_MOD_LINEAR,
++      .num_planes = 1,
++      .fds = {h->data[0]},
++      .offsets = {0},
++      .strides = {(int)stride},
++      .alloc_size = allocation,
++      .layer_count = layers,
++   };
++
++   mesa_logi(
++      "S26_IMAPPER5: verified %" PRId64 "x%" PRId64
++      " fourcc=%08x stride=%" PRId64
++      " allocation=%" PRIu64
++      " old_modifier=%#" PRIx64 " new_modifier=0",
++      width, height, fourcc, stride, allocation, old_modifier);
++
++   return true;
++}
++
++#endif
++
+ static simple_mtx_t u_gralloc_mutex = SIMPLE_MTX_INITIALIZER;
+ 
+ static const struct u_grallocs {
+@@ -116,6 +393,10 @@ u_gralloc_get_buffer_basic_info(struct u_gralloc *gralloc,
+    if (ret)
+       return ret;
+ 
++#if defined(__ANDROID__) && defined(__aarch64__) && defined(HAS_FREEDRENO)
++   s26_verified_linear_rgb(hnd, &info);
++#endif
++
+    *out = info;
+ 
+    return 0;

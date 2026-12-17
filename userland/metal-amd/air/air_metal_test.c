@@ -738,6 +738,23 @@ run_draw(const char *path, const char *vfunc, const char *func, const char *colo
           info.fragment_buffers, info.fragment_textures, info.fragment_samplers,
           info.generated_vertex_stage ? "generated" : "supplied");
 
+   /* The same fragment NIR with another float target must share its driver stage.
+    * Drop the second pipeline before drawing with the first, to check its lifetime. */
+   if (getenv("RWA_TRACE_STAGE_CACHE") && color_count == 1 && format[0] == 125) {
+      struct rwa_render_shape alternate = shape;
+      alternate.color_format[0] = 115;
+      struct rwa_render *other =
+         rwa_render_create(device, vbitcode, vbitcode_size, vfunc, bitcode, bitcode_size,
+                           func, &alternate, NULL, why, sizeof(why));
+      if (!other) {
+         fprintf(stderr, "alternate float pipeline refused: %s\n", why);
+         rwa_render_destroy(render);
+         rwa_device_close(device);
+         return 1;
+      }
+      rwa_render_destroy(other);
+   }
+
    /* One colour attachment per format: a 4x4 2D texture, made a render target and also
     * readable so the pixel can be fetched back. 4x4 is air_run's WIDTH x HEIGHT, so the
     * same grid of fragments.

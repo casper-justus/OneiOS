@@ -5,6 +5,7 @@ pub mod app_summary;
 pub mod attest;
 pub mod bundle;
 pub mod diff;
+pub mod mem;
 pub mod parse;
 pub mod redact;
 pub mod reports;
@@ -33,6 +34,7 @@ usage: oneios-tool log stacks LOG [--proc NAME] [--thread 0xT] [--slide HEX] [--
        oneios-tool log perf LOG [--json | --csv]
        oneios-tool log thermal LOG [--json | --csv]
        oneios-tool log pen LOG [--json | --csv]
+       oneios-tool log mem LOG [--json | --csv]
        oneios-tool log redact IN... [--out DIR] [--check]
        oneios-tool log bundle [--stage DIR] [--include ID] [--report FILE] [--no-redact] [--max-bytes B] [--out FILE]
 
@@ -61,6 +63,12 @@ record gives the fields it still has.
             (A -> B -> A under 150 s: a level riding its threshold, a cap toggle each at the case's SLEEPING edge)
   pen       the S Pen's path stage by stage (host device, guest device, transport, HID service, backboardd, events),
             the lines that end it early, each time in range and the guest's pen counts (docs/hardware.md 7f)
+  mem       the guest's RAM over time: oneios-mem (free, active, inactive, speculative, wired, the compressor and
+            what it holds, file-backed, anonymous, purgeable, memorystatus available), oneios-wired (GPU own and
+            imported, IOKIT, IOSurface, MLOCK, PTE, ZONE, the kernel's fixed part, other) and each Metal process's
+            GPU memory (oneios-gpu-clients own+imported with its GM/GH rows: pools, converted images, heaps,
+            textures, shared buffers); the notes name the sample with the least memorystatus available and what
+            held the RAM then
   redact    rewrite one or more logs or whole pulled bundles for a public issue: every known identifier (IMEI,
             ICCID, MAC, UDID, ECID, serial, MLB, MEID, IMSI, email, public IPv4, E.164 phone number, and any value
             a known identity key such as SerialNumber introduces) becomes a stable placeholder ([imei:1]; the same
@@ -103,6 +111,8 @@ pub enum Command {
     Thermal(Opts),
     /// The S Pen's path stage by stage, its times in range and the guest's counts
     Pen(Opts),
+    /// The guest's RAM over time: memory, wired owners, GPU memory by process, and what held the RAM at the least available
+    Mem(Opts),
     /// A log bundle rewritten for a public issue: identifiers become stable placeholders (--check rescans)
     Redact(RedactArgs),
     /// A stage's logs collected, redacted and packed into one zip for a report
@@ -321,6 +331,7 @@ fn run_command(command: Command, mut loc: Locate, err: &mut dyn Write) -> Result
         Command::Perf(o) => ("perf", o),
         Command::Thermal(o) => ("thermal", o),
         Command::Pen(o) => ("pen", o),
+        Command::Mem(o) => ("mem", o),
     };
     let a = options(opts, &mut loc)?;
     let wanted = if command == "diff" { 2 } else { 1 };
@@ -373,7 +384,7 @@ fn run_command(command: Command, mut loc: Locate, err: &mut dyn Write) -> Result
             let (first, second) = rayon::join(|| load(&a.paths[0]), || load(&a.paths[1]));
             Ok(diff::report(&first?, &second?, a.words, a.all))
         }
-        "gpu" | "cpu" | "display" | "perf" | "thermal" | "pen" => {
+        "gpu" | "cpu" | "display" | "perf" | "thermal" | "pen" | "mem" => {
             let log = load(&a.paths[0])?;
             let (tables, notes) = match command {
                 "gpu" => reports::gpu(&log),
@@ -381,6 +392,7 @@ fn run_command(command: Command, mut loc: Locate, err: &mut dyn Write) -> Result
                 "display" => reports::display(&log),
                 "pen" => reports::pen(&log),
                 "thermal" => reports::thermal(&log),
+                "mem" => mem::mem(&log),
                 _ => reports::perf(&log),
             };
             Ok(table::render(&tables, &notes, a.format))

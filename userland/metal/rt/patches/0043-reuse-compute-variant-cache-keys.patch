@@ -1,0 +1,129 @@
+# Compute-variant preparation uses one full translation key for the same
+# function and lowering inputs. Recheck a miss as before; another creation may
+# have populated the cache in the meantime. Inspired by the Switch port's
+# analysis of shader-cache lookup costs, using OneiOS's existing key and cache.
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1233,10 +1233,10 @@
+                 let variant = if let Some(why) = core.caches.refused(&variant_key) {
+                     core.counters.count(Metric::TranslationsLoaded);
+                     Found::Refused(why)
+-                } else if let Some(kept) = kept(&core, function, &inputs) {
++                } else if let Some(kept) = kept(&core, &variant_key) {
+                     Found::Lowered(kept)
+                 } else if core.caches.observed(&variant_key) {
+-                    Found::Unlowered
++                    Found::Unlowered(variant_key)
+                 } else {
+                     let observes = translating(&core, || {
+                         translator.kernel_observes_partition(function, &inputs, &budget, entries)
+@@ -1245,9 +1245,10 @@
+                     core.note_entries();
+                     if observes? {
+                         cache::keep_observer(&core, &variant_key);
+-                        Found::Unlowered
++                        Found::Unlowered(variant_key)
+                     } else {
+-                        match lower(&inputs) {
++                        match lower_keyed(&core, function, &inputs, &budget, entries, &variant_key)
++                        {
+                             Ok(variant) => Found::Lowered(variant),
+                             Err(TranslationError::Unsupported(refused))
+                                 if refused.feature == Feature::PartialThreadgroups =>
+@@ -1334,12 +1335,16 @@
+         let emulated = source
+             .filter(|_| !whole.interface.multiples.is_empty())
+             .map(|(function, inputs)| {
++                let key = *core
++                    .translator
++                    .function_compile_key(function, &inputs)
++                    .digest();
+                 lower_variant(
+                     &core,
+                     descriptor,
+                     function,
+                     &inputs,
+-                    Found::Unlowered,
++                    Found::Unlowered(key),
+                     &whole.interface,
+                 )
+             });
+@@ -1474,15 +1479,9 @@
+         .any(|dependency| dependency.fact == RuntimeFact::GridTiles)
+ }
+ 
+-/// The lowering of the kernel `function` under `inputs` a device kept in the cache directory under
+-/// its key, which covers everything that changes the output, counted as read.
+-fn kept(
+-    core: &Core,
+-    function: &FunctionDescriptor,
+-    inputs: &LoweringInputs,
+-) -> Option<CompiledFunction> {
+-    let key = core.translator.function_compile_key(function, inputs);
+-    let kept = loaded(core, key.digest());
++/// A kernel's lowering from the cache directory, counted as read when present.
++fn kept(core: &Core, key: &Hash256) -> Option<CompiledFunction> {
++    let kept = loaded(core, key);
+     if kept.is_some() {
+         core.counters.count(Metric::TranslationsLoaded);
+     }
+@@ -1498,7 +1497,7 @@
+     /// Not lowered yet: the emulated-SIMD-group variant, which is lowered once the content's
+     /// module is, or an observing kernel's partial-threadgroups one, lowered before the plain
+     /// module its state keeps beside it.
+-    Unlowered,
++    Unlowered(Hash256),
+ }
+ 
+ /// The variant of the kernel `function` under `inputs` (the emulated-SIMD-group or the
+@@ -1535,13 +1534,12 @@
+     let compiled = match found {
+         Found::Lowered(compiled) => compiled,
+         Found::Refused(why) => return Err(Lowered::Refused(why)),
+-        Found::Unlowered => {
+-            let key = *translator.function_compile_key(function, inputs).digest();
++        Found::Unlowered(key) => {
+             if let Some(why) = core.caches.refused(&key) {
+                 core.counters.count(Metric::TranslationsLoaded);
+                 return Err(Lowered::Refused(why));
+             }
+-            match lower(core, function, inputs, &budget, &core.entries) {
++            match lower_keyed(core, function, inputs, &budget, &core.entries, &key) {
+                 Ok(compiled) => compiled,
+                 Err(TranslationError::Unsupported(refused)) => {
+                     let why = VariantRefusal::of(&refused);
+@@ -1617,17 +1615,30 @@
+     budget: &Budget,
+     entries: &StageEntries,
+ ) -> Result<CompiledFunction, TranslationError> {
+-    if let Some(kept) = kept(core, function, inputs) {
++    let key = core.translator.function_compile_key(function, inputs);
++    lower_keyed(core, function, inputs, budget, entries, key.digest())
++}
++
++/// Reuse the caller's full compile key. Recheck the cache even after the caller's miss:
++/// a concurrent pipeline creation may have put the compiled function there in the meantime.
++fn lower_keyed(
++    core: &Core,
++    function: &FunctionDescriptor,
++    inputs: &LoweringInputs,
++    budget: &Budget,
++    entries: &StageEntries,
++    key: &Hash256,
++) -> Result<CompiledFunction, TranslationError> {
++    if let Some(kept) = kept(core, key) {
+         return Ok(kept);
+     }
+     let translator = &core.translator;
+-    let key = translator.function_compile_key(function, inputs);
+     core.counters.count(Metric::Translations);
+     let lowered = translating(core, || {
+         translator.compile_function_from_entries(function, inputs, budget, entries)
+     });
+     core.note_entries();
+     let lowered = lowered?;
+-    cache::keep_translation(core, key.digest(), lowered.to_bytes());
++    cache::keep_translation(core, key, lowered.to_bytes());
+     Ok(lowered)
+ }

@@ -121,7 +121,18 @@ sync_bounded() {
     sb=$!; sn=0
     while [ $sn -lt 25 ] && [ -d "$P/$sb" ]; do sleep 0.2; sn=$((sn + 1)); done
 }
+# Unlinks any copied host Wi-Fi credential files staged for ikernel's net_uplink so saved
+# credentials never persist on disk across returns, early exits, or failsafe reboots.
+scrub_ikernel_wifi_creds() {
+    rm -f "$S/data/ikernel-scratch/WifiConfigStore.xml" \
+          "$S/data/ikernel-scratch/WifiConfigStore-legacy.xml" \
+          "$S/data/ikernel-scratch/wpa_supplicant.conf" \
+          "$S/data/ikernel-scratch/host-wifi-snapshot" 2>/dev/null
+    return 0
+}
 do_reboot() { # <reason word>
+    # Never leave copied Wi-Fi credentials on disk across a reboot.
+    scrub_ikernel_wifi_creds
     # Nothing of the session's on the screen while the phone restarts.
     bootui_end
     sync_bounded
@@ -259,9 +270,45 @@ usb_cable_online() {
     case "$_a" in ''|0|*[!0-9]*) ;; *) echo 1; return 0 ;; esac
     echo 0
 }
+# Crash recovery. The private FunctionFS mount dies with xnuhost's namespace,
+# but its configfs link and IDs belong to the global composite gadget.
+usb_mux_restore() {
+    _g="$T/config/usb_gadget/g1"
+    _link="$_g/configs/b.1/oneios_mux"
+    _fn="$_g/functions/ffs.oneios"
+    [ -d "$_fn" ] || [ -f "$S/session/usb-mux/changed" ] || return 0
+    _vid=$(sed -n 's/^mux_vid=//p' "$U" | head -n 1)
+    _pid=$(sed -n 's/^mux_pid=//p' "$U" | head -n 1)
+    case "$_vid$_pid" in
+        0x[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]0x[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]) ;;
+        *) return 0 ;;
+    esac
+    if [ -L "$_link" ]; then
+        case "$(readlink "$_link")" in */functions/ffs.oneios) ;; *) return 0 ;; esac
+    fi
+    if [ -L "$_link" ] || [ -f "$S/session/usb-mux/changed" ]; then
+        _bound=$(usb_read "$UDC_FILE")
+        _ctrl=$(usb_name "$(sed -n 's/^controller=//p' "$U" | head -n 1)")
+        case "$_bound" in
+            ''|none) ;;
+            "$_ctrl") echo "" > "$UDC_FILE" || { say "usb-mux: unbind failed"; return 0; } ;;
+            *) say "usb-mux: controller changed, left alone"; return 0 ;;
+        esac
+        if rm -f "$_link" && echo "$_vid" > "$_g/idVendor" && echo "$_pid" > "$_g/idProduct"; then
+            say "usb-mux: Android gadget IDs and links restored"
+        else
+            say "usb-mux: gadget restore incomplete"
+        fi
+        if [ -n "$_ctrl" ] && [ "$_bound" = "$_ctrl" ] && [ "$(getprop sys.usb.ffs.ready)" = 1 ]; then
+            echo "$_ctrl" > "$UDC_FILE" || say "usb-mux: rebind deferred to USB restore"
+        fi
+    fi
+    [ ! -d "$_fn" ] || rmdir "$_fn" || say "usb-mux: function still busy"
+}
 usb_restore() {
     U="$BASE/usb"
     [ -f "$U" ] || { say "usb: no record of the switch ($U): left as it is ($(usb_now))"; return 0; }
+    usb_mux_restore
     if [ "$(sed -n 's/^adb=//p' "$U" | head -n 1)" != 1 ]; then
         say "usb: USB debugging was not enabled at the switch: nothing put back"
         return 0
@@ -734,6 +781,13 @@ if [ -n "$left" ]; then
         left=$(session_left)
         pass=$((pass + 1))
     done
+fi
+# Always delete any copied host Wi-Fi credentials (even if xnuhost exited early or was SIGKILL'd)
+# and clean up any leftover ikernel policy-routing rule/table (table 208, pref 16015).
+scrub_ikernel_wifi_creds
+if [ -z "$T" ] && [ "$(cat "$BASE/engine" 2>/dev/null)" = ikernel ] && command -v ip >/dev/null 2>&1; then
+    ip -4 rule del from all lookup 208 pref 16015 2>/dev/null || true
+    ip -4 route flush table 208 2>/dev/null || true
 fi
 
 # The display helper (OneiOS's runtime/display; oneios_switch.sh starts it on

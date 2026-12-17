@@ -1,0 +1,159 @@
+# OneiOS rt patch 0073: a tight word for the pool's idle rule (`Device::set_memory_tight`).
+#
+# While the consumer says its system is short of memory, the pool keeps a surplus idle allocation at
+# most 250 ms (IDLE_AGE_NANOS) and at most 32 MiB of them a class, whatever its footprint says, and
+# the block-maker thread weighs its idle allocations again at once (`Pool::nudge`). Off, the rule is
+# the footprint's as before. Why: the S25 Ultra's render server keeps up to 512 MiB a class for 2 s
+# (METAL2VULKAN_IDLE_MAX_MIB=512, IDLE_MS=2000, RtSwitches.inc, against its allocation churn in the
+# Camera's video mode), and every block is wired guest memory; at the Camera's launch (zm188/zm189,
+# 2026-12-12) the guest had 1-90 MiB free for minutes while its compressor held 1.6 GiB, and the
+# system's pressure level stayed normal, so the frontend's pressure trim never ran. The OneiOS
+# frontend sets the word from the guest's free memory (oneios-gpu-free-trim-mib=, the bridge's
+# nmb_device_set_memory_tight). Tests: tests/footprint.rs (the terms, the word).
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 515c50c1d..af205abdf 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1405,6 +1405,18 @@ impl Device {
+         self.shared.core.counters.clone()
+     }
+ 
++    /// No Metal counterpart (OneiOS, rt patch 0073): the consumer says its system is short of
++    /// memory (`on`) or no longer. While it is, the pool keeps a surplus idle allocation at most
++    /// 250 ms and at most 32 MiB of them a class, whatever its footprint says; the block-maker
++    /// thread weighs its idle allocations again at once. Whether the word changed.
++    pub fn set_memory_tight(&self, on: bool) -> bool {
++        let changed = memory::set_tight(on);
++        if changed {
++            self.shared.core.pool.nudge();
++        }
++        changed
++    }
++
+     /// No Metal counterpart (OneiOS, rt patch 0050): the surfaces under the live converted images
+     /// of two-plane YCbCr textures (`YcbcrSpec::surface`, each once), and those images: one
+     /// image to a surface, the most the textures can share; an image of its own for each
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 070acfa84..03683beab 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -213,6 +213,40 @@ const BASE_ALIGN: u64 = 2 << 20;
+ /// [`Metrics::submissions_during_frees`](crate::Metrics::submissions_during_frees) counts them.
+ pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
+ 
++/// While the consumer says its system is short of memory ([`set_tight`]), the idle rule keeps a
++/// surplus allocation no longer than [`IDLE_AGE_NANOS`] and at most [`TIGHT_IDLE_MAX_BYTES`] of
++/// them a class, whatever the footprint says (the S25 Ultra's render server keeps up to 512 MiB a
++/// class for 2 s: on that guest every block is wired memory, and at the Camera's launch the guest
++/// had 1-90 MiB free while its compressor held 1.6 GiB). One word for the process: one device.
++static TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// The surplus idle bytes a class keeps while [`TIGHT`]: 32 MiB, two 16 MiB units.
++pub(crate) const TIGHT_IDLE_MAX_BYTES: u64 = 32 << 20;
++
++/// Sets [`TIGHT`]; whether it changed.
++pub(crate) fn set_tight(on: bool) -> bool {
++    TIGHT.swap(on, std::sync::atomic::Ordering::Relaxed) != on
++}
++
++/// Whether the idle rule is tight now ([`set_tight`]).
++pub fn tight() -> bool {
++    TIGHT.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// The idle age and the surplus idle cap the rule uses: the footprint's, or while `tight` the
++/// shorter age and the smaller cap (`0`, unlimited, counts as no cap).
++pub(crate) fn idle_terms(idle_age: u64, idle_max_bytes: u64, tight: bool) -> (u64, u64) {
++    if !tight {
++        return (idle_age, idle_max_bytes);
++    }
++    let cap = if idle_max_bytes == 0 {
++        TIGHT_IDLE_MAX_BYTES
++    } else {
++        idle_max_bytes.min(TIGHT_IDLE_MAX_BYTES)
++    };
++    (idle_age.min(IDLE_AGE_NANOS), cap)
++}
++
+ /// How soon after a free of its class, in nanoseconds of [`host_time`](crate::host_time), an
+ /// allocation of the pool is counted as one remade
+ /// ([`Metrics::shared_remade_after_frees`](crate::Metrics::shared_remade_after_frees)): a second.
+@@ -1690,13 +1724,18 @@ impl Pool {
+         let oldest = state.aging(class).0.first().copied();
+         let surplus_bytes = state.aging_surplus_bytes(class);
+         let reserve = (state.reserve(class)).map(|reserve| (reserve.idle_since, reserve.memory));
++        let (idle_age, idle_max) = idle_terms(
++            self.footprint.idle_age_nanos,
++            self.footprint.idle_max_bytes,
++            tight(),
++        );
+         match next_due_with_idle_and_cap(
+             oldest,
+             reserve,
+-            self.footprint.idle_age_nanos,
++            idle_age,
+             self.footprint.free_reserve_nanos,
+             surplus_bytes,
+-            self.footprint.idle_max_bytes,
++            idle_max,
+         ) {
+             Some((due, memory)) if now >= due => Rule::Free(memory),
+             Some((due, _)) => Rule::KeepUntil(due),
+diff --git a/crates/metal2vulkan-runtime/src/tests/footprint.rs b/crates/metal2vulkan-runtime/src/tests/footprint.rs
+index 5189d2582..35debeb80 100644
+--- a/crates/metal2vulkan-runtime/src/tests/footprint.rs
++++ b/crates/metal2vulkan-runtime/src/tests/footprint.rs
+@@ -181,3 +181,53 @@ fn the_surplus_idle_cap_parses_clamps_and_evicts_excess_immediately() {
+         Some((1005 * MS, 'r'))
+     );
+ }
++
++#[test]
++fn a_tight_system_keeps_surplus_idle_memory_250_ms_and_32_mib_a_class() {
++    use crate::memory::{idle_terms, TIGHT_IDLE_MAX_BYTES};
++    // not tight: the footprint's own terms (the S25 Ultra's render server: 2 s, 512 MiB a class)
++    assert_eq!(
++        idle_terms(2_000_000_000, 512 * MIB, false),
++        (2_000_000_000, 512 * MIB)
++    );
++    assert_eq!(idle_terms(2_000_000_000, 0, false), (2_000_000_000, 0));
++    // tight: 250 ms at most and 32 MiB at most; no cap (0) is 32 MiB; a shorter age or a smaller cap stays
++    assert_eq!(
++        idle_terms(2_000_000_000, 512 * MIB, true),
++        (IDLE_AGE_NANOS, TIGHT_IDLE_MAX_BYTES)
++    );
++    assert_eq!(
++        idle_terms(2_000_000_000, 0, true),
++        (IDLE_AGE_NANOS, 32 * MIB)
++    );
++    assert_eq!(
++        idle_terms(100_000_000, 16 * MIB, true),
++        (100_000_000, 16 * MIB)
++    );
++    // with the tight terms, 48 MiB of surplus idle frees the oldest at once; 32 MiB waits for its 250 ms
++    let (age, cap) = idle_terms(2_000_000_000, 512 * MIB, true);
++    assert_eq!(
++        next_due_with_idle_and_cap(Some((10, 1u8)), None, age, 0, 48 * MIB, cap),
++        Some((0, 1))
++    );
++    assert_eq!(
++        next_due_with_idle_and_cap(Some((10, 1u8)), None, age, 0, 32 * MIB, cap),
++        Some((10 + IDLE_AGE_NANOS, 1))
++    );
++    // the same allocation untight waits its 2 s under the 512 MiB cap
++    let (age, cap) = idle_terms(2_000_000_000, 512 * MIB, false);
++    assert_eq!(
++        next_due_with_idle_and_cap(Some((10, 1u8)), None, age, 0, 48 * MIB, cap),
++        Some((10 + 2_000_000_000, 1))
++    );
++}
++
++#[test]
++fn the_tight_word_says_when_it_changes() {
++    use crate::memory::{set_tight, tight};
++    // the only test that sets the word (others read the footprint's terms through idle_terms)
++    assert!(!tight());
++    assert!(set_tight(true) && tight());
++    assert!(!set_tight(true));
++    assert!(set_tight(false) && !tight());
++}

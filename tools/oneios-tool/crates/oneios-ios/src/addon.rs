@@ -173,6 +173,11 @@ fn up8(n: usize) -> Result<usize> {
 /// Read and fully validate an NGPUADD2 sidecar. Unlike a staging-only magic check, this rejects truncated metadata,
 /// interior NULs, bad paths and modes, trailing bytes, over-size output and a zlib stream that does not consume its record.
 pub fn read(blob: &[u8]) -> Result<Vec<AddonFile>> {
+    read_selected(blob, |_, _| Ok(true))
+}
+
+/// Validate archive structure but inflate only selected files. Callers can bound their size before decoding.
+pub fn read_selected(blob: &[u8], select: impl Fn(&str, u64) -> Result<bool>) -> Result<Vec<AddonFile>> {
     if blob.len() < 24 || blob.get(..8) != Some(b"NGPUADD2".as_slice()) {
         bail!("not NGPUADD2");
     }
@@ -225,6 +230,10 @@ pub fn read(blob: &[u8]) -> Result<Vec<AddonFile>> {
         let compressed = blob
             .get(at..at.checked_add(packed_len).ok_or_else(|| anyhow!("addon offset overflow"))?)
             .ok_or_else(|| anyhow!("{name}: cut zlib stream"))?;
+        if !select(&name, size)? {
+            at = at.checked_add(packed_padded).ok_or_else(|| anyhow!("addon offset overflow"))?;
+            continue;
+        }
         let mut decoder = flate2::read::ZlibDecoder::new(compressed);
         let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0).min(16 << 20));
         decoder

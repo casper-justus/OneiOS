@@ -1,0 +1,174 @@
+From: OneiOS maintainers <oneios@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 07:36:00 +0000
+Subject: [PATCH] Accept copyable iOS linear textures at 16-byte offsets and pitches
+
+CoreAnimation gives both small masks and large color images to Metal at
+pitches that do not match the host's Vulkan linear image layout. Preserve
+the device's preferred alignment and let the existing GPU copy path handle
+bounded, single-level 2D color images when direct placement is unavailable.
+Keep the caller's actual pitch, offset and final short row on the wire.
+
+---
+diff --git a/guest/bundle/src/RgfxBuffer.mm b/guest/bundle/src/RgfxBuffer.mm
+index c6833697..b365e73c 100644
+--- a/guest/bundle/src/RgfxBuffer.mm
++++ b/guest/bundle/src/RgfxBuffer.mm
+@@ -9,6 +9,7 @@
+ #import "RgfxTexture.h"
+ #import "RgfxUnsupported.h"
+
++#include <TargetConditionals.h>
+ #include <mach/mach.h>
+ #include <mach/mach_vm.h>
+ #include <os/lock.h>
+@@ -1018,8 +1019,8 @@ RGFX_RESOURCE_SPI
+ 	return YES;
+ }
+
+-// Whether a texture of `descriptor` over the buffer from `offset`, rows `bytesPerRow` apart, lies
+-// at the device's linear texture alignment for its format
++// Whether the device can make the texture at this offset and pitch. On macOS require
++// the device's linear texture alignment for its format
+ // (minimumLinearTextureAlignmentForPixelFormat:): Metal's rule for both forms of a 2D texture over
+ // a buffer of either storage, the public one and the linear SPI. Off it the AMD 5300M answers nil and the Intel 630 ends the process at
+ // its validation's failed assertion (measured under macOS 26.7.1: `oracle_storage AMD linalign`, a
+@@ -1041,6 +1042,13 @@ RGFX_RESOURCE_SPI
+ 	        : [device minimumLinearTextureAlignmentForPixelFormat:descriptor.pixelFormat];
+ 	if (alignment <= 1 || (offset % alignment == 0 && bytesPerRow % alignment == 0))
+ 		return YES;
++#if TARGET_OS_IPHONE
++	// CoreAnimation also uses 16-byte layouts. Keep the caller's offset and pitch on the
++	// wire: Buffer::new_texture can copy these rows on the GPU when it cannot alias them.
++	if (rgfxCanCopyLinear2D(rgfxTextureDescriptorFromMTL(descriptor), [self length], offset,
++	                        bytesPerRow))
++		return YES;
++#endif
+ 	os_log_debug(rgfxLog(),
+ 	             "RGFX: a texture over buffer 0x%llx at offset %lu, %lu bytes a row (format %lu): "
+ 	             "not at the device's linear texture alignment, %lu: answered nil",
+@@ -1068,8 +1076,8 @@ RGFX_RESOURCE_SPI
+ // 4064 of a 4096-byte buffer; dgpu-oracle.md Q11), and so does the host's platform, its texels
+ // past the buffer's bytes in a tail of the texture's own. A block-compressed format answers nil
+ // (below). A texture buffer or 2D texture past an Apple GPU's allocation of the buffer is nil, as
+-// the M3's and the host's (rgfxPastAllocation:). One off the device's linear texture alignment is
+-// nil (rgfxAtLinearAlignment:).
++// the M3's and the host's (rgfxPastAllocation:). The alignment check also accepts iOS's
++// copyable 2D layouts (rgfxAtLinearAlignment:).
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                     offset:(NSUInteger)offset
+                                bytesPerRow:(NSUInteger)bytesPerRow
+@@ -1254,8 +1262,8 @@ RGFX_RESOURCE_SPI
+ // bundle (rgfxEndAtLinearLevels), and at rows of fewer bytes than its texels' (rgfxEndAtShortRows).
+ // One whose texels run past the buffer's
+ // bytes is made, as by the public form, and one whose texels end past an Apple GPU's allocation of
+-// the buffer is nil (rgfxPastAllocation:); one off the device's linear texture alignment is nil
+-// (rgfxAtLinearAlignment:).
++// the buffer is nil (rgfxPastAllocation:). The alignment check is the public form's
++// (rgfxAtLinearAlignment:), including iOS's copyable 2D layouts.
+ - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                           offset:(NSUInteger)offset
+                                      bytesPerRow:(NSUInteger)bytesPerRow
+diff --git a/guest/bundle/src/RgfxManagedLayout.hpp b/guest/bundle/src/RgfxManagedLayout.hpp
+index cef84584..e9b289c0 100644
+--- a/guest/bundle/src/RgfxManagedLayout.hpp
++++ b/guest/bundle/src/RgfxManagedLayout.hpp
+@@ -96,6 +96,25 @@ inline bool rgfxPixelFormatBlock(uint32_t format, RgfxFormatBlock *out)
+ 	return false;
+ }
+
++/// The iOS linear layouts the Vulkan runtime can back with a GPU copy when the device's
++/// linear image needs a different pitch or placement. A 2D image ends at its last texel,
++/// so the final row need not include padding. Keep this fallback within the buffer itself.
++inline bool rgfxCanCopyLinear2D(const RgfxTextureDescriptor &desc, uint64_t length,
++                                uint64_t offset, uint64_t bytesPerRow)
++{
++	constexpr uint64_t alignment = 16; // Apple GPU linear layout, in bytes
++	if (desc.texture_type != 2 /* MTLTextureType2D */ || desc.width == 0 || desc.height == 0 ||
++	    desc.depth != 1 || desc.mipmap_level_count != 1 || desc.sample_count != 1 ||
++	    desc.array_length != 1 || offset % alignment != 0 || bytesPerRow % alignment != 0)
++		return false;
++	RgfxFormatBlock block = {};
++	if (!rgfxPixelFormatBlock(desc.pixel_format, &block) || !block.linear)
++		return false;
++	const uint64_t row = static_cast<uint64_t>(desc.width) * block.bytes;
++	const unsigned __int128 rows = static_cast<unsigned __int128>(desc.height - 1) * bytesPerRow;
++	return bytesPerRow >= row && offset + rows + row <= length;
++}
++
+ /// Whether the host lays a Managed texture of `desc`, of a format of block `block`, over its CPU
+ /// copy on a GPU that shares the CPU's memory: a one-level, one-sample 2D texture or 2D array of a
+ /// format a texture over a buffer can have, the shapes a texture over a buffer takes, as the
+diff --git a/guest/bundle/tests/rgfx_linear_layout_tests.hpp b/guest/bundle/tests/rgfx_linear_layout_tests.hpp
+new file mode 100644
+index 00000000..df30f51f
+--- /dev/null
++++ b/guest/bundle/tests/rgfx_linear_layout_tests.hpp
+@@ -0,0 +1,36 @@
++// Portable cases for the iOS fallback. The shell tests supply CHECK.
++#pragma once
++#include "RgfxManagedLayout.hpp"
++
++inline void rgfxTestLinearLayouts()
++{
++	RgfxTextureDescriptor d = {};
++	d.texture_type = 2;
++	d.depth = d.array_length = d.sample_count = d.mipmap_level_count = 1;
++	// CoreAnimation row spans. Test the exact last byte, without final-row padding.
++	d.pixel_format = 30; // RG8Unorm
++	d.width = d.height = 23;
++	CHECK(rgfxCanCopyLinear2D(d, 1454, 0, 64));
++	CHECK(!rgfxCanCopyLinear2D(d, 1453, 0, 64));
++	d.pixel_format = 10; // R8Unorm
++	d.width = d.height = 66;
++	CHECK(rgfxCanCopyLinear2D(d, 6306, 0, 96));
++	CHECK(!rgfxCanCopyLinear2D(d, 16384, 0, 64));
++	CHECK(!rgfxCanCopyLinear2D(d, 16384, 0, 95));
++	CHECK(!rgfxCanCopyLinear2D(d, 16384, 1, 96));
++	d.width = 288;
++	d.height = 64;
++	CHECK(rgfxCanCopyLinear2D(d, 64 + 18432, 64, 288));
++	CHECK(!rgfxCanCopyLinear2D(d, 18432, 64, 288));
++	CHECK(!rgfxCanCopyLinear2D(d, UINT64_MAX, UINT64_MAX - 15, 288));
++	CHECK(!rgfxCanCopyLinear2D(d, UINT64_MAX, 0, UINT64_MAX - 15));
++	d.pixel_format = 80; // BGRA8Unorm
++	d.width = 194;
++	d.height = 237;
++	CHECK(rgfxCanCopyLinear2D(d, 185800, 0, 784));
++	d.texture_type = 3; // array
++	CHECK(!rgfxCanCopyLinear2D(d, 185800, 0, 784));
++	d.texture_type = 2;
++	d.pixel_format = 130; // BC1
++	CHECK(!rgfxCanCopyLinear2D(d, 1048576, 0, 2048));
++}
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 7c373a8e..8f11b6fd 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -106,6 +106,7 @@
+ #include "reims_graphics_wire.h"
+ #include "rgfx_argument_reply.hpp"
+ #include "rgfx_test_ring.hpp" // CHECK, g_checks, TestRing, expectMessage
++#include "rgfx_linear_layout_tests.hpp"
+ #import "rgfx_test_sdk_compat.hpp" // the macOS 27 SDK's names on an older SDK
+
+
+@@ -15311,6 +15312,7 @@ void test_buffer_texture_slices()
+ // texture buffer takes no part of the rule, nor the tiled SPI, which takes any offset and pitch.
+ void test_buffer_texture_linear_alignment()
+ {
++	rgfxTestLinearLayouts();
+ 	Fixture fx;
+ 	std::vector<uint8_t> mem(0x800000, 0);
+ 	RgfxRegion region(mem.data(), mem.size());
+@@ -15342,7 +15344,11 @@ void test_buffer_texture_linear_alignment()
+ 			for (const NSUInteger offset : offsets) {
+ 				for (const NSUInteger pitch : pitches) {
+ 					drainRing(fx.ring); // the last place's textures' destroys
++#if TARGET_OS_IPHONE
++					const bool aligned = true; // All these 2D layouts also meet iOS's 16-byte rule.
++#else
+ 					const bool aligned = offset % 256 == 0 && pitch % 256 == 0;
++#endif
+ 					id<MTLTexture> plain = [buf newTextureWithDescriptor:desc
+ 					                                             offset:offset
+ 					                                        bytesPerRow:pitch];

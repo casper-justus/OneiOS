@@ -49,6 +49,7 @@ pub const STA_REMOVE_NETWORK: u32 = 35;
 pub const STA_GET_SIGNAL_POLL_RESULTS: u32 = 62;
 pub const NET_GET_ID: u32 = 25;
 pub const NET_SELECT: u32 = 45;
+pub const NET_SET_BSSID: u32 = 53;
 pub const NET_SET_GROUP_CIPHER: u32 = 72;
 pub const NET_SET_KEY_MGMT: u32 = 75;
 pub const NET_SET_PAIRWISE_CIPHER: u32 = 77;
@@ -398,6 +399,85 @@ struct JoinState {
     frequency: i32,
 }
 
+impl JoinState {
+    fn start_selection(&mut self) {
+        self.joining = true;
+        self.joined = false;
+        self.reached = 0;
+        self.not_found = 0;
+    }
+
+    // The worker can retry a scan timeout or the two no-network callbacks.
+    // Never restart an association, authentication attempt or completed join.
+    fn can_reselect(&self) -> bool {
+        !self.dead && !self.joined && self.reached < ST_AUTHENTICATING && (self.joining || self.not_found >= 2)
+    }
+}
+
+/// AIDL v2 and v3 have setBssid(byte[]) but no nonbinding hint. Keep only
+/// whether this ephemeral network needs releasing, never the AP address.
+#[derive(Default)]
+struct BssidPin {
+    active: bool,
+}
+
+impl BssidPin {
+    fn pin(
+        &mut self,
+        target: [u8; 6],
+        send: impl FnOnce(u32, &Parcel) -> Result<(), CallError>,
+    ) -> Result<(), CallError> {
+        if target == [0; 6] || target[0] & 1 != 0 {
+            return Ok(());
+        }
+        match send(NET_SET_BSSID, &parcel_bytes(SUP_STA_NETWORK, &target)) {
+            Ok(()) => {
+                self.active = true;
+                br_info!("wifi: supplicant: guest access point selected for association");
+                Ok(())
+            }
+            // UNKNOWN_TRANSACTION or SupplicantStatusCode.FAILURE_UNSUPPORTED.
+            Err(e) if e.rc == -libc::ENOSYS || (e.rc == -libc::EREMOTEIO && e.specific == 10) => {
+                br_info!("wifi: supplicant: setBssid unsupported, using automatic selection");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn release(&mut self, send: impl FnOnce(u32, &Parcel) -> Result<(), CallError>) -> Result<(), CallError> {
+        if self.active {
+            // StaNetwork::setBssidInternal accepts exactly six zero bytes for "any".
+            send(NET_SET_BSSID, &parcel_bytes(SUP_STA_NETWORK, &[0; 6]))?;
+            self.active = false;
+            br_info!("wifi: supplicant: access point selection released");
+        }
+        Ok(())
+    }
+
+    fn reselect(
+        &mut self,
+        shared: &Shared,
+        mut send: impl FnMut(u32, &Parcel) -> Result<(), CallError>,
+    ) -> Result<bool, CallError> {
+        if !self.active || !shared.lock().can_reselect() {
+            return Ok(false);
+        }
+        self.release(&mut send)?;
+        {
+            // A callback may have advanced the join during the Binder call.
+            // Never hold the callback lock across a transaction.
+            let mut s = shared.lock();
+            if !s.can_reselect() {
+                return Ok(false);
+            }
+            s.start_selection();
+        }
+        send(NET_SELECT, &parcel_empty(SUP_STA_NETWORK)).inspect_err(|_| shared.lock().joining = false)?;
+        Ok(true)
+    }
+}
+
 /// What the looper's callbacks share with the calls.
 struct Shared {
     state: Mutex<JoinState>,
@@ -475,6 +555,7 @@ impl Shared {
                     }
                 }
                 CB_ASSOCIATION_REJECTED => {
+                    s.reached = s.reached.max(ST_ASSOCIATING);
                     if s.joining && !e.timed_out {
                         s.joining = false;
                         let status = if s.keyed && matches!(e.code, 13..=15) { OW_JOIN_AUTH } else { OW_JOIN_REJECTED };
@@ -489,6 +570,7 @@ impl Shared {
                     }
                 }
                 CB_AUTHENTICATION_TIMEOUT => {
+                    s.reached = s.reached.max(ST_AUTHENTICATING);
                     if s.joining && s.keyed && s.reached >= ST_FOURWAY_HANDSHAKE {
                         s.joining = false;
                         event = Some(Event::JoinFailed { status: OW_JOIN_AUTH, code: 15 });
@@ -600,6 +682,7 @@ pub struct Supplicant {
     service_version: i32, // its getInterfaceVersion: 2 (S24 Ultra) or 3 (base S25)
     iface: Option<u32>,
     network: Option<u32>,
+    pin: BssidPin,
     added_iface: bool,
     network_id: i32,
 }
@@ -632,6 +715,7 @@ impl Supplicant {
             service_version: 0,
             iface: None,
             network: None,
+            pin: BssidPin::default(),
             added_iface: false,
             network_id: 0,
         };
@@ -743,6 +827,7 @@ impl Supplicant {
     }
 
     fn drop_handles(&mut self) {
+        self.pin = BssidPin::default();
         for h in [self.network.take(), self.iface.take(), self.service.take()].into_iter().flatten() {
             self.conn.release(h);
         }
@@ -754,9 +839,11 @@ impl Supplicant {
 
     fn forget_network(&mut self) {
         let (Some(network), Some(iface)) = (self.network, self.iface) else { return };
+        let _ = self.release_bssid();
         let _ = self.call(iface, STA_REMOVE_NETWORK, &parcel_i32(SUP_STA_IFACE, self.network_id), None);
         self.conn.release(network);
         self.network = None;
+        self.pin = BssidPin::default();
     }
 
     /// Disconnects and removes the network. -ENODEV: the supplicant is gone.
@@ -775,6 +862,36 @@ impl Supplicant {
 
     /// One network: removes the last one, adds this, selects it. The result comes as an event.
     pub fn join(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32> {
+        self.join_network(join, ies, None)
+    }
+
+    /// Native join. The caller matches the AP and its security elements in
+    /// the same scan. Hidden and wildcard requests retain automatic selection.
+    pub fn join_selected(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32> {
+        self.join_network(join, ies, ies.map(|_| join.bssid))
+    }
+
+    /// Called on the worker after Joined, before DHCP. Leave also releases
+    /// a pending pin on cancellation or failure.
+    pub fn release_bssid(&mut self) -> Result<(), i32> {
+        let Some(n) = self.network else { return Ok(()) };
+        self.pin
+            .release(|code, p| self.conn.call_void(n, code, p))
+            .inspect_err(|e| br_error!("wifi: supplicant: release BSSID: {}", why(*e)))
+            .map_err(|e| e.rc)
+    }
+
+    /// One fallback on the same configured network, without resending a key
+    /// or changing the negotiated security policy. The worker owns the timeout.
+    pub fn try_unpin_and_reselect(&mut self) -> bool {
+        let Some(n) = self.network else { return false };
+        self.pin
+            .reselect(&self.shared, |code, p| self.conn.call_void(n, code, p))
+            .inspect_err(|e| br_error!("wifi: supplicant: automatic reselection: {}", why(*e)))
+            .unwrap_or(false)
+    }
+
+    fn join_network(&mut self, join: &OwJoin, ies: Option<&[u8]>, target: Option<[u8; 6]>) -> Result<(), i32> {
         if self.is_dead() {
             // it died: init starts it again on this lookup
             self.drop_handles();
@@ -850,14 +967,17 @@ impl Supplicant {
             step(&mut rc, NET_SET_PSK, &mut p, "setPsk");
             p.wipe();
         }
+        if let (Ok(()), Some(target)) = (rc, target) {
+            rc = self
+                .pin
+                .pin(target, |code, p| self.conn.call_void(n, code, p))
+                .inspect_err(|e| br_error!("wifi: supplicant: setBssid: {}", why(*e)));
+        }
         if rc.is_ok() {
             {
                 let mut s = self.shared.lock();
-                s.joining = true;
-                s.joined = false;
+                s.start_selection();
                 s.keyed = plan.key_mgmt != KM_NONE && plan.key_mgmt != KM_OWE;
-                s.reached = 0;
-                s.not_found = 0;
             }
             rc = self.call(n, NET_SELECT, &parcel_empty(SUP_STA_NETWORK), Some("select"));
         }
@@ -943,6 +1063,133 @@ mod tests {
     use super::*;
     use crate::hal::aidl::{FlatObject, Object, TYPE_HANDLE};
     use crate::hal::binder::offsets_bytes;
+
+    fn joining() -> Shared {
+        let state = JoinState { joining: true, keyed: true, reached: ST_SCANNING, ..JoinState::default() };
+        Shared { state: Mutex::new(state), events: None, quiet: AtomicBool::new(false) }
+    }
+
+    fn check_bssid(code: u32, p: &Parcel, target: [u8; 6]) {
+        assert_eq!(code, 53);
+        assert!(p.object_offsets().is_empty());
+        let mut reader = p.reader();
+        assert!(reader.token(SUP_STA_NETWORK));
+        assert_eq!(reader.bytes(), Some(target.as_slice()));
+        assert_eq!(reader.position(), p.size());
+    }
+
+    #[test]
+    fn bssid_pin_is_one_six_byte_argument_and_release_is_idempotent() {
+        let mut pin = BssidPin::default();
+        let synthetic = [2; 6];
+        pin.pin(synthetic, |code, p| {
+            check_bssid(code, p, synthetic);
+            Ok(())
+        })
+        .unwrap();
+        assert!(pin.active);
+        pin.release(|code, p| {
+            check_bssid(code, p, [0; 6]);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!pin.active);
+        pin.release(|_, _| panic!("already released")).unwrap();
+    }
+
+    #[test]
+    fn bssid_automatic_and_group_addresses_skip_the_pin() {
+        let mut pin = BssidPin::default();
+        for address in [[0; 6], [1; 6], [u8::MAX; 6]] {
+            pin.pin(address, |_, _| panic!("invalid AP")).unwrap();
+        }
+        for error in [CallError::from(-libc::ENOSYS), CallError { rc: -libc::EREMOTEIO, specific: 10 }] {
+            pin.pin([2; 6], |_, _| Err(error)).unwrap();
+        }
+        let died = CallError::from(-libc::EPIPE);
+        assert_eq!(pin.pin([2; 6], |_, _| Err(died)), Err(died));
+        assert!(!pin.active);
+    }
+
+    #[test]
+    fn bssid_fallback_reuses_only_the_existing_network_once() {
+        let shared = joining();
+        let missed = SupEvent { kind: CB_NETWORK_NOT_FOUND, ..SupEvent::default() };
+        shared.callback(&missed);
+        shared.callback(&missed);
+        assert!(!shared.lock().joining);
+        let mut pin = BssidPin { active: true };
+        let mut calls = Vec::new();
+        let retried = pin
+            .reselect(&shared, |code, p| {
+                calls.push(code);
+                if code == NET_SET_BSSID {
+                    check_bssid(code, p, [0; 6]);
+                } else {
+                    assert_eq!(p.bytes(), parcel_empty(SUP_STA_NETWORK).bytes());
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(retried);
+        assert_eq!(calls, [53, 45]);
+        assert!(!pin.reselect(&shared, |_, _| panic!("second retry")).unwrap());
+        let s = shared.lock();
+        assert!(s.joining && s.keyed && !s.joined && s.not_found == 0);
+    }
+
+    #[test]
+    fn bssid_fallback_never_restarts_authentication_or_completed_joins() {
+        for (kind, state) in [
+            (CB_AUTHENTICATION_TIMEOUT, 0),
+            (CB_ASSOCIATION_REJECTED, 0),
+            (CB_STATE_CHANGED, ST_AUTHENTICATING),
+            (CB_SUPPLICANT_STATE_CHANGED, ST_FOURWAY_HANDSHAKE),
+            (CB_SUPPLICANT_STATE_CHANGED, ST_COMPLETED),
+        ] {
+            let shared = joining();
+            shared.callback(&SupEvent { kind, state, ..SupEvent::default() });
+            let mut pin = BssidPin { active: true };
+            assert!(!pin.reselect(&shared, |_, _| panic!("unsafe retry")).unwrap());
+        }
+        // The completed callback can arrive while the worker waits for setBssid.
+        let shared = joining();
+        let mut pin = BssidPin { active: true };
+        let retried = pin
+            .reselect(&shared, |code, _| {
+                assert_eq!(code, NET_SET_BSSID);
+                shared.callback(&SupEvent { kind: CB_STATE_CHANGED, state: ST_COMPLETED, ..SupEvent::default() });
+                Ok(())
+            })
+            .unwrap();
+        assert!(!retried && !pin.active && shared.lock().joined);
+    }
+
+    #[test]
+    fn bssid_failed_release_never_selects_and_failed_select_cancels_the_join() {
+        let shared = joining();
+        let mut pin = BssidPin { active: true };
+        let error = CallError::from(-libc::EPIPE);
+        assert_eq!(
+            pin.reselect(&shared, |code, _| {
+                assert_eq!(code, NET_SET_BSSID);
+                Err(error)
+            }),
+            Err(error)
+        );
+        assert!(pin.active); // leave can retry release before removing the network
+        assert_eq!(
+            pin.reselect(&shared, |code, _| {
+                if code == NET_SELECT {
+                    Err(error)
+                } else {
+                    Ok(())
+                }
+            }),
+            Err(error)
+        );
+        assert!(!pin.active && !shared.lock().joining);
+    }
 
     // test_wifi.c test_parcels: the AIDL parcels byte for byte.
     #[test]

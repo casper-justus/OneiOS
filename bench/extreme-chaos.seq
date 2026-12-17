@@ -1,0 +1,18 @@
+# EXTREME: everything at once from home page 1: app bursts, Control Center and Spotlight between them, page
+# flicks, pinch-free; 4 passes of about 2.5 s
+repeat 4
+tap 84.7 70.9; wait 100             # Settings
+swipe 50 75 50 25 70 5; wait 30     # flicked
+swipe 50 99.5 50 60 80 5; wait 30   # home
+swipe 92 0.5 92 45 80 5; wait 100   # Control Center
+swipe 50 99.5 50 60 80 5; wait 30
+tap 38.3 47.8; wait 100             # Notes
+swipe 50 99.5 50 60 80 5; wait 30
+swipe 50 40 50 65 70 5; wait 100    # Spotlight
+swipe 50 99.5 50 60 80 5; wait 30
+swipe 90 50 10 50 60 5; wait 30
+swipe 10 50 90 50 60 5; wait 30
+tap 61.7 36.3; wait 100             # Photos
+swipe 50 25 50 75 70 5; wait 30
+swipe 50 99.5 50 60 80 5; wait 30
+end

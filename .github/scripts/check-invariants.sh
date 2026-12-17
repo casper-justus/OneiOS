@@ -93,6 +93,15 @@ if [ -d app/app-android/app/src/full/assets/kb ] || ls -d app/app-android/app/sr
   fail "app/app-android/app/src/full/assets/kb* must not be bundled in the OneOS APK (prelink kb lives in runtime lib/kb/)"
 fi
 
+# M-3: The Metal stage edits and the code under userland/metal run in every Metal process, backboardd among them, whose
+# sandbox ends the process at a syscall it denies (zm64: `deny(1) syscall-unix 482`, the thread clock, crash-looped
+# backboardd and iOS never came up). None of them reads a CPU clock or usage by syscall.
+if grep -nE 'CLOCK_(THREAD|PROCESS)_CPUTIME_ID|thread_self(usage|counts)|proc_pid_rusage|getrusage\(' \
+  tools/oneios-tool/crates/oneios-ios/src/metal.rs $(find userland/metal -path userland/metal/rt/patches -prune -o \
+  -type f \( -name '*.inc' -o -name '*.mm' -o -name '*.m' -o -name '*.c' -o -name '*.cpp' -o -name '*.h' \) -print); then
+  fail "the Metal stage edits and userland/metal must not read a CPU clock by syscall (backboardd's sandbox denies it)"
+fi
+
 if [ "$bad" = 0 ]; then
   echo "invariants: ok"
 fi

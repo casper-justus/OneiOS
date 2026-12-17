@@ -75,8 +75,13 @@ rustup default stable || fail 'rustup could not select the stable toolchain'
 rustup target add aarch64-linux-android aarch64-unknown-none || fail 'rustup could not install the required Rust targets'
 if [ "${SETUP_QEMU:-1}" = 1 ] && ! command -v qemu-aarch64 > /dev/null; then
   echo 'Installing qemu-user for the host tests'
-  sudo apt-get update -qq || fail 'apt-get update failed while preparing qemu-user'
-  sudo apt-get install -y -qq qemu-user || fail 'apt-get could not install qemu-user'
+  # qemu-user is from Ubuntu. Do not depend on unrelated runner package mirrors.
+  ubuntu_apt=()
+  if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+    ubuntu_apt=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+  fi
+  sudo apt-get "${ubuntu_apt[@]}" update -qq || fail 'apt-get update failed while preparing qemu-user'
+  sudo apt-get "${ubuntu_apt[@]}" install -y -qq qemu-user || fail 'apt-get could not install qemu-user'
 fi
 if [ "${SKIP_TOOL_BUILD:-0}" != 1 ]; then
   CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_INCREMENTAL=0 \

@@ -25,7 +25,8 @@ use metal2vulkan::pipeline::{
 };
 use metal2vulkan_runtime as rt;
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 // Allow up to 60 s wall-clock per translation (up from `Budget::standard()`'s 20 s) so
@@ -47,7 +48,295 @@ fn name_of<'a>(name: *const c_char) -> Result<&'a str, String> {
 
 // ---- libraries and functions ----
 
-pub struct NmbLibrary(pub(crate) Library, Vec<String>);
+pub struct NmbLibrary(pub(crate) Library);
+
+// ---- lib1: the libraries made in this process, kept by their bytes ----
+//
+// trap2/blob0 (2026-12-13, S25 Ultra): Instagram makes the same libraries (749 to 4935 KiB) several times in each of its
+// processes, six times the 4935 KiB one in pid 467 alone, and each make cost 300-706 ms: the read 5-30 ms, the copy and
+// parse 247-688 ms (thread CPU 130-408 ms, +5000-11000 task faults: the copy's fresh pages and the parse's allocations,
+// at about 30 us a fault). A library parsed once is kept here by its length and `Library::quick_key` (rt 0074: the
+// SHA-256 of the length, the header with every function's own SHA-256, and 32 bytes of every 64 KiB after it), and a
+// make of the same bytes is given the kept one (a `Library` is shared: no copy, no parse). The frontend asks first
+// (`nmb_library_find`, before it reads a file's bytes) and keeps what it made (`nmb_library_keep`). At most
+// `LIBRARY_CACHE_BYTES` of libraries kept; the least recently given goes first. Off with the boot argument
+// `oneios-library-cache=0` (the frontend then calls neither).
+// lib2 (the lead: 64 MiB in every app is RAM): a library made once is kept only while all that is kept stays within
+// `LIBRARY_ONCE_BYTES`; one made again (its key seen before: kept, given, or in `ghosts`, the keys made and let go or
+// not kept) may take the cache to `LIBRARY_CACHE_BYTES`. An app that repeats its makes keeps them; one that makes each
+// library once keeps at most 16 MiB. A library from a file mapping (lib2) keeps the file's pages, not a copy: clean
+// pages the kernel may take back.
+
+const LIBRARY_CACHE_BYTES: usize = 64 << 20;
+const LIBRARY_ONCE_BYTES: usize = 16 << 20;
+const LIBRARY_GHOSTS: usize = 256;
+
+struct KeptLibrary {
+    length: usize,
+    key: [u8; 32],
+    library: Library,
+    used: u64,
+    given: bool,
+}
+
+struct LibraryCache {
+    kept: Vec<KeptLibrary>,
+    ghosts: Vec<(usize, [u8; 32])>,
+    bytes: usize,
+    clock: u64,
+}
+
+static LIBRARY_CACHE: std::sync::Mutex<LibraryCache> =
+    std::sync::Mutex::new(LibraryCache { kept: Vec::new(), ghosts: Vec::new(), bytes: 0, clock: 0 });
+static LIBRARY_HITS: AtomicU64 = AtomicU64::new(0);
+static LIBRARY_MISSES: AtomicU64 = AtomicU64::new(0);
+static LIBRARY_EVICTED: AtomicU64 = AtomicU64::new(0);
+static LIBRARY_FUNCTIONS_MADE: AtomicU64 = AtomicU64::new(0);
+static LIBRARY_FUNCTIONS_ASKED: AtomicU64 = AtomicU64::new(0);
+static LIBRARY_MAPPED: AtomicU64 = AtomicU64::new(0);
+static LIBRARY_COPIED: AtomicU64 = AtomicU64::new(0);
+
+// ---- lib2: a library file's bytes mapped, not read and copied ----
+//
+// The first make of a library in a process (lib1 gives the next ones) still read the file into a buffer (ig6's pread,
+// 1200 fresh pages for 4.9 MB) and the parse copied it again into the library's own bytes (1200 more), at about 30 us a
+// fault on the phone. With rt 0075 the library keeps a read-only private mapping of the file as its bytes: the parse
+// reads the header and function list where they lie, and a function's bitcode is faulted in from the page cache only
+// when a pipeline compiles it (`functions asked A of F` in the frontend's line). The frontend asks this first for a
+// file of 64 KiB or more (`nmb_library_new_file`); null (no file, another size, not a plain metallib) and it reads and
+// copies as before. Off with the boot argument `oneios-library-map=0`.
+
+#[derive(Debug)]
+struct MappedLibraryFile {
+    at: *const u8,
+    length: usize,
+}
+
+// SAFETY: a read-only mapping, never written, unmapped once at the drop.
+unsafe impl Send for MappedLibraryFile {}
+// SAFETY: as above.
+unsafe impl Sync for MappedLibraryFile {}
+
+impl metal2vulkan::library::LibraryStorage for MappedLibraryFile {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the mapping holds `length` bytes for as long as `self` lives.
+        unsafe { std::slice::from_raw_parts(self.at, self.length) }
+    }
+}
+
+impl Drop for MappedLibraryFile {
+    fn drop(&mut self) {
+        // SAFETY: mapped by `map_library_file`, once.
+        unsafe { libc::munmap(self.at as *mut c_void, self.length) };
+    }
+}
+
+/// The file `path` mapped read-only and private, when it holds `length` bytes beginning with `head`.
+fn map_library_file(path: &CStr, length: usize, head: &[u8]) -> Option<MappedLibraryFile> {
+    // SAFETY: a C string; the descriptor is closed below.
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: an all-zero stat is valid; fstat fills it.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is open, `st` is ours.
+    let sized = unsafe { libc::fstat(fd, &mut st) } == 0 && st.st_size as u64 == length as u64;
+    let at = if sized {
+        // SAFETY: a new read-only private mapping of the open file.
+        unsafe { libc::mmap(std::ptr::null_mut(), length, libc::PROT_READ, libc::MAP_PRIVATE, fd, 0) }
+    } else {
+        libc::MAP_FAILED
+    };
+    // SAFETY: `fd` is open.
+    unsafe { libc::close(fd) };
+    if at == libc::MAP_FAILED {
+        return None;
+    }
+    let mapped = MappedLibraryFile { at: at as *const u8, length };
+    use metal2vulkan::library::LibraryStorage;
+    (mapped.bytes().starts_with(head)).then_some(mapped)
+}
+
+/// A library made from the file `path` of `length` bytes kept mapped (lib2, rt 0075), not read and copied; `head` (at
+/// most 64 bytes, the caller's view of the file's start) must match. Null when the file is not that size, cannot be
+/// mapped or is no plain metallib (the caller reads and copies it); a broken metallib is null with its error set.
+/// # Safety
+/// `path` is a C string; `head` holds `head_length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_library_new_file(
+    device: *mut NmbDevice,
+    path: *const c_char,
+    length: usize,
+    head: *const c_void,
+    head_length: usize,
+) -> *mut NmbLibrary {
+    guard(std::ptr::null_mut(), || {
+        get(device)?;
+        if path.is_null() || head.is_null() || length < (64 << 10) {
+            return Ok(std::ptr::null_mut());
+        }
+        // SAFETY: the caller's contract.
+        let (path, head) =
+            unsafe { (CStr::from_ptr(path), std::slice::from_raw_parts(head as *const u8, head_length.min(64))) };
+        let Some(mapped) = map_library_file(path, length, head) else {
+            return Ok(std::ptr::null_mut());
+        };
+        let storage: Arc<dyn metal2vulkan::library::LibraryStorage> = Arc::new(mapped);
+        match Library::parse_trusted_shared(storage) {
+            None => Ok(std::ptr::null_mut()),
+            Some(parsed) => {
+                let library = parsed.map_err(e("metallib"))?;
+                LIBRARY_MAPPED.fetch_add(1, Ordering::Relaxed);
+                LIBRARY_FUNCTIONS_MADE.fetch_add(library.functions().count() as u64, Ordering::Relaxed);
+                Ok(boxed(NmbLibrary(library)))
+            }
+        }
+    })
+}
+
+fn library_key(bytes: &[u8]) -> Option<[u8; 32]> {
+    Library::quick_key(bytes).map(<[u8; 32]>::from)
+}
+
+impl LibraryCache {
+    fn find(&mut self, length: usize, key: &[u8; 32]) -> Option<Library> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.kept.iter_mut().find(|k| k.length == length && &k.key == key).map(|k| {
+            k.used = clock;
+            k.given = true;
+            k.library.clone()
+        })
+    }
+
+    fn ghost(&mut self, length: usize, key: [u8; 32]) {
+        if !self.ghosts.contains(&(length, key)) {
+            if self.ghosts.len() >= LIBRARY_GHOSTS {
+                self.ghosts.remove(0);
+            }
+            self.ghosts.push((length, key));
+        }
+    }
+
+    fn keep(&mut self, length: usize, key: [u8; 32], library: Library) -> bool {
+        if self.kept.iter().any(|k| k.length == length && k.key == key) {
+            return false;
+        }
+        // lib2: a library made again may take the cache to its whole size, one made once to LIBRARY_ONCE_BYTES
+        let again = self.ghosts.contains(&(length, key));
+        let cap = if again { LIBRARY_CACHE_BYTES } else { LIBRARY_ONCE_BYTES };
+        if length > cap / 4 {
+            self.ghost(length, key);
+            return false;
+        }
+        while self.bytes + length > cap && !self.kept.is_empty() {
+            // the least recently given of those made once first, then of all
+            let pick = |given: Option<bool>| {
+                (0..self.kept.len())
+                    .filter(|&i| given.map_or(true, |g| self.kept[i].given == g))
+                    .min_by_key(|&i| self.kept[i].used)
+            };
+            let Some(oldest) = pick(Some(false)).or_else(|| if again { pick(None) } else { None }) else {
+                break;
+            };
+            let gone = self.kept.swap_remove(oldest);
+            self.bytes -= gone.length;
+            self.ghost(gone.length, gone.key);
+            LIBRARY_EVICTED.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.bytes + length > cap {
+            self.ghost(length, key);
+            return false;
+        }
+        self.ghosts.retain(|g| *g != (length, key));
+        self.clock += 1;
+        self.bytes += length;
+        self.kept.push(KeptLibrary { length, key, library, used: self.clock, given: again });
+        true
+    }
+}
+
+/// The library made before in this process from the same `length` bytes (lib1), else null (a miss, counted). Reads the
+/// bytes' header and 32 bytes of every 64 KiB (`Library::quick_key`); below 64 KiB, and for a Core Image kernel library
+/// or a universal file, null without a count (a make costs little there, or the key does not cover it).
+/// # Safety
+/// `bytes` holds `length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_library_find(
+    device: *mut NmbDevice,
+    bytes: *const c_void,
+    length: usize,
+) -> *mut NmbLibrary {
+    guard(std::ptr::null_mut(), || {
+        get(device)?;
+        if bytes.is_null() || length == 0 {
+            return Ok(std::ptr::null_mut());
+        }
+        // SAFETY: the caller's contract.
+        let bytes = unsafe { std::slice::from_raw_parts(bytes as *const u8, length) };
+        let Some(key) = library_key(bytes) else {
+            return Ok(std::ptr::null_mut());
+        };
+        let found = LIBRARY_CACHE.lock().unwrap_or_else(|p| p.into_inner()).find(length, &key);
+        Ok(match found {
+            Some(library) => {
+                LIBRARY_HITS.fetch_add(1, Ordering::Relaxed);
+                boxed(NmbLibrary(library))
+            }
+            None => {
+                LIBRARY_MISSES.fetch_add(1, Ordering::Relaxed);
+                std::ptr::null_mut()
+            }
+        })
+    })
+}
+
+/// Keeps a library just made (lib1) for the next make of the same bytes in this process; false when it is not kept
+/// (below 64 KiB, a kind the key does not cover, already kept, or over a quarter of the cache).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_library_keep(library: *const NmbLibrary) -> bool {
+    guard(false, || {
+        let l = get(library)?;
+        let bytes = l.0.bytes();
+        let Some(key) = library_key(bytes) else {
+            return Ok(false);
+        };
+        let kept = LIBRARY_CACHE.lock().unwrap_or_else(|p| p.into_inner()).keep(bytes.len(), key, l.0.clone());
+        Ok(kept)
+    })
+}
+
+/// The cache's counts (lib1): OUT[0] makes given a kept library, [1] makes not found, [2] libraries kept now, [3] their
+/// bytes, [4] libraries let go for room; lib2: [5] functions in the libraries made (not given), [6] functions asked of
+/// any library, [7] makes from a file's mapping, [8] makes that copied their bytes. Returns how many it wrote (at most COUNT).
+/// # Safety
+/// `out` holds `count` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_library_cache_counts(out: *mut u64, count: usize) -> usize {
+    if out.is_null() {
+        return 0;
+    }
+    let (kept, bytes) = {
+        let c = LIBRARY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        (c.kept.len() as u64, c.bytes as u64)
+    };
+    let values = [
+        LIBRARY_HITS.load(Ordering::Relaxed),
+        LIBRARY_MISSES.load(Ordering::Relaxed),
+        kept,
+        bytes,
+        LIBRARY_EVICTED.load(Ordering::Relaxed),
+        LIBRARY_FUNCTIONS_MADE.load(Ordering::Relaxed),
+        LIBRARY_FUNCTIONS_ASKED.load(Ordering::Relaxed),
+        LIBRARY_MAPPED.load(Ordering::Relaxed),
+        LIBRARY_COPIED.load(Ordering::Relaxed),
+    ];
+    let n = count.min(values.len());
+    // SAFETY: the caller's contract.
+    unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), out, n) };
+    n
+}
 
 /// The AIR64 slice of a universal metallib (rt's parse takes either; kept for bare-AIR callers).
 /// # Safety
@@ -66,13 +355,18 @@ pub unsafe extern "C" fn nmb_library_new(
         }
         // SAFETY: the caller's contract.
         let bytes = unsafe { std::slice::from_raw_parts(bytes as *const u8, length) };
+        // rt 0074: a metallib's functions keep their own `HASH` (Metal does not check it either) and no bitcode is hashed
+        // at the make (the bytes are copied once, as before): hang1 (2026-12-13) had Instagram's story camera make 39 libraries in 8.1 s, each hashed twice
+        // (every function's bitcode verified, the whole file's content hash beside it) and copied.
         let library = if air {
             Library::from_air(bytes).map_err(e("AIR"))?
         } else {
-            Library::parse(bytes).map_err(e("metallib"))?
+            Library::parse_trusted(bytes).map_err(e("metallib"))?
         };
-        let names = library.functions().map(|f| f.name.to_string()).collect();
-        Ok(boxed(NmbLibrary(library, names)))
+        // lib2: no copy of every function's name (the count and the names read from the library when asked)
+        LIBRARY_COPIED.fetch_add(1, Ordering::Relaxed);
+        LIBRARY_FUNCTIONS_MADE.fetch_add(library.functions().count() as u64, Ordering::Relaxed);
+        Ok(boxed(NmbLibrary(library)))
     })
 }
 
@@ -83,7 +377,7 @@ pub extern "C" fn nmb_library_release(library: *mut NmbLibrary) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_library_function_count(library: *const NmbLibrary) -> u32 {
-    guard(0, || Ok(get(library)?.1.len() as u32))
+    guard(0, || Ok(get(library)?.0.functions().count() as u32))
 }
 
 #[unsafe(no_mangle)]
@@ -93,15 +387,29 @@ pub extern "C" fn nmb_library_function_name(
     out: *mut c_char,
     size: usize,
 ) -> usize {
-    guard(0, || Ok(copy_out(get(library)?.1.get(index as usize).ok_or("function index")?, out, size)))
+    guard(0, || {
+        let library = &get(library)?.0;
+        let function = library.functions().nth(index as usize).ok_or("function index")?;
+        Ok(copy_out(&function.name, out, size))
+    })
 }
 
-/// A function, its constants (specialized where `specialized`), and the name it links under.
+/// A function, its constants (specialized where `specialized`), the name it links under, and its
+/// `functionConstantsDictionary` (read once, on the first ask).
 pub struct NmbFunction {
     pub(crate) function: metal2vulkan::library::Function,
     constants: FunctionConstantValues,
     specialized: bool,
     specialized_name: Option<String>,
+    declared: OnceLock<Result<Vec<Declared>, String>>,
+}
+
+/// One entry of a function's `functionConstantsDictionary`: its name, `MTLDataType`, index and `required`.
+struct Declared {
+    name: String,
+    data_type: u64,
+    index: u64,
+    required: bool,
 }
 
 impl NmbFunction {
@@ -110,7 +418,7 @@ impl NmbFunction {
         constants: FunctionConstantValues,
         specialized: bool,
     ) -> NmbFunction {
-        NmbFunction { function, constants, specialized, specialized_name: None }
+        NmbFunction { function, constants, specialized, specialized_name: None, declared: OnceLock::new() }
     }
 
     pub(crate) fn descriptor(&self) -> FunctionDescriptor {
@@ -118,6 +426,11 @@ impl NmbFunction {
         d.constants = self.constants.clone();
         d.specialized = self.specialized;
         d
+    }
+
+    /// The Metal name of the function, for errors.
+    pub(crate) fn name(&self) -> Arc<str> {
+        Arc::from(self.function.info().name)
     }
 
     fn linked(&self) -> LinkedFunction {
@@ -136,6 +449,7 @@ impl NmbFunction {
 pub unsafe extern "C" fn nmb_function_new(library: *mut NmbLibrary, name: *const c_char) -> *mut NmbFunction {
     guard(std::ptr::null_mut(), || {
         let function = get(library)?.0.function(name_of(name)?).map_err(e("function"))?;
+        LIBRARY_FUNCTIONS_ASKED.fetch_add(1, Ordering::Relaxed);
         Ok(boxed(NmbFunction::new(function, FunctionConstantValues::defaults(), false)))
     })
 }
@@ -170,7 +484,10 @@ fn constant_bytes(raw: u32) -> usize {
 }
 
 /// Sets every constant `function` declares that `values` leaves out to zero (false for a bool).
-fn zero_rest(function: &metal2vulkan::library::Function, values: &mut FunctionConstantValues) -> Result<(), String> {
+pub(crate) fn zero_rest(
+    function: &metal2vulkan::library::Function,
+    values: &mut FunctionConstantValues,
+) -> Result<(), String> {
     for (key, constant) in function.function_constants_dictionary().map_err(e("function constants"))? {
         if values.by_name.contains_key(&key) || values.by_index.contains_key(&constant.index()) {
             continue;
@@ -197,6 +514,7 @@ unsafe fn specialized(
             return Err("null constants".into());
         }
         let function = get(library)?.0.function(name_of(name)?).map_err(e("function"))?;
+        LIBRARY_FUNCTIONS_ASKED.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the caller's contract.
         let constants =
             if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(constants, count as usize) } };
@@ -273,6 +591,66 @@ pub unsafe extern "C" fn nmb_function_set_specialized_name(function: *mut NmbFun
         let name = if name.is_null() { None } else { Some(name_of(name)?.to_string()) };
         get_mut(function)?.specialized_name = name;
         Ok(true)
+    })
+}
+
+impl NmbFunction {
+    /// rt's `functionConstantsDictionary` of the function (in name order), read once and kept: CMCapture's SoftISP reads it
+    /// for every kernel before it gives a value, and a module function's answer decodes its AIR.
+    fn declared(&self) -> Result<&[Declared], String> {
+        let answer = self.declared.get_or_init(|| {
+            let dictionary = self.function.function_constants_dictionary().map_err(e("function constants"))?;
+            Ok(dictionary
+                .into_iter()
+                .map(|(name, c)| Declared {
+                    name,
+                    data_type: c.data_type().as_raw() as u64,
+                    index: c.index() as u64,
+                    required: c.is_required(),
+                })
+                .collect())
+        });
+        answer.as_deref().map_err(Clone::clone)
+    }
+}
+
+/// One `MTLFunctionConstant` of `nmb_function_constant_at`.
+#[repr(C)]
+pub struct NmbFunctionConstantInfo {
+    /// `MTLDataType`.
+    pub data_type: u64,
+    /// `[[function_constant(index)]]`.
+    pub index: u64,
+    /// `required`: 1, or 0 when the function asks `is_function_constant_defined` about it.
+    pub required: u64,
+}
+
+/// `functionConstantsDictionary.count`: the constants the function declares (0 for none), or -1 when the runtime cannot
+/// answer (`nmb_last_error` says why).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_function_constant_count(function: *const NmbFunction) -> i64 {
+    guard(-1, || Ok(get(function)?.declared()?.len() as i64))
+}
+
+/// The `index`th constant of `functionConstantsDictionary` (name order): its type, index and `required` into `info`, its
+/// name into `out` (`size` bytes, NUL-terminated). The name's length; 0 for an index past the end or a refusal.
+/// # Safety
+/// `info` is writable; `out` holds `size` bytes or is null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_function_constant_at(
+    function: *const NmbFunction,
+    index: u32,
+    info: *mut NmbFunctionConstantInfo,
+    out: *mut c_char,
+    size: usize,
+) -> usize {
+    guard(0, || {
+        let declared = get(function)?.declared()?;
+        let c = declared.get(index as usize).ok_or("function constant index")?;
+        // SAFETY: the caller's contract.
+        let info = unsafe { info.as_mut() }.ok_or("null constant info")?;
+        *info = NmbFunctionConstantInfo { data_type: c.data_type, index: c.index, required: c.required as u64 };
+        Ok(copy_out(&c.name, out, size))
     })
 }
 
@@ -388,8 +766,13 @@ fn linked(
 
 // ---- pipelines ----
 
-pub struct NmbComputePipeline(pub(crate) rt::ComputePipelineState);
-pub struct NmbRenderPipeline(pub(crate) rt::RenderPipelineState);
+/// A compute state and its kernel's Metal name: a dispatch whose pipeline the driver refuses names the kernel in its error
+/// (the frontend's `command buffer refused` line), since the driver's own line cannot (Turnip's ir3 names the SPIR-V's
+/// source file, which the translator does not write).
+pub struct NmbComputePipeline(pub(crate) rt::ComputePipelineState, pub(crate) Arc<str>);
+/// A render state and its fragment function's name (its vertex function's where it has no fragment function), which
+/// the GPU readback tool matches a render pass by (`crate::stat`, `oneios-gpu-stat-kernels=`).
+pub struct NmbRenderPipeline(pub(crate) rt::RenderPipelineState, pub(crate) Arc<str>);
 
 #[repr(C)]
 pub struct NmbComputePipelineDescriptor {
@@ -470,8 +853,9 @@ pub unsafe extern "C" fn nmb_compute_pipeline_new_with_options(
     _options: *const NmbPipelineOptions,
 ) -> *mut NmbComputePipeline {
     guard(std::ptr::null_mut(), || {
-        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(get(function)?.descriptor()));
-        Ok(boxed(NmbComputePipeline(make_compute(get(device)?, &descriptor)?)))
+        let function = get(function)?;
+        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(function.descriptor()));
+        Ok(boxed(NmbComputePipeline(make_compute(get(device)?, &descriptor)?, function.name())))
     })
 }
 
@@ -484,7 +868,8 @@ pub unsafe extern "C" fn nmb_compute_pipeline_new_with_descriptor(
     _options: *const NmbPipelineOptions,
 ) -> *mut NmbComputePipeline {
     guard(std::ptr::null_mut(), || {
-        Ok(boxed(NmbComputePipeline(make_compute(get(device)?, &compute_descriptor(descriptor)?)?)))
+        let name = get(get(descriptor)?.function)?.name();
+        Ok(boxed(NmbComputePipeline(make_compute(get(device)?, &compute_descriptor(descriptor)?)?, name)))
     })
 }
 
@@ -606,7 +991,7 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
         if c.format == 0 {
             continue;
         }
-        let mut a = ColorAttachmentDescriptor::new(super::pixel_format(c.format, "color format")?);
+        let mut a = ColorAttachmentDescriptor::new(super::attachment_format(c.format, "color format")?);
         a.write_mask = raw::<ColorWriteMask>(c.write_mask, "write mask")?;
         a.blending_enabled = c.blending != 0;
         a.source_rgb_blend_factor = raw::<BlendFactor>(c.source_rgb, "blend factor")?;
@@ -684,7 +1069,10 @@ pub unsafe extern "C" fn nmb_render_pipeline_new_with_options(
     _options: *const NmbPipelineOptions,
 ) -> *mut NmbRenderPipeline {
     guard(std::ptr::null_mut(), || {
-        Ok(boxed(NmbRenderPipeline(make_render(get(device)?, &render_descriptor(descriptor)?)?)))
+        let d = get(descriptor)?;
+        let named = if d.fragment.is_null() { d.vertex } else { d.fragment };
+        let name = if named.is_null() { Arc::from("?") } else { get(named)?.name() };
+        Ok(boxed(NmbRenderPipeline(make_render(get(device)?, &render_descriptor(descriptor)?)?, name)))
     })
 }
 
@@ -1294,7 +1682,15 @@ pub extern "C" fn nmb_argument_encoder_set_texture(
     index: u32,
 ) -> bool {
     guard(false, || {
-        let word = if texture.is_null() { 0 } else { get(texture)?.texture.gpu_resource_id().to_bits() };
+        let word = if texture.is_null() {
+            0
+        } else {
+            let texture = get(texture)?;
+            // A ring texture (texture.rs) written into an argument buffer is in use: its image is made again here where
+            // it was let go, for a client that binds it through the buffer alone, with no useResource to say so.
+            texture.rt()?;
+            texture.resource_id()
+        };
         write_word(encoder, index, word)
     })
 }
@@ -1344,6 +1740,63 @@ pub extern "C" fn nmb_argument_encoder_constant_data(encoder: *const NmbArgument
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // lib1/lib2: a kept library is given again for its length and key only. A library made once is kept within
+    // LIBRARY_ONCE_BYTES, the least recently given of those first out; one made again (its key seen) may take the
+    // cache to LIBRARY_CACHE_BYTES, and a library given is not let go for one made once
+    #[test]
+    fn the_library_cache_keeps_what_is_made_again() {
+        let air = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime_examples.air")).expect("the fixture");
+        let library = Library::from_air(&air).expect("the fixture parses");
+        let mut c = LibraryCache { kept: Vec::new(), ghosts: Vec::new(), bytes: 0, clock: 0 };
+        let q = LIBRARY_ONCE_BYTES / 4;
+        for k in 1..=4u8 {
+            assert!(c.keep(q, [k; 32], library.clone()), "made once, within the once bound");
+        }
+        assert!(!c.keep(q, [1; 32], library.clone()), "kept once");
+        assert!(c.find(q, &[9; 32]).is_none() && c.find(q - 2, &[1; 32]).is_none(), "another key or length: none");
+        assert!(c.keep(q, [5; 32], library.clone()));
+        assert_eq!(c.bytes, LIBRARY_ONCE_BYTES);
+        assert!(c.find(q, &[1; 32]).is_none(), "the oldest made once let go for room");
+        assert!(c.keep(q, [1; 32], library.clone()), "made again: kept past the once bound");
+        assert_eq!(c.bytes, LIBRARY_ONCE_BYTES + q);
+        assert!(c.find(q, &[2; 32]).is_some(), "given: no longer let go for a library made once");
+        let big = LIBRARY_ONCE_BYTES / 4 + 2;
+        assert!(!c.keep(big, [7; 32], library.clone()), "over a quarter of the once bound: not kept the first time");
+        assert!(c.keep(big, [7; 32], library.clone()), "made again: kept");
+        for k in 10..=13u8 {
+            assert!(!c.keep(q, [k; 32], library.clone()), "made once, no room left within the once bound");
+        }
+        // the ones made once went for room (and the new ones found none); the given and the made-again stay
+        assert!(c.find(q, &[1; 32]).is_some() && c.find(q, &[2; 32]).is_some() && c.find(big, &[7; 32]).is_some());
+        assert!(c.find(q, &[3; 32]).is_none() && c.find(q, &[4; 32]).is_none());
+        assert!(c.bytes <= LIBRARY_CACHE_BYTES);
+        // never past the whole bound
+        for k in 20..=60u8 {
+            let _ = c.keep(q, [k; 32], library.clone());
+            let _ = c.keep(q, [k; 32], library.clone());
+        }
+        assert!(c.bytes <= LIBRARY_CACHE_BYTES && c.ghosts.len() <= LIBRARY_GHOSTS);
+        let given = c.find(q, &[60; 32]).expect("the latest made again is kept");
+        assert_eq!(given.bytes().len(), library.bytes().len());
+    }
+
+    // lib2: a library file mapped only at its size and with the start the caller saw
+    #[test]
+    fn a_library_file_is_mapped_at_its_size_and_start() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/runtime_examples.air");
+        let bytes = std::fs::read(path).expect("the fixture");
+        let c = std::ffi::CString::new(path).expect("a path");
+        use metal2vulkan::library::LibraryStorage;
+        let mapped = map_library_file(&c, bytes.len(), &bytes[..64]).expect("mapped");
+        assert_eq!(mapped.bytes(), &bytes[..]);
+        assert!(map_library_file(&c, bytes.len() + 1, &bytes[..64]).is_none(), "another size");
+        assert!(map_library_file(&c, bytes.len(), b"MTLB").is_none(), "another start");
+        let none = std::ffi::CString::new("/nonexistent/library.metallib").expect("a path");
+        assert!(map_library_file(&none, bytes.len(), &bytes[..4]).is_none());
+        // bare AIR is no plain metallib: left to the copy
+        assert!(Library::parse_trusted_shared(Arc::new(mapped)).is_none());
+    }
 
     #[test]
     fn nil_stencil_descriptor_maps_to_disabled_default() {

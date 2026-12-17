@@ -12,6 +12,10 @@ name: metal-plugin
 on:
   workflow_call:
     inputs:
+      reims_only:
+        description: Build only the native iKernel guest bundle for the runtime job
+        type: boolean
+        default: false
       target:
         description: 'The guest to build for: "<product> <build>" (userland/metal/hooks/<product>-<build>.json)'
         required: false
@@ -26,7 +30,63 @@ on:
 permissions:
   contents: read
 jobs:
+  reims:
+    if: inputs.reims_only
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and verify the signed arm64e Reims guest with Xcode
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo +stable build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          tools/oneios-tool/target/release/oneios-tool build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd
+          (
+            cd out/ikernel/guest
+            audio=Library/Audio/Plug-Ins/HAL/iDroidAudio.driver
+            shasum -a 256 "$audio/iDroidAudio" "$audio/Info.plist" System/Library/MediaCapture/ISP.mediacapture \
+              usr/libexec/idroid-dns usr/libexec/ikernel-gpsd > guest.sha256
+          )
+          cd out/ikernel/guest/System/Library/Extensions
+          bundle=reims-graphics.bundle
+          test "$(plutil -extract CFBundleExecutable raw -o - "$bundle/Info.plist")" = reims-graphics
+          test -f "$bundle/wire-version-3"
+          xcrun lipo "$bundle/reims-graphics" -verify_arch arm64e
+          # The guest signer seals the Mach-O only. Inside the bundle codesign also
+          # looks for a macOS resource envelope. Verify identical bytes in isolation.
+          standalone=$(mktemp "$RUNNER_TEMP/reims-graphics.XXXXXX")
+          trap 'rm -f "$standalone"' EXIT
+          cp -p "$bundle/reims-graphics" "$standalone"
+          codesign --verify "$standalone"
+          shasum -a 256 "$bundle/reims-graphics" "$bundle/Info.plist" "$bundle/wire-version-3" > reims.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ikernel-reims
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/reims-graphics
+            out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/Info.plist
+            out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/wire-version-3
+            out/ikernel/guest/System/Library/Extensions/reims.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ikernel-guest
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            out/ikernel/guest/guest.sha256
+            out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio
+            out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist
+            out/ikernel/guest/System/Library/MediaCapture/ISP.mediacapture
+            out/ikernel/guest/usr/libexec/idroid-dns
+            out/ikernel/guest/usr/libexec/ikernel-gpsd
+
   build:
+    if: ${{ !inputs.reims_only }}
     # xcode-27 is the image that carries the toolchain and SDK this plug-in is built for (iOS 27, arm64e); the
     # generic macos-15 label only has Xcode 26 and its queue was starved ("The job was not acquired by Runner of
     # type hosted even after multiple attempts"), so two runs in a row built nothing at all.

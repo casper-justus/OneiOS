@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 11:00:00 +0530
+Subject: [PATCH] Follow Metal runtime surface constructor, staging regions and 64-bit allocation IDs
+
+---
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 5f5622d..155fc0f 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -560,7 +560,7 @@ impl RtBuffer {
+     /// own (`super::export`), for a lost device's walk (`super::fault`), which names it where rt's
+     /// fault line names the block (`export block N`). `None` for any other, whose range
+     /// [`fault_address`](Self::fault_address) states.
+-    pub(super) fn exported_block(&self) -> Option<(u32, u64)> {
++    pub(super) fn exported_block(&self) -> Option<(u64, u64)> {
+         let made = self.rt.get()?;
+         let exported = self.exported.get().is_some();
+         exported.then(|| (made.block().get(), made.offset()))
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs b/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
+index b13cede..5e98092 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/diag.rs
+@@ -237,7 +237,7 @@ enum Image {
+     /// buffer: by the buffer's block and its first byte's offset in the block, which name the
+     /// bytes its address would without asking rt for one (`gpuAddress`, which hands out an
+     /// address of the block, an exported one's among them).
+-    Buffer { block: u32, offset: u64 },
++    Buffer { block: u64, offset: u64 },
+ }
+
+ /// What a texture is, kept as it is made (the module's docs).
+@@ -2683,7 +2683,7 @@ pub fn write() {
+             ("texture-block", m.texture_block_allocations),
+             ("ring-block", m.ring_block_allocations),
+             ("staging-region", m.staging_region_allocations),
+-            ("staging-buffer", m.staging_buffer_allocations),
++            ("staging-region", m.staging_region_allocations),
+             ("zero-source", m.zero_source_allocations),
+             ("shared-take", m.shared_take_allocations),
+             ("private-take", m.private_take_allocations),
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs b/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
+index c1cf807..57e66d2 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/fault.rs
+@@ -241,7 +241,7 @@ pub struct LiveObject {
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct ExportedObject {
+     /// The exported block's number (rt's `BlockId::get`).
+-    pub block: u32,
++    pub block: u64,
+     /// Its context.
+     pub context: u32,
+     /// The guest's object id.
+@@ -485,7 +485,7 @@ fn exported_text(object: &ExportedObject) -> String {
+
+ /// The numbers of the exported blocks among `ranges`, ranges of rt's placement of an address
+ /// (`FaultPlace`'s holders, then the nearest below and above), each once, in their order.
+-fn export_blocks<'a>(ranges: impl IntoIterator<Item = &'a rt::FaultRange>) -> Vec<u32> {
++fn export_blocks<'a>(ranges: impl IntoIterator<Item = &'a rt::FaultRange>) -> Vec<u64> {
+     let mut blocks = Vec::new();
+     for range in ranges {
+         if let rt::RangeKind::Export(block) = range.kind
+@@ -499,7 +499,7 @@ fn export_blocks<'a>(ranges: impl IntoIterator<Item = &'a rt::FaultRange>) -> Ve
+
+ /// What rt's placement's line adds of the exported blocks `blocks` it names: for each, the live
+ /// objects of the tables that lie in it, of `exported`, or that none does.
+-fn exports_text(blocks: &[u32], exported: &[ExportedObject]) -> String {
++fn exports_text(blocks: &[u64], exported: &[ExportedObject]) -> String {
+     let mut text = String::new();
+     for &block in blocks {
+         let held = (exported.iter())
+@@ -1983,7 +1983,7 @@ pub fn heap_parts(context: u32, id: u64, gone: bool, heap: &RtObj<RtHeap>) -> Pa
+ /// length, storage mode and thread (`super::overlap::pool_made`), and forgets each, which rt tells
+ /// it of before it frees it.
+ #[derive(Default)]
+-pub struct Allocations(Mutex<BTreeMap<u32, (rt::MemoryClass, u64, u64)>>);
++pub struct Allocations(Mutex<BTreeMap<u64, (rt::MemoryClass, u64, u64)>>);
+
+ impl rt::BlockMappings for Allocations {
+     fn map(&self, allocation: &rt::AllocationInfo) -> bool {
+@@ -2290,7 +2290,7 @@ mod tests {
+         }
+     }
+
+-    fn exported(block: u32, kind: ObjectKind, id: u64, offset: u64, len: u64) -> ExportedObject {
++    fn exported(block: u64, kind: ObjectKind, id: u64, offset: u64, len: u64) -> ExportedObject {
+         ExportedObject {
+             block,
+             context: 3,
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/surface.rs b/crates/reims-vgpu-vulkan/src/rt_platform/surface.rs
+index 7f97ae7..304b53f 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/surface.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/surface.rs
+@@ -201,12 +201,9 @@ fn surface_memory(
+             rows_below: plane.rows_below,
+         });
+     }
+-    let spec = rt::SurfaceSpec {
+-        handle: rt_handle(desc.handle),
+-        pitch_multiple: desc.pitch_multiple,
+-        start_multiple: desc.start_multiple,
+-        planes: &specs,
+-    };
++    let mut spec = rt::SurfaceSpec::new(rt_handle(desc.handle), &specs);
++    spec.pitch_multiple = desc.pitch_multiple;
++    spec.start_multiple = desc.start_multiple;
+     let (surface, export) = match device.rt().new_exported_surface(&spec) {
+         Ok(made) => made,
+         Err(error) => {
+diff --git a/crates/reims-vgpu/src/pool.rs b/crates/reims-vgpu/src/pool.rs
+index 5f7f427..18b86c8 100644
+--- a/crates/reims-vgpu/src/pool.rs
++++ b/crates/reims-vgpu/src/pool.rs
+@@ -264,7 +264,7 @@ pub enum MemoryClass {
+
+ /// A block's number, never reused while its source lives (metal2vulkan-runtime's `BlockId`).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+-pub struct BlockId(pub u32);
++pub struct BlockId(pub u64);
+
+ impl BlockId {
+     /// The number.
+@@ -272,7 +272,7 @@ impl BlockId {
+         dead_code,
+         reason = "metal2vulkan-runtime's shape, kept whole so only the source changes when it lands"
+     )]
+-    pub fn get(self) -> u32 {
++    pub fn get(self) -> u64 {
+         self.0
+     }
+ }
+diff --git a/crates/reims-vgpu/src/pool/host_blocks.rs b/crates/reims-vgpu/src/pool/host_blocks.rs
+index d001e3b..978cf5b 100644
+--- a/crates/reims-vgpu/src/pool/host_blocks.rs
++++ b/crates/reims-vgpu/src/pool/host_blocks.rs
+@@ -81,7 +81,7 @@ struct Blocks {
+     /// The pooled blocks given back, oldest first.
+     ready: VecDeque<Block>,
+     /// The id the next new block takes.
+-    next: u32,
++    next: u64,
+ }
+
+ /// Blocks of the process's own memory ([module doc](self)).
+diff --git a/crates/reims-vgpu/src/pool/host_memory_blocks.rs b/crates/reims-vgpu/src/pool/host_memory_blocks.rs
+index 3ebca4f..43750be 100644
+--- a/crates/reims-vgpu/src/pool/host_memory_blocks.rs
++++ b/crates/reims-vgpu/src/pool/host_memory_blocks.rs
+@@ -175,7 +175,7 @@ mod tests {
+
+     /// A set of known blocks the test reads: each block's address and length, by its number.
+     #[derive(Default, Clone)]
+-    struct Known(Arc<Mutex<HashMap<u32, (u64, u64)>>>);
++    struct Known(Arc<Mutex<HashMap<u64, (u64, u64)>>>);
+
+     impl Knowing for Known {
+         fn know(&self, block: rt::Block) {
+diff --git a/crates/reims-vgpu/src/pool/private_blocks.rs b/crates/reims-vgpu/src/pool/private_blocks.rs
+index 80cc044..8580fc6 100644
+--- a/crates/reims-vgpu/src/pool/private_blocks.rs
++++ b/crates/reims-vgpu/src/pool/private_blocks.rs
+@@ -995,7 +995,7 @@ mod tests {
+                 return Err(BlockError::OutOfMemory);
+             }
+             let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+-            let id = BlockId(n);
++            let id = BlockId(u64::from(n));
+             self.out.lock().push(id);
+             Ok(BlockInfo {
+                 id,
+diff --git a/crates/reims-vgpu/src/pool/rt_blocks.rs b/crates/reims-vgpu/src/pool/rt_blocks.rs
+index 5b2c4de..906d330 100644
+--- a/crates/reims-vgpu/src/pool/rt_blocks.rs
++++ b/crates/reims-vgpu/src/pool/rt_blocks.rs
+@@ -267,7 +267,7 @@ mod tests {
+
+     /// A set of known blocks the test reads: each block's address and length, by its number.
+     #[derive(Default, Clone)]
+-    struct Known(Arc<Mutex<HashMap<u32, (u64, u64)>>>);
++    struct Known(Arc<Mutex<HashMap<u64, (u64, u64)>>>);
+
+     impl Knowing for Known {
+         fn know(&self, block: rt::Block) {
+@@ -312,7 +312,7 @@ mod tests {
+         assert!(!is_known(&shared) && is_known(&private));
+         assert_eq!(blocks.release_block(shared.id), Err(BlockError::NotHeld));
+         assert_eq!(
+-            blocks.release_block(BlockId(u32::MAX)),
++            blocks.release_block(BlockId(u64::MAX)),
+             Err(BlockError::NotHeld)
+         );
+         assert_eq!(blocks.release_block(private.id), Ok(()));

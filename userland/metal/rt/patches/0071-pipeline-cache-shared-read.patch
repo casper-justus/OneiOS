@@ -1,0 +1,250 @@
+# OneiOS rt patch 0071: eliminate `Caches::creations` exclusive write-lock stalls during
+# `vkGetPipelineCacheData` on non-Windows targets (iOS/Turnip/Linux/macOS).
+#
+# As `cache.rs` documents, Vulkan internally synchronizes `VkPipelineCache` so `vkGetPipelineCacheData`
+# can run concurrently with `vkCreateGraphicsPipelines` / `vkCreateComputePipelines`. The exclusive
+# `try_write()` on `Caches::creations` exists solely to work around a Windows Intel UHD 630 driver
+# (101.2145) fault, and on non-Windows it stalls pipeline creation whenever the reaper snapshots a
+# large (up to 128 MiB) pipeline cache.
+#
+# Changes:
+# - `Caches::alone()` acquires `self.creations.read()` (shared lock) on `#[cfg(not(target_os = "windows"))]`
+#   and preserves `self.creations.try_write()` (exclusive lock) on `#[cfg(target_os = "windows")]`.
+# - Pipeline cache replacement (`pipelines.current` swap and retired cache destruction in `reap`) remains
+#   fully synchronized via `Mutex<Pipelines>` and `Arc<PipelineCache>` reference counting.
+# - Gates Windows-only exclusive-lock test assertions (`every_device_reads_its_pipeline_cache_only_while_no_creation_runs`
+#   and exclusive-overlap tracking) with `#[cfg(target_os = "windows")]`.
+# - Adds `cache::pipeline_checkpoint_tests::non_windows_reaper_look_shares_creations_lock_without_stalling`
+#   verifying that on non-Windows a creation never stalls during `vkGetPipelineCacheData` and a look never
+#   skips while a creation holds `Caches::creations`.
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -25,15 +25,16 @@
+ //! saves it without relying on device drop at guest shutdown. No growth means no checkpoint.
+ //! Device drop still writes a final changed blob. File I/O runs outside the creation lock.
+ //!
+-//! **Reads exclude creations.** Every creation holds a lock shared ([`Caches::creations`]) from
+-//! before it takes a cache until it ends, and the reaper's look holds it exclusive around its
+-//! reads of the cache's size and data, taken by a try: where a creation began after
+-//! creation was quiet, the look is skipped and counted (`Metrics::pipeline_cache_looks_skipped`),
+-//! and the reaper looks again once creation is quiet again. So the reaper never waits for a
+-//! creation, and a creation that begins during a look waits for that look alone, its wait counted
+-//! (`Metrics::pipeline_cache_lock_wait_nanos`). Vulkan lets a thread read an internally
+-//! synchronized cache's data while another creates through it, but Intel's Windows driver
+-//! (101.2145) for the UHD Graphics 630 has faulted inside `vkGetPipelineCacheData` so.
++//! **Reads exclude creations on Windows.** Every creation holds a lock shared
++//! ([`Caches::creations`]) from before it takes a cache until it ends. Vulkan lets a thread read
++//! an internally synchronized cache's data while another creates through it, so on non-Windows
++//! targets the reaper's look takes [`Caches::creations`] shared and never stalls pipeline
++//! creation. On Windows, Intel's driver (101.2145) for the UHD Graphics 630 has faulted inside
++//! `vkGetPipelineCacheData` during concurrent creation, so the reaper's look takes
++//! [`Caches::creations`] exclusive by a try: where a creation began after creation was quiet, the
++//! look is skipped and counted (`Metrics::pipeline_cache_looks_skipped`), and the reaper looks
++//! again once creation is quiet again; a creation that begins during a look waits for that look
++//! alone, its wait counted (`Metrics::pipeline_cache_lock_wait_nanos`).
+ //!
+ //! The cache holds at most [`PIPELINE_CACHE_BOUND`]: a cache past it when the reaper looks is
+ //! replaced by a fresh, empty one that creations take from then on, and destroyed once no creation
+@@ -132,9 +133,10 @@
+ use std::io::{self, ErrorKind, Read, Write};
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
++#[cfg(target_os = "windows")]
++use std::sync::RwLockWriteGuard;
+ use std::sync::{
+-    Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+-    TryLockError,
++    Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, TryLockError,
+ };
+ use std::time::{Duration, SystemTime};
+ 
+@@ -1057,6 +1059,7 @@
+     }
+ 
+     /// Makes the reaper wait at the point when it next comes to it, until [`Hold::release`].
++    #[cfg(target_os = "windows")]
+     pub(crate) fn hold(&self) {
+         self.held.store(true, std::sync::atomic::Ordering::Release);
+     }
+@@ -1349,7 +1352,7 @@
+     }
+ 
+     /// Creations that have not ended, those waiting for [`Caches::creations`] among them.
+-    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    #[cfg(all(test, target_os = "windows", any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fn creating(&self) -> usize {
+         self.creating.load(SeqCst)
+     }
+@@ -1371,7 +1374,7 @@
+ 
+     /// A look's start or end holding [`Caches::creations`] exclusive (`alone` at its start): an
+     /// overlap where a creation holds it.
+-    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    #[cfg(all(test, target_os = "windows", any(m2v_gpu, m2v_cpu_icd)))]
+     fn held_alone(&self, alone: bool) {
+         if alone {
+             self.alone.store(true, SeqCst);
+@@ -1679,8 +1682,10 @@
+         }
+     }
+ 
+-    /// [`Caches::creations`] held exclusive, for a look, where no creation holds it: taken by a
+-    /// try, so the reaper never waits for a creation.
++    /// [`Caches::creations`] held for a look: exclusive by a try on Windows (where Intel's UHD 630
++    /// driver faults on concurrent `vkGetPipelineCacheData`), and shared on non-Windows so
++    /// pipeline creation never blocks on a pipeline cache snapshot.
++    #[cfg(target_os = "windows")]
+     fn alone(&self) -> Option<RwLockWriteGuard<'_, ()>> {
+         match self.creations.try_write() {
+             Ok(alone) => Some(alone),
+@@ -1689,6 +1694,20 @@
+         }
+     }
+ 
++    /// [`Caches::creations`] held shared for a look on non-Windows: Vulkan's `VkPipelineCache` is
++    /// internally synchronized, so `vkGetPipelineCacheData` may run concurrently with
++    /// `vkCreate*Pipelines` without stalling creations. Cache replacement (`pipelines.current`
++    /// swap and retired-cache reaping) is synchronized independently by `self.pipelines` and
++    /// `Arc<PipelineCache>` reference counts.
++    #[cfg(not(target_os = "windows"))]
++    fn alone(&self) -> Option<RwLockReadGuard<'_, ()>> {
++        Some(
++            self.creations
++                .read()
++                .unwrap_or_else(PoisonError::into_inner),
++        )
++    }
++
+     /// On the reaper, creation quiet: where no creation began since, holds [`Caches::creations`]
+     /// exclusive while it reads the cache's size, and past the bound starts a fresh cache, else
+     /// reads its data where growth meets the immediate or delayed checkpoint rule; then lets
+@@ -1711,11 +1730,12 @@
+         // Consume the timer even if the cache is gone, oversized, read-only, or the driver
+         // refuses the read. Only newly observed small growth can rearm it below.
+         let scheduled = self.pipeline_checkpoint_at.swap(0, Relaxed);
+-        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++        #[cfg(all(test, target_os = "windows", any(m2v_gpu, m2v_cpu_icd)))]
+         self.held_alone(true);
+-        // SAFETY: the caller's contract; no creation runs while `alone` is held.
++        // SAFETY: the caller's contract; exclusive on Windows, internally synchronized by Vulkan
++        // on non-Windows.
+         let write = unsafe { self.look_alone(device, counters, scheduled) };
+-        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++        #[cfg(all(test, target_os = "windows", any(m2v_gpu, m2v_cpu_icd)))]
+         self.held_alone(false);
+         drop(alone);
+         if let Some((path, data, size)) = write {
+--- a/crates/metal2vulkan-runtime/src/tests/pipeline_checkpoint.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pipeline_checkpoint.rs
+@@ -131,3 +131,101 @@
+         Some(Duration::from_nanos(QUIET_NANOS - 1))
+     );
+ }
++
++#[cfg(not(target_os = "windows"))]
++#[test]
++fn non_windows_reaper_look_shares_creations_lock_without_stalling() {
++    use ash::vk::Handle;
++    use std::ffi::c_void;
++    use std::sync::atomic::Ordering::{Acquire, Release};
++
++    const SIZE: usize = 1024;
++    const DATA: [u8; SIZE] = [0x5a; SIZE];
++
++    static IN_DATA_READ: AtomicBool = AtomicBool::new(false);
++    static RELEASE_DATA_READ: AtomicBool = AtomicBool::new(false);
++
++    unsafe extern "system" fn blocking_get_cache_data(
++        _: vk::Device,
++        _: vk::PipelineCache,
++        size: *mut usize,
++        data: *mut c_void,
++    ) -> vk::Result {
++        if !data.is_null() {
++            IN_DATA_READ.store(true, Release);
++            while !RELEASE_DATA_READ.load(Acquire) {
++                std::thread::yield_now();
++            }
++            // SAFETY: this is the size of the caller's output buffer, per the Vulkan ABI.
++            if unsafe { *size } < SIZE {
++                return vk::Result::INCOMPLETE;
++            }
++            // SAFETY: we checked that the buffer can hold SIZE bytes; DATA is separate.
++            unsafe { std::ptr::copy_nonoverlapping(DATA.as_ptr(), data.cast::<u8>(), SIZE) };
++        }
++        // SAFETY: Vulkan provides a writable size pointer even in the size-only query.
++        unsafe { *size = SIZE };
++        vk::Result::SUCCESS
++    }
++
++    IN_DATA_READ.store(false, Release);
++    RELEASE_DATA_READ.store(false, Release);
++
++    // SAFETY: the only call made through this device is the named test getter.
++    let device = unsafe {
++        ash::Device::load_with(
++            |name| match name.to_bytes() {
++                b"vkGetPipelineCacheData" => blocking_get_cache_data as *const c_void,
++                _ => std::ptr::null(),
++            },
++            vk::Device::from_raw(1),
++        )
++    };
++    let counters = Counters::new();
++    let dir = std::env::temp_dir().join(format!(
++        "m2v-shared-look-{}-{}",
++        std::process::id(),
++        host_time()
++    ));
++    let caches = Caches::new(Some(&dir), DEFAULT_CAP, &counters);
++    let path = dir.join("pipelines-shared-test");
++    caches.blob.set(path.clone()).unwrap();
++    {
++        let mut pipelines = lock(&caches.pipelines);
++        pipelines.written = 64;
++        pipelines.current = Some(Arc::new(PipelineCache(vk::PipelineCache::from_raw(2))));
++    }
++
++    // 1. While `Caches::look` is inside `vkGetPipelineCacheData`, a concurrent creation acquires
++    // `Caches::creations` shared immediately without stalling.
++    std::thread::scope(|scope| {
++        let look_thread = scope.spawn(|| {
++            // SAFETY: fake device and cache owned by this test.
++            unsafe { caches.look(&device, &counters) };
++        });
++        while !IN_DATA_READ.load(Acquire) {
++            std::thread::yield_now();
++        }
++        let shared = caches.share(&counters);
++        assert_eq!(counters.metrics().pipeline_cache_lock_waits, 0);
++        assert_eq!(counters.metrics().pipeline_cache_lock_wait_nanos, 0);
++        drop(shared);
++        RELEASE_DATA_READ.store(true, Release);
++        look_thread.join().unwrap();
++    });
++    assert_eq!(unframe(&fs::read(&path).unwrap()), Some(DATA.as_slice()));
++
++    // 2. While a creation holds `Caches::creations` shared, `Caches::look` still proceeds without
++    // skipping.
++    lock(&caches.pipelines).written = 64;
++    let shared = caches.share(&counters);
++    // SAFETY: fake device and cache owned by this test.
++    unsafe { caches.look(&device, &counters) };
++    drop(shared);
++    assert_eq!(counters.metrics().pipeline_cache_looks_skipped, 0);
++    assert_eq!(lock(&caches.pipelines).written, SIZE as u64);
++
++    caches.join_removal();
++    drop(caches);
++    fs::remove_dir_all(dir).unwrap();
++}
+--- a/crates/metal2vulkan-runtime/src/tests/translate.rs
++++ b/crates/metal2vulkan-runtime/src/tests/translate.rs
+@@ -3283,6 +3283,7 @@
+     /// quiet again. A creation that begins while a look holds the lock waits for that look, and
+     /// its wait is counted (`Metrics::pipeline_cache_lock_wait_max_nanos`). No creation holds the
+     /// lock while a look does.
++    #[cfg(target_os = "windows")]
+     #[test]
+     fn every_device_reads_its_pipeline_cache_only_while_no_creation_runs() {
+         /// How long the look holds the lock while a creation waits.

@@ -28,7 +28,8 @@ while read -r tag sha extra || [[ -n ${tag:-} ]]; do
 done < kernel/release-kernel.txt
 [[ ${#kernel_dirs[@]} -ge 2 ]] || { echo "expected pins for both supported iOS builds" >&2; exit 1; }
 
-# Carry forward already-built guest binaries, not the previous host runtime.
+# Carry forward hosted guest binaries. Exclude the seed's native Reims bundle and
+# record because PACKAGE_EXTRA_DIR is copied over the current build's stage.
 # Document the seed per release; updating guest binaries requires refreshing this pin.
 read -r seed seed_sha seed_commit extra < .github/release-guest-pin.txt
 [[ $seed =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $seed_sha =~ ^[0-9a-f]{64}$ &&
@@ -46,7 +47,8 @@ for kdir in "${kernel_dirs[@]}"; do
     { echo "Kernel $kdir is not in $seed; refresh the guest seed before packaging" >&2; exit 1; }
 done
 mkdir -p "$work/guest"
-tar --zstd -tf "$work/$asset" | grep -E '^(lib/guest/.+|kernel/([0-9A-Za-z._-]+/)?gpuaddon(\.cdhashes)?)$' > "$work/guest-members"
+tar --zstd -tf "$work/$asset" | grep -E '^(lib/guest/.+|kernel/([0-9A-Za-z._-]+/)?gpuaddon(\.cdhashes)?)$' |
+  grep -Ev '^lib/guest/reims-graphics\.(bundle(/|$)|build\.json$)' > "$work/guest-members"
 tar --zstd -xf "$work/$asset" -C "$work/guest" --no-recursion --verbatim-files-from -T "$work/guest-members"
 # Keep exact upstream build records/addons and attribute the original plugin sources.
 printf '\nBinaries above are carried forward from OneiOS %s, source commit %s.\n' "$seed" "$seed_commit" >> "$work/guest/lib/guest/NOTICE"

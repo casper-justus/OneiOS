@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 11 Dec 2026 19:56:06 -0500
+Subject: [PATCH] A Shared block whose host writes are announced copies its textures in only after one
+
+Adapted from tiann/iDroid 4bab87218827e9e350e56895a2470362c061c0e1
+gpu/patches/metal2vulkan/0024-A-Shared-block-whose-host-writes-are-announced-copie.patch
+---
+diff --git a/crates/metal2vulkan-runtime/src/error/basis.rs b/crates/metal2vulkan-runtime/src/error/basis.rs
+index 0a81ef797ab3747fb7dab52ef689f983da0790a0..2d6e7cf7d5d4740c961aee7d7886afbe8df71aba 100644
+--- a/crates/metal2vulkan-runtime/src/error/basis.rs
++++ b/crates/metal2vulkan-runtime/src/error/basis.rs
+@@ -19,6 +19,7 @@ impl Refusal {
+             Refusal::ManagedCopyExported { .. } => RefusalBasis::Ours,
+             Refusal::ZeroRangePastBlock { .. } => RefusalBasis::Ours,
+             Refusal::ZeroRangeShared { .. } => RefusalBasis::Ours,
++            Refusal::NotHostWritable { .. } => RefusalBasis::Ours,
+             Refusal::NotExported { .. } => RefusalBasis::Ours,
+             Refusal::SurfacePlanes { .. } => RefusalBasis::Ours,
+             Refusal::SurfaceModifiers { .. } => RefusalBasis::Ours,
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 8d22b67580877c78bab0e03f7359d7ce16ed3aab..293eb1e046e1c3551098098f0b9f3f0af2b585bf 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -727,6 +727,7 @@ pub(crate) struct Block {
+     /// over its buffers in images of their own take the Shared rules from then on
+     /// (`crate::over::PrivateOvers`).
+     pub(crate) unseen_writers: AtomicBool,
++    pub(crate) announced: AtomicBool,
+     /// Of an exported surface's buffer in place ([`crate::Surface::buffer`]): the surface's
+     /// memory, which its planes alias and which a part hands over whole
+     /// (`crate::handed::Aliases`). `None` for every other block.
+@@ -747,6 +748,7 @@ impl Block {
+         Block {
+             addressed: memory.exported().then(Arc::default),
+             unseen_writers: AtomicBool::new(false),
++            announced: AtomicBool::new(false),
+             memory,
+             core,
+             release: Mutex::new(None),
+@@ -758,6 +760,12 @@ impl Block {
+         }
+     }
+
++    /// A texture over this block needs its copy in only after a write the runtime
++    /// sees. The consumer can opt a mapped block in by announcing its host writes.
++    pub(crate) fn copies_on_events(&self) -> bool {
++        self.memory.host_unwritten() || self.announced.load(Ordering::Acquire)
++    }
++
+     /// A public call handed out a device address of the block's memory, where a shader may write
+     /// through it outside every bound slot: an exported block is marked, and counted at the first
+     /// (`Metrics::exported_blocks_addressed`).
+@@ -780,6 +788,7 @@ impl Block {
+             _chunks: Vec::new(),
+             addressed: None,
+             unseen_writers: AtomicBool::new(false),
++            announced: AtomicBool::new(false),
+             aliases: None,
+             #[cfg(unix)]
+             dma_buf: None,
+@@ -805,6 +814,7 @@ impl Block {
+             _chunks: Vec::new(),
+             addressed: None,
+             unseen_writers: AtomicBool::new(false),
++            announced: AtomicBool::new(false),
+             aliases: None,
+             #[cfg(unix)]
+             dma_buf: None,
+@@ -4177,6 +4187,7 @@ pub(crate) fn sparse_block(
+         _chunks: chunks,
+         addressed: None,
+         unseen_writers: AtomicBool::new(false),
++        announced: AtomicBool::new(false),
+         aliases: None,
+         #[cfg(unix)]
+         dma_buf: None,

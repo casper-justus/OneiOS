@@ -240,14 +240,17 @@ pub struct Boot {
 pub fn boots(log: &Log) -> Vec<Boot> {
     let mut starts = vec![0usize];
     let mut banner = false;
+    let mut launch = false;
     for (i, r) in log.recs.iter().enumerate() {
-        let start_line = matches!(r.src, Src::Host(_))
-            && (r.text.starts_with("xnuhost: session ABI") || r.text.starts_with("the guest asked for a restart"));
+        let start_line = matches!(r.src, Src::Host(_)) && is_launch(&r.text);
+        let restart = matches!(r.src, Src::Host(_)) && r.text.starts_with("the guest asked for a restart");
         let is_banner = r.src == Src::Guest && r.text.starts_with("Darwin Kernel Version");
-        if (start_line || is_banner) && banner {
+        if (start_line && launch) || ((start_line || restart || is_banner) && banner) {
             starts.push(i);
             banner = false;
+            launch = false;
         }
+        launch |= start_line;
         if is_banner {
             banner = true;
         }
@@ -267,6 +270,10 @@ pub fn boots(log: &Log) -> Vec<Boot> {
         });
     }
     out
+}
+
+pub(crate) fn is_launch(line: &str) -> bool {
+    line.starts_with("xnuhost: session ABI ") || line.starts_with("oneios-gunyah: session ABI ")
 }
 
 /// A cursor over a record's text that reads the number after a label and moves on: fields that a cut record or

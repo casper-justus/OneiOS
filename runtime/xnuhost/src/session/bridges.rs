@@ -802,6 +802,11 @@ fn native_cellular_host(host: &str, facts: &HostFacts) -> bool {
                 && facts.device == "m1q"
                 && facts.soc_model.eq_ignore_ascii_case("SM8850")
         }
+        "galaxy-s26-ultra" => {
+            facts.model.eq_ignore_ascii_case("SM-S948B")
+                && facts.device == "m3q"
+                && facts.soc_model.eq_ignore_ascii_case("SM8850")
+        }
         _ => false,
     }
 }
@@ -818,7 +823,7 @@ pub(super) fn native_cellular_host_status(config: &Config) -> Result<(), &'stati
         .as_ref()
         .is_some_and(|host| hw::host_read("", "").is_ok_and(|facts| native_cellular_host(host.0.name, &facts)));
     if !supported_host {
-        return Err("requires a matched SM-S928B, S25 Ultra, or S26 (SM-S942)");
+        return Err("requires a matched SM-S928B, S25 Ultra, S26 (SM-S942), or S26 Ultra (SM-S948B)");
     }
     let android_17 = std::process::Command::new("getprop")
         .arg("ro.build.version.release")
@@ -1033,7 +1038,7 @@ impl Bridges {
         let native_args = if self.native_cellular_candidate {
             match native_cellular_args(&config.boot_args) {
                 Some(args) => Some(args),
-                None if config.native_cellular == Some(true) => return Err(BootFailed),
+                None if config.native_cellular_request() == Some(true) => return Err(BootFailed),
                 None => None,
             }
         } else {
@@ -1046,20 +1051,21 @@ impl Bridges {
                     Ok(cellular) => {
                         self.cellular = Some(cellular);
                         machine.native_cellular = true;
+                        machine.s26_baseband_node = config.s26_ultra_cellular_profile();
                         config.boot_args = args;
                         config.wifi_cell_if_no_wifi = Some(false);
                         logi!("cellular: native modem bridge enabled");
                     }
                     Err(e) => {
                         loge!("cellular: could not start modem worker: {e}");
-                        if config.native_cellular == Some(true) {
+                        if config.native_cellular_request() == Some(true) {
                             return Err(BootFailed);
                         }
                     }
                 }
                 slots.add(DeviceKind::Bridge);
                 true
-            } else if config.native_cellular == Some(true) {
+            } else if config.native_cellular_request() == Some(true) {
                 return Err(BootFailed);
             } else {
                 false
@@ -1554,6 +1560,19 @@ mod tests {
         facts.soc_model = "s5e9965".into();
         assert!(!native_cellular_host("galaxy-s26", &facts));
         assert!(!native_cellular_host("", &facts));
+        facts.model = "SM-S948B".into();
+        facts.device = "m3q".into();
+        facts.soc_model = "SM8850".into();
+        assert!(native_cellular_host("galaxy-s26-ultra", &facts));
+        assert!(!native_cellular_host("galaxy-s26", &facts));
+        facts.model = "SM-S948U".into();
+        assert!(!native_cellular_host("galaxy-s26-ultra", &facts));
+        facts.model = "SM-S948B".into();
+        facts.device = "m1q".into();
+        assert!(!native_cellular_host("galaxy-s26-ultra", &facts));
+        facts.device = "m3q".into();
+        facts.soc_model = "SM8750".into();
+        assert!(!native_cellular_host("galaxy-s26-ultra", &facts));
     }
 
     #[test]

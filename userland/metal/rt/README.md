@@ -9,7 +9,13 @@ builds `METAL_RUNTIME=rt` by default and refuses publishing legacy `624bab3` wit
 the old add-on (624bab3, standalone `userland/metal/build.sh` with `METAL_RUNTIME` unset) stays as the fallback
 (docs/switches.md, the add-on row).
 
-Pin of this port: `development` **89fb42079** (2026-11-27; bumped 2026-11-28 from `6462199fa`, +494 upstream commits: unattached trailing color attachments, lock-free arena block take, host-confirmed event values, Managed texture `synchronizeResource:`, float/half function-constant predicates, barrier-cause metrics, undefined-layout copy-in).
+Pin of this port: `development` **d8735b75** (2026-12-02). It includes upstream’s fixed
+uniform-array range sizing, high-word carry for biased buffer offsets, and its general render
+offset/push-delta fast path. Patch 0024 now carries only the word-bound shader variant integration
+and its regression assertion; the generic offset code comes from upstream. Patch 0038, based on
+[iDroid #374](https://github.com/tiann/iDroid/pull/374), preserves compressed texture sampling when
+a Metal descriptor also supplies a render-target hint; an actual color attachment still fails
+validation. This is a targeted upgrade, not a switch to iDroid’s newer runtime or GPU service.
 
 **Build entry point:** `oneios-tool build guest metal-rt source|check|test` and
 `oneios-tool build guest metal-rt ios --out OUT.a`. The full plug-in is `oneios-tool build guest metal`.

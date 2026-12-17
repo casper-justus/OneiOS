@@ -1,16 +1,21 @@
 # OneiOS
 
+[![Join the OneiOS Discord](https://img.shields.io/badge/Discord-Join%20community-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/wpWrNSDP7v)
+[![CI status on main](https://img.shields.io/github/actions/workflow/status/akshaynexus/OneiOS/release.yml?branch=main&event=push&label=CI&style=flat-square&logo=githubactions&logoColor=white)](https://github.com/akshaynexus/OneiOS/actions/workflows/release.yml?query=branch%3Amain+event%3Apush)
+[![Latest release](https://img.shields.io/github/v/release/akshaynexus/OneiOS?label=Release&style=flat-square&logo=github&color=007AFF)](https://github.com/akshaynexus/OneiOS/releases/latest)
+[![Total release downloads](https://img.shields.io/github/downloads/akshaynexus/OneiOS/total?label=Downloads&style=flat-square&color=0D9488)](https://github.com/akshaynexus/OneiOS/releases)
+[![GitHub stars](https://img.shields.io/github/stars/akshaynexus/OneiOS?label=Stars&style=flat-square&color=D97706)](https://github.com/akshaynexus/OneiOS/stargazers)
+[![Contributors](https://img.shields.io/github/contributors/akshaynexus/OneiOS?label=Contributors&style=flat-square&color=7957D5)](https://github.com/akshaynexus/OneiOS/graphs/contributors)
+
 Run **iOS 27** alongside One UI on a rooted **Samsung Galaxy S24 Ultra** (`SM-S928B`), OneiOS's primary test device. Other phones have different levels of support; check the [device list](#devices) for your exact model and iOS version. Nothing is flashed: the iOS image lives in a folder and Android's Linux kernel keeps running.
 The Galaxy A55 port is experimental; see the [A55 boot notes](docs/a55.md).
+The [experimental Galaxy profiles](docs/foldables.md) cover Z Fold5–7 (iPhone Duo, `iPhone19,4` / `24B91034`), Z Flip5 and Flip7, S23+ and S23 Ultra. These new profiles have not been booted.
 
-[![Latest Release](https://img.shields.io/github/v/release/akshaynexus/OneiOS?label=Download&style=flat-square&logo=github&color=brightgreen)](https://github.com/akshaynexus/OneiOS/releases/latest)
 ![Device](https://img.shields.io/badge/Primary-Galaxy%20S24%20Ultra%20%7C%20SM8650-555555?style=flat-square)
 ![iOS](https://img.shields.io/badge/iOS-27.2.1%20%2F%2027.0.1-007AFF?style=flat-square&logo=apple&logoColor=white)
 ![Runtime](https://img.shields.io/badge/Runtime-Rust%20%2B%20metal2vulkan--rt-DEA584?style=flat-square&logo=rust&logoColor=white)
 [![Tracker](https://img.shields.io/badge/Status-iOSOnAnd%20Tracker-2EA44F?style=flat-square)](https://hackios.appaiproxy.com/device/s24-ultra)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
-
-**Community:** [Official OneiOS Discord](https://discord.gg/wpWrNSDP7v)
 
 [What works](#what-works) · [Devices](#devices) · [Install and build](#install-and-build) · [Desktop GUI](#desktop-gui-optional) · [Known issues](#known-issues) · [Repository layout](#repository-layout) · [Credits](#credits) · [License](#license)
 
@@ -18,13 +23,18 @@ The Galaxy A55 port is experimental; see the [A55 boot notes](docs/a55.md).
 
 ## How it works
 
-Unlike Android guests in OneOS that run directly on the host Linux kernel, iOS userland requires Apple's XNU kernel. OneiOS runs a source-built **XNU 12377** as a userspace Linux process (`runtime/xnuhost`, written in Rust) on top of One UI's kernel:
+Unlike Android guests in OneOS that run directly on the host Linux kernel, iOS userland requires Darwin / XNU syscalls and Mach IPC. `runtime/xnuhost` (written in Rust) supports **two runtime engines** selectable via `engine=` in `xnuhost.conf`:
+
+1. **Hosted XNU (`engine=xnu`, default / stable):** Runs a source-built **XNU 12377** kernel as a userspace Linux process (`xnuhost`) with `virtio-mmio` devices. Slower due to full kernel emulation, but has the most mature hardware coverage across supported phones.
+2. **Native iKernel (`engine=ikernel`, Alpha — based on the iDroid runtime):** Runs iOS processes natively as Linux processes under `ikernel` (`runtime/ikernel`, with `runtime/ikernel-gpuhost` using Turnip / Vulkan + `reims-vgpu` + `metal2vulkan`) supervised and bridged by `xnuhost` and `onebridges`. Significantly faster with lower thermals and zero-copy KMS scanout; currently in Alpha / active development.
+
+Both engines share:
 
 - **Zero flashing:** The iOS image set stays in a directory alongside One UI; One UI's kernel and partitions remain untouched.
-- **Hardware bridges:** `xnuhost` exposes a `virtio-mmio` machine backed by `/dev/kgsl-3d0` (`drm2kgsl` + `metal2vulkan-rt` + Turnip), DRM/KMS 120 Hz takeover, evdev touch & S Pen, AAudio, Wi-Fi, Bluetooth, haptics, and HEVC hardware codecs.
+- **Hardware bridges (`onebridges` + Project Treble):** Shared host drivers for `/dev/kgsl-3d0` (Turnip + Metal acceleration), DRM/KMS 120 Hz VRR takeover, evdev touch & S Pen, AAudio, Wi-Fi, Bluetooth, Camera (`ICameraProvider` AIDL + NDK), GNSS (`IGnss` AIDL), Baseband (QRTR/QMUX), brightness/ALS, haptics, and HEVC hardware codecs.
 - **Safe return to One UI:** Hold **Volume Up + Volume Down** (with a `SIGKILL` backstop) to return in place to One UI. `xnuhost` never grabs side keys exclusively, never runs realtime threads, and never writes `/sys/power`.
 
-[Architecture](docs/architecture.md) · [Runtime switches & boot-args](docs/switches.md) · [GPU stack](docs/gpu.md) · [S24 Ultra Samsung-firmware facts (panel VRR, thermal ladder, camera inventory)](docs/s24u-firmware-mining.md) · [S Pen as Apple Pencil demo](https://www.reddit.com/r/hackios/comments/1y7j0oz/s_pen_emulated_as_apple_pencil_on_ios_27/)
+[Architecture](docs/architecture.md) · [Native iKernel runtime (Alpha)](docs/native-runtime.md) · [Runtime switches & boot-args](docs/switches.md) · [GPU stack](docs/gpu.md) · [S24 Ultra Samsung-firmware facts (panel VRR, thermal ladder, camera inventory)](docs/s24u-firmware-mining.md) · [S Pen as Apple Pencil demo](https://www.reddit.com/r/hackios/comments/1y7j0oz/s_pen_emulated_as_apple_pencil_on_ios_27/)
 
 ---
 
@@ -74,11 +84,15 @@ Check the **model number and chipset**, not just the phone name. A device profil
 | [Galaxy A56](docs/a56.md) (`SM-A566E`, Exynos 1580) | 16.5 | Experimental. Reached past the Lock Screen with touch on v0.1.24; stability is still limited. |
 | [Galaxy A55](docs/a55.md) (`SM-A556E`, Exynos 1480) | 16.5 | Experimental. A fork reached SpringBoard. The merged build defaults to 2D and still needs an on-device retest. |
 | [Galaxy A17](docs/a175f.md) (`SM-A175F`, MT6789) | 27.2.1 | Experimental. Lock Screen reached on the Mali-G57 (Panfrost over kbase) Metal path with return to One UI; frame pacing to the panel's 90 Hz is the open work ([docs/a175f.md](docs/a175f.md)). |
+| [Galaxy A35](docs/a35.md) (`SM-A356B`, Exynos 1380) | 16.5 | Experimental hosted-only 2D. A fork reached the lock screen; touch and return to One UI remain unverified. |
 | [Xiaomi Mi A3](docs/laurel-sprout.md) (`laurel_sprout`) | 27.0.1, 27.2.1 | Experimental standalone Treble port. First frames on both versions; Metal acceleration verified on 27.2.1. Lock Screen and a responsive UI remain unverified. |
 | [Galaxy S26 Exynos](profiles/host-galaxy-s26-exynos-s5e9965.toml) (`m1s`, Exynos 2600) | 27 target | Profile only. Defaults to 2D; no hardware boot confirmed. |
-| [Galaxy S23](docs/s23.md) (`SM-S911B`) | 27 target | Profile only. No hardware boot confirmed. This is the base S23, not the S23+ or Ultra. |
+| [Galaxy S23](docs/s23.md) (`SM-S911B`) | 27 target | Profile only (`SM-S911`, SM8550 / Adreno 740). No hardware boot confirmed; Metal acceleration via Turnip/KGSL targeted. |
+| Galaxy S23+ / S23 Ultra (`SM-S916*`, `SM-S918*`, SM8550) | 27 target | Experimental profile only (Adreno 740, `hw-backend-haptics=treble`). No hardware boot confirmed. |
 | [Galaxy S22+ (Snapdragon)](docs/s22.md) (`SM-S906*` / `g0q` / `SM8450`) | 27 target | Experimental hosted-only profile. No hardware boot confirmed; Exynos not covered. |
 | [Galaxy Z Flip6](docs/flip6.md) (`SM-F741B`) | 27 target | Profile only. Main screen targeted; no confirmed boot or cover-screen support. |
+| Galaxy Z Flip5 / Flip7 (`SM-F731*`, `SM-F766*`) | 27 target | Experimental profile only (main screen targeted; cover-screen / foldable iPhone Duo IPSW support planned). |
+| Galaxy Z Fold5 / Fold6 / Fold7 (`SM-F946*`, `SM-F956*`, `SM-F966*`) | 27 target | Experimental profile only (inner unfolded panel targeted; dual-display / future foldable iPhone Duo IPSW support planned). |
 
 <details>
 <summary>Detailed tracker results and port credits</summary>

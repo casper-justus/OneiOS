@@ -16,6 +16,7 @@ mod capture;
 mod cmds;
 mod plain;
 pub mod proto;
+mod telemetry_sessions;
 
 use capture::Capture;
 use oneios_common::job::{self, Limits, Reading, Snapshot, Stop, Verdict};

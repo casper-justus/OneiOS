@@ -142,6 +142,13 @@ pub static ALL: &[Spec] = &[
     Spec { name: "log-summary", heavy: false, pausable: false, steps: &[], run: log_summary },
     Spec { name: "log-bundle", heavy: false, pausable: false, steps: &[], run: log_bundle },
     Spec { name: "report-attest", heavy: false, pausable: false, steps: &[], run: report_attest },
+    Spec {
+        name: "telemetry-sessions",
+        heavy: false,
+        pausable: false,
+        steps: &[],
+        run: crate::telemetry_sessions::list,
+    },
     Spec { name: "cpu", heavy: false, pausable: false, steps: &[], run: cpu },
 ];
 
@@ -1461,41 +1468,72 @@ fn log_summary(rq: &Rq) -> Result<Done, Fail> {
 fn log_bundle(rq: &Rq) -> Result<Done, Fail> {
     use base64::Engine as _;
     use serde_json::Value;
+    use std::io::Read as _;
     let report = rq.req.opt_str("report")?;
     let include = rq.req.list("include")?;
     let redact = rq.req.opt_flag("redact")?.unwrap_or(true);
+    let include_metrics = rq.req.opt_flag("include_metrics")?.unwrap_or(true);
+    use oneios_log::bundle::History;
+    let history = match rq.req.opt_str("history_scope")?.as_deref() {
+        None => History::Legacy,
+        Some("latest") => History::Latest,
+        Some("all") => History::All,
+        _ => return Err(Fail::usage("log-bundle: history_scope must be latest or all".to_owned())),
+    };
+    if history != History::Legacy && !include.is_empty() {
+        return Err(Fail::usage("log-bundle: choose either history_scope or specific log IDs".to_owned()));
+    }
     let max_bytes = rq.req.opt_u64("max_bytes")?.unwrap_or(oneios_log::bundle::DEFAULT_MAX_BYTES);
     let ch_nonce = rq.req.opt_str("challenge_nonce")?;
     let ch_sig = rq.req.opt_str("challenge_sig")?;
     let ch_expires = rq.req.opt_str("challenge_expires")?;
     let ch_difficulty = rq.req.opt_u64("challenge_difficulty")?;
     rq.req.done()?;
-    let (inputs, missing) = oneios_log::bundle::stage_inputs(&rq.cx.stage, &include)
+    let challenge = match (ch_nonce, ch_sig, ch_expires, ch_difficulty) {
+        (Some(nonce), Some(sig), Some(expires_at), Some(diff)) => {
+            Some(oneios_log::attest::Challenge { nonce, sig, expires_at, difficulty: diff.min(24) as u8 })
+        }
+        (None, None, None, None) => None,
+        _ => return Err(Fail::usage("log-bundle: all four challenge fields are required".to_owned())),
+    };
+    let (inputs, missing) = oneios_log::bundle::stage_inputs_for_history(&rq.cx.stage, &include, history)
         .map_err(|e| Fail::usage(format!("log-bundle: {e:#}")))?;
     if inputs.is_empty() {
         return Err(Fail::refused("not-found", "no log of the stage is there (log-list names which are)".to_owned()));
     }
-    oneios_log::bundle::checked_total(&inputs, max_bytes).map_err(|why| Fail::refused("too-big", why))?;
+    if challenge.is_none() {
+        oneios_log::bundle::checked_total(&inputs, max_bytes).map_err(|why| Fail::refused("too-big", why))?;
+    }
     // The zip is assembled under the stage's work/ and removed after it is streamed (a cancel removes it too).
     let temp = job::temp(format!("{}/work/log-bundle-{}.zip", rq.cx.stage.trim_end_matches('/'), std::process::id()));
     std::fs::create_dir_all(Path::new(&temp.path()).parent().expect("under work/"))
         .map_err(|e| io(&temp.path().display().to_string(), e))?;
     let file = std::fs::File::create(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
     let options = oneios_log::bundle::Options { report: report.as_deref(), redact, max_bytes };
-    let bundle = oneios_log::bundle::build(&inputs, &options, &mut std::io::BufWriter::new(file))
-        .map_err(|e| Fail::failed(format!("{e:#}")))?;
-    let bytes = std::fs::read(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
-    drop(temp); // the zip is in memory now: the temp file goes
-    for (n, chunk) in bytes.chunks(48 << 10).enumerate() {
+    let mut writer = std::io::BufWriter::new(file);
+    let bundle =
+        oneios_log::bundle::build_selected(&inputs, &options, challenge.is_some(), include_metrics, &mut writer)
+            .map_err(|e| Fail::failed(format!("{e:#}")))?;
+    let metrics_json = report_metrics_json(bundle.telemetry.as_ref(), challenge.is_some())?;
+    writer.into_inner().map_err(|e| io(&temp.path().display().to_string(), e.into_error()))?;
+    let mut file = std::fs::File::open(temp.path()).map_err(|e| io(&temp.path().display().to_string(), e))?;
+    let mut buf = [0u8; 48 << 10];
+    let mut left = bundle.zip_bytes;
+    for n in 0u64.. {
+        if left == 0 {
+            break;
+        }
+        let size = left.min(buf.len() as u64) as usize;
+        let chunk = &mut buf[..size];
+        file.read_exact(chunk).map_err(|e| io(&temp.path().display().to_string(), e))?;
+        left -= size as u64;
         let text = base64::engine::general_purpose::STANDARD.encode(chunk);
-        rq.row("b64", &[("n", json!(n as u64)), ("text", json!(text))]);
+        rq.row("b64", &[("n", json!(n)), ("text", json!(text))]);
     }
     let files: Vec<Value> = bundle.files.iter().map(|(name, bytes)| json!({"name": name, "bytes": bytes})).collect();
     let redactions: Value = Value::Object(
         bundle.redactions.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<String, Value>>(),
     );
-    let metrics_json =
-        bundle.telemetry.as_ref().map(|m| serde_json::to_string(m).unwrap_or_default()).unwrap_or_default();
     let mut done = Done::new(format!(
         "{} log(s), {} in the zip, SHA-256 {}",
         bundle.files.len(),
@@ -1510,14 +1548,16 @@ fn log_bundle(rq: &Rq) -> Result<Done, Fail> {
     if !missing.is_empty() {
         done = done.f("missing", json!(missing));
     }
+    if !bundle.reductions.is_empty() {
+        done = done.f("reductions", json!(bundle.reductions));
+    }
     if let Some(summary) = bundle.summary {
         done = done.f("summary", summary);
     }
     if let Some(metrics) = bundle.telemetry {
         done = done.f("metrics", metrics).f("metrics_json", metrics_json.clone());
     }
-    if let (Some(nonce), Some(sig), Some(expires_at), Some(diff)) = (ch_nonce, ch_sig, ch_expires, ch_difficulty) {
-        let ch = oneios_log::attest::Challenge { nonce, sig, expires_at, difficulty: diff.min(24) as u8 };
+    if let Some(ch) = challenge {
         let fp = oneios_log::attest::device_fp_for_stage(&rq.cx.stage)
             .map_err(|e| Fail::failed(format!("device_fp: {e:#}")))?;
         let metrics_sha = if metrics_json.is_empty() {
@@ -1539,26 +1579,57 @@ fn report_attest(rq: &Rq) -> Result<Done, Fail> {
     let sig = rq.req.str("challenge_sig")?;
     let expires_at = rq.req.str("challenge_expires")?;
     let diff = rq.req.u64("challenge_difficulty")?;
+    let performance_only = rq.req.opt_flag("performance_only")?.unwrap_or(false);
+    let include_metrics = rq.req.opt_flag("include_metrics")?.unwrap_or(true);
+    let selected = rq.req.opt_str("session_id")?;
+    let expected = rq.req.opt_str("session_fingerprint")?;
     rq.req.done()?;
+    if (!performance_only && (selected.is_some() || expected.is_some())) || (performance_only && !include_metrics) {
+        return Err(Fail::usage("session selection requires performance_only; performance_only requires metrics"));
+    }
+    let (telemetry, fingerprint) = if performance_only {
+        let (metrics, fingerprint) =
+            crate::telemetry_sessions::read(rq, selected.as_deref().unwrap_or("session"), expected.as_deref())?;
+        (Some(metrics), Some(fingerprint))
+    } else if include_metrics {
+        let session_path = format!("{}/session/xnuhost.log", rq.cx.stage.trim_end_matches('/'));
+        (
+            std::fs::read(&session_path).ok().map(|raw| {
+                let mut eng = oneios_log::redact::Engine::new();
+                let (clean, _, _) = eng.redact(&String::from_utf8_lossy(&raw));
+                oneios_log::telemetry::extract(&clean).to_json()
+            }),
+            None,
+        )
+    } else {
+        (None, None)
+    };
     let fp =
         oneios_log::attest::device_fp_for_stage(&rq.cx.stage).map_err(|e| Fail::failed(format!("device_fp: {e:#}")))?;
-    let session_path = format!("{}/session/xnuhost.log", rq.cx.stage.trim_end_matches('/'));
-    let telemetry = std::fs::read(&session_path).ok().map(|raw| {
-        let mut eng = oneios_log::redact::Engine::new();
-        let (clean, _, _) = eng.redact(&String::from_utf8_lossy(&raw));
-        oneios_log::telemetry::extract(&clean).to_json()
-    });
-    let metrics_json = telemetry.as_ref().map(|m| serde_json::to_string(m).unwrap_or_default()).unwrap_or_default();
+    let metrics_json = report_metrics_json(telemetry.as_ref(), true)?;
     let metrics_sha =
         if metrics_json.is_empty() { String::new() } else { oneios_log::attest::sha256_hex(metrics_json.as_bytes()) };
     let ch = oneios_log::attest::Challenge { nonce, sig, expires_at, difficulty: diff.min(24) as u8 };
     let att = oneios_log::attest::solve_pow(&ch, &fp, "", &metrics_sha)
         .map_err(|e| Fail::failed(format!("attest: {e:#}")))?;
     let mut done = Done::new("attested").f("attestation", att.to_json());
+    if let Some(fingerprint) = fingerprint {
+        done = done.f("fingerprint", fingerprint);
+    }
     if let Some(m) = telemetry {
         done = done.f("metrics", m).f("metrics_json", metrics_json);
     }
     Ok(done)
+}
+
+fn report_metrics_json(metrics: Option<&serde_json::Value>, for_tracker: bool) -> Result<String, Fail> {
+    const TRACKER_METRICS_MAX_BYTES: usize = 64 << 10;
+    let Some(metrics) = metrics else { return Ok(String::new()) };
+    let json = serde_json::to_string(metrics).map_err(|e| Fail::failed(format!("metrics JSON: {e}")))?;
+    if for_tracker && json.len() > TRACKER_METRICS_MAX_BYTES {
+        return Err(Fail::refused("too-big", "tracker metrics exceed 64 KiB".to_owned()));
+    }
+    Ok(json)
 }
 
 fn cpu(rq: &Rq) -> Result<Done, Fail> {
@@ -1748,6 +1819,15 @@ fn stage_kb(stage: &str, build: Option<&str>) -> String {
 /// The stage's writable cached Apple kernelcache (`<stage>/kb-<build>/kernelcache.macho` or `<stage>/kb/kernelcache.macho`),
 /// used when `kb` lives inside read-only `runtime/lib/kb/` and the IPSW profile has no kernelcache member (e.g. A56 20F66).
 fn stage_cached_kernelcache(stage: &str, build: Option<&str>) -> Option<String> {
+    // OneOS keeps the 24A446 cache for the 20F66 image in kb/, even when
+    // 24A446 is not the runtime's default kernel. Pairing files still come
+    // from the selected kernel's kb directory; prelink verifies the hash.
+    if build == Some("20F66") {
+        let legacy = format!("{stage}/kb/kernelcache.macho");
+        if Path::new(&legacy).is_file() {
+            return Some(legacy);
+        }
+    }
     let other_build = runtime_json(stage)
         .ok()
         .and_then(|v| kernels_entry(&v, build))
@@ -1944,6 +2024,32 @@ fn make_image(rq: &Rq) -> Result<Done, Fail> {
 #[cfg(test)]
 mod stage_profile_tests {
     use super::*;
+
+    #[test]
+    fn ios16_finds_apps_cached_24a446_with_24b156_default() {
+        let dir = std::env::temp_dir().join(format!("oneios-serve-ios16-cache-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("runtime/lib/kb/24A446")).unwrap();
+        std::fs::create_dir_all(dir.join("kb")).unwrap();
+        std::fs::create_dir_all(dir.join("kb-24A446")).unwrap();
+        std::fs::write(
+            dir.join("runtime/runtime.json"),
+            r#"{"kernel":{"profile":"ios-27.2.1-24B156","path":"kernel/xnu.macho"},"kernels":[{"build":"24A446","path":"kernel/24A446/xnu.macho"}]}"#,
+        )
+        .unwrap();
+        let stage = dir.to_str().unwrap();
+        let legacy = format!("{stage}/kb/kernelcache.macho");
+        let versioned = format!("{stage}/kb-24A446/kernelcache.macho");
+        assert_eq!(stage_cached_kernelcache(stage, Some("20F66")), None);
+        std::fs::write(&legacy, b"app cache").unwrap();
+        assert_eq!(stage_cached_kernelcache(stage, Some("20F66")), Some(legacy.clone()));
+        assert_eq!(stage_kb(stage, Some("20F66")), format!("{stage}/runtime/lib/kb/24A446"));
+        assert_eq!(stage_cached_kernelcache(stage, Some("24A446")), None);
+        std::fs::write(&versioned, b"versioned cache").unwrap();
+        assert_eq!(stage_cached_kernelcache(stage, Some("20F66")), Some(legacy.clone()));
+        std::fs::remove_file(&legacy).unwrap();
+        assert_eq!(stage_cached_kernelcache(stage, Some("20F66")), Some(versioned));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn stage_kernel_and_pairings_follow_package_default_and_ios16_compatibility() {

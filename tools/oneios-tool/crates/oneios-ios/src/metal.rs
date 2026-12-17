@@ -98,6 +98,23 @@ pub const MESA_PATCHES: &[&str] = &[
     // emiliauh/OneiOS fa97c5b76: bind each client to the address range returned by its live connection.
     "turnip-darwin-device-va-refresh.patch",
     "turnip-darwin-live-va-diagnostic.patch",
+    // userland/metal/turnip-darwin-virtgpu-large-bo.patch: dwv BOs above 128 MiB made of pieces (FigMetalAllocator's 260 MiB heap).
+    "turnip-darwin-virtgpu-large-bo.patch",
+    // userland/metal/turnip-heap-refusal-note.patch: a refusal for the heap's size names the bound (the process's GPU
+    // address room or the RAM share), its size and what the process holds (zm38/zm39: the camera daemon's 2 GiB room).
+    "turnip-heap-refusal-note.patch",
+    // userland/metal/ir3-cs-barrier-waves-refuse.patch: a compute shader with a barrier and more waves than can run
+    // fails its pipeline with an error and a line in iOS's log; upstream ir3 ended the process (zm70: cameracaptured
+    // in every photograph).
+    "ir3-cs-barrier-waves-refuse.patch",
+    // userland/metal/ir3-wave-uniform-branches.patch: on a dual-wave device (Adreno 830) a compute branch NIR finds
+    // uniform across the workgroup opens no wave-pair reconvergence point, so the branch stack (and the waves a barrier
+    // shader can run) is not inflated (zm73: the photo engine's MPPGainMapMax family at 1024 threads, branch stack 37).
+    "ir3-wave-uniform-branches.patch",
+    // userland/metal/turnip-darwin-fast-queue.patch: with TU_DARWIN_FAST_QUEUE=1 and a host of two priorities or more
+    // (gpu-rings=2) the graphics family has one more queue, a second submit queue one priority above the first (its
+    // own fence ring); off by default, nothing asks for it yet (zm162: the Camera's preview behind a photograph).
+    "turnip-darwin-fast-queue.patch",
 ];
 
 /// `ios metal-stage-edit ROOT HOOKS JOBS KNOWS [--rt]`: what build.sh's `stage` changes in the staged copy ROOT. With `rt`, the
@@ -197,9 +214,22 @@ pub fn stage_edit(root: &Path, hooks: &Path, jobs: &str, knows: bool, rt: bool) 
     std::fs::write(&frontend, format!("{}{}", &text[..b], &text[e..]))?;
     println!("metal: staged NativeBridgeMetalFrontend.mm: its supportsFamily: caller block removed; build-adreno-metal-plugin.py inserts the base's (RenderBox, WebGPU, ANGLE)");
     edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &frontend_camera_edits())?;
+    edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &camera_capture_edits())?;
     edit(root, "drivers/AdrenoMetal/PrimeShaders.h", &prime_shaders_edits())?;
     edit(root, "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm", &pool_row_edits())?;
     edit(root, "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm", &client_cache_edits())?;
+    edit(root, "drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm", &boot_args_plugin_edits())?;
+    edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &boot_args_frontend_edits())?;
+    edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &surface_heap_frontend_edits())?;
+    edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &gpu_time_frontend_edits())?;
+    edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &surface_copies_frontend_edits())?;
+    edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &imageblock_frontend_edits())?;
+    edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &label_frontend_edits())?;
+    edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &refusal_frontend_edits())?;
+    edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &queue_priority_frontend_edits())?;
+    edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &encode_thread_frontend_edits())?;
+    edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &slow_work_frontend_edits())?;
+    edit(root, "drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm", &library_read_frontend_edits())?;
 
     // The plug-in's shared cache addresses: upstream's are the iPad17,3 24A446 cache's.
     let plugin = root.join("drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm");
@@ -414,6 +444,232 @@ const ENCODE_PRIORITY_ONEIOS: &str = concat!(
     "}\n"
 );
 
+/// Which surfaces the render server counts in use (IOSurfaceIsInUse) for a texture's life, and which only while a command
+/// buffer uses them (commit to completion, as Apple's GPU driver counts a surface its work reads or writes).
+///
+/// Why (boot zm35, Galaxy S25 Ultra 24B156, 2026-12-10): in the Camera's VIDEO mode (HDR10 video with an extended-range
+/// preview) backboardd's GPU memory grew from 553+136 MiB to 1977+880 MiB in 30 s (`oneios-gpu-kinds`: wired IOSurface
+/// 12 -> 73 surfaces of about 11.5 MiB, a 1180x2556 surface at 4 bytes a pixel, and own task 98 -> 152 blobs of about
+/// 23 MiB, the RGBA16Float image metal2vulkan keeps for each extended-range texture) until jetsam killed the Camera and
+/// cameracaptured for vm-pageshortage. QuartzCore's HDR processor (CA::HDRProcessorInternal, "MSRHDRProcessing" in
+/// iOS's log) tone-maps each video frame into a surface of its own pool (create_surface_with_forward_dm's lambda): it
+/// reuses or frees a pooled surface only when IOSurfaceIsInUse says no, and makes a new one otherwise. The frontend
+/// counted every surface textured in backboardd in use for the texture's whole life (countUse), so a surface whose
+/// texture QuartzCore keeps stayed in use for ever: never reused, never freed, a new one each time. A surface this
+/// process's own GPU writes (a render target, a blit's destination, a shader write: the command buffer's writtenSurfaces)
+/// is one it makes and reuses itself, as that pool's are; from the first commit that writes it, its textures are counted
+/// only by command (their lifetime count is given back once the commit's own is taken). Surfaces another process draws
+/// (an app's layers) keep the lifetime count: the render server only reads them.
+///
+/// Switch: `ONEIOS_SURFACE_USE` in the process's environment, else the boot argument `oneios-surface-use=`
+/// (`boot-args-add=oneios-surface-use=...` in xnuhost.conf): `written` (the default: two-plane YCbCr and GPU-written
+/// surfaces by command), `ycbcr` (only the two-plane YCbCr ones, the rule before 2026-12-10), `all`, `life` (none).
+/// The proof, every 10 s in the render server while a figure moved (iOS's log):
+/// `native-metal: surface use (written): imports 14 (+3 -3), held 14: in use 2, GPU-written 6; textures +240 (by
+/// command +200), lifetime counts given back +4`.
+const SURFACE_USE_ONEIOS: &str = concat!(
+    "// OneiOS (oneios-tool ios metal-stage-edit, docs/gpu.md \"The surfaces the render server counts in use\"): the render server\n",
+    "// counts a surface in use for its textures' life, except two-plane YCbCr surfaces and surfaces its own GPU writes, which\n",
+    "// are in use only while a command buffer uses them. QuartzCore's HDR processor reuses or frees a pooled surface only when\n",
+    "// IOSurfaceIsInUse says no; counted for a kept texture's life, its tone-mapped surfaces were never reused (zm35: backboardd\n",
+    "// 553 -> 1977 MiB in 30 s of the Camera's HDR10 video, then jetsam). Switch: ONEIOS_SURFACE_USE, else the boot argument\n",
+    "// oneios-surface-use= (written, the default; ycbcr, the rule before; all; life).\n",
+    "static int surfaceUseMode() {\n",
+    " static const int mode=[]{\n",
+    "  const char *v=getenv(\"ONEIOS_SURFACE_USE\");\n",
+    "  static char args[4096];size_t size=sizeof args-1;\n",
+    "  if(!v && !sysctlbyname(\"kern.bootargs\",args,&size,NULL,0))\n",
+    "   if(const char *w=strstr(args,\"oneios-surface-use=\"))v=w+strlen(\"oneios-surface-use=\");\n",
+    "  if(v && !strncmp(v,\"life\",4))return 0;\n",
+    "  if(v && !strncmp(v,\"ycbcr\",5))return 1;\n",
+    "  if(v && !strncmp(v,\"all\",3))return 2;\n",
+    "  return 3;\n",
+    " }();\n",
+    " return mode;\n",
+    "}\n",
+    "static const char *surfaceUseModeName() {static const char *const names[]={\"life\",\"ycbcr\",\"all\",\"written\"};return names[surfaceUseMode()];}\n",
+    "static bool surfaceUseByCommand(IOSurfaceRef surface,NBBuffer *imported) {\n",
+    " if(!surface || !gCountsSurfaceUse)return false;\n",
+    " switch(surfaceUseMode()) {\n",
+    "  case 0:return false;\n",
+    "  case 2:return true;\n",
+    "  case 3:if(imported.gpuWritten)return true;break;\n",
+    " }\n",
+    " if(IOSurfaceGetPlaneCount(surface)!=2)return false;\n",
+    " const size_t luma=IOSurfaceGetBytesPerElementOfPlane(surface,0),chroma=IOSurfaceGetBytesPerElementOfPlane(surface,1);\n",
+    " return (luma==1 || luma==2) && chroma==2*luma;\n",
+    "}\n",
+    "static std::atomic<uint64_t> gSurfacesByCommand,gSurfaceUseReturned;\n",
+    "static std::mutex &gSurfaceUseLock=*new std::mutex;   // never destroyed (see gAskedLock)\n",
+    "// At a commit (mode written): the surfaces its encoders write are marked GPU-written, and each texture of a GPU-written\n",
+    "// surface that the command buffer uses and that still holds a lifetime count is counted by command from now on. Those are\n",
+    "// returned: the caller gives their lifetime counts back after its own loop has counted them for this command buffer.\n",
+    "static NSArray *nbSurfacesWrittenAtCommit(NSSet *surfaces,NSSet *written) {\n",
+    " if(!gCountsSurfaceUse || surfaceUseMode()!=3 || !surfaces.count)return nil;\n",
+    " for(NBTexture *texture in written) {\n",
+    "  NBBuffer *imported=texture.surfaceImport;\n",
+    "  if(!imported || imported.gpuWritten)continue;\n",
+    "  std::lock_guard<std::mutex> lock(gSurfaceUseLock);\n",
+    "  if(!imported.gpuWritten)imported.gpuWritten=YES;\n",
+    " }\n",
+    " NSMutableArray *givenBack=nil;\n",
+    " for(NBTexture *texture in surfaces) {\n",
+    "  if(texture.commandUse || !texture.surface || !texture.surfaceImport.gpuWritten)continue;\n",
+    "  std::lock_guard<std::mutex> lock(gSurfaceUseLock);\n",
+    "  if(texture.commandUse)continue;\n",
+    "  if(texture.counted) {\n",
+    "   texture.counted=NO;gSurfaceUseReturned++;\n",
+    "   if(!givenBack)givenBack=[NSMutableArray array];\n",
+    "   [givenBack addObject:texture];\n",
+    "  }\n",
+    "  texture.commandUse=YES;\n",
+    " }\n",
+    " return givenBack;\n",
+    "}\n",
+    "// The render server's surface use line, every 10 s (watchIdleMemory's timer) while a figure other than the textures made\n",
+    "// moved: the live surface imports (made, freed), the held ones (their surfaces still retained in the process), how many of\n",
+    "// those IOSurfaceIsInUse says are in use and how many this process's GPU wrote, and the textures made over surfaces since\n",
+    "// the last line (counted by command at their making) and the lifetime counts given back at a commit. A leak of the kind\n",
+    "// above shows as held and in use growing together; fixed, held stays flat through the Camera's video.\n",
+    "static void nbSurfaceUseReport() {\n",
+    " if(!gCountsSurfaceUse)return;\n",
+    " std::vector<IOSurfaceRef> held;uint64_t written=0,inUse=0;\n",
+    " {\n",
+    "  std::lock_guard<std::mutex> lock(gSurfaceImportLock);\n",
+    "  for(auto &entry:gHeldImports){if(entry.second.buffer.gpuWritten)written++;held.push_back((IOSurfaceRef)CFRetain(entry.second.surface));}\n",
+    " }\n",
+    " for(IOSurfaceRef surface:held){if(IOSurfaceIsInUse(surface))inUse++;CFRelease(surface);}\n",
+    " const uint64_t now[8]={gSurfaceImportsMade.load(),gSurfaceImportsReleased.load(),(uint64_t)held.size(),inUse,written,\n",
+    "                        gSurfaceUseReturned.load(),gSurfaceTextures.load(),gSurfacesByCommand.load()};\n",
+    " static uint64_t shown[8];\n",
+    " if(!memcmp(now,shown,6*sizeof now[0]))return;\n",
+    " os_log(OS_LOG_DEFAULT,\"native-metal: surface use (%{public}s): imports %llu (+%llu -%llu), held %llu: in use %llu, GPU-written %llu; \"\n",
+    "        \"textures +%llu (by command +%llu), lifetime counts given back +%llu\",surfaceUseModeName(),\n",
+    "        (unsigned long long)(now[0]-now[1]),(unsigned long long)(now[0]-shown[0]),(unsigned long long)(now[1]-shown[1]),\n",
+    "        (unsigned long long)now[2],(unsigned long long)now[3],(unsigned long long)now[4],(unsigned long long)(now[6]-shown[6]),\n",
+    "        (unsigned long long)(now[7]-shown[7]),(unsigned long long)(now[5]-shown[5]));\n",
+    " memcpy(shown,now,sizeof shown);\n",
+    "}\n"
+);
+
+/// The GPU pool's tight word from the guest's free memory (2026-12-12, rt patch 0073, the bridge's
+/// `nmb_device_set_memory_tight`): every tick of the idle timer (2 s, every Metal process) reads the guest's free pages
+/// (one `host_statistics64`); under `oneios-gpu-free-trim-mib=N` MiB the process's pool keeps a surplus idle block at
+/// most 250 ms and 32 MiB of them a class, its empty slabs and idle heap blocks go at once, and each tick frees what was
+/// idle 250 ms; at 2 N MiB free and after 10 s at least it goes back to its own keep. Why: the system's pressure level,
+/// the only trim before (watchImportPressure, WARN or CRITICAL), stayed normal at the Camera's launch (zm188/zm189: the
+/// guest 1-90 MiB free for minutes, its compressor 1.6 GiB, the GPU's blobs 660 -> 1412 MiB), while the S25 Ultra's
+/// render server keeps up to 512 MiB a class for 2 s (RtSwitches.inc). Without the word (every row but the galaxy-s25-
+/// ultra one) or with `=0`, nothing is read and nothing changes; a bridge without the entry (legacy 624bab3) neither.
+/// Since perf1/perf2 (2026-12-13) tight also needs the compressor at work: N/4 MiB a second or more compressed since the
+/// last tick (`vm.compressions`). Free pages alone are XNU's file cache's leftover (perf1: under 128 MiB through an
+/// Instagram feed with the compressor empty, and the tight keep had backboardd allocate 11,000 times a 10 s), and what
+/// the compressor holds stays after a Camera session (perf2: 480-540 MiB, tight in bursts through app launches, 0 slabs
+/// freed). It ends at 2 N MiB free or 10 s after the last such tick, after 10 s at least. Since perf4 (2026-12-13) an
+/// entry that frees nothing (31 tight periods, mostly with 0 slabs freed, while the tight keep had the pools give back
+/// each block after 250 ms and make it again) is undone at once and not tried again for 10 s; the next tight line says
+/// how many such entries were undone since.
+/// The proof, once per change in each process (iOS's log): `native-metal: guest free 52 MiB under 128 MiB, compressing
+/// 75 MiB/s (oneios-gpu-free-trim-mib): GPU pool tight (idle 250 ms, 32 MiB a class), 6 slabs and heap blocks freed` and
+/// `native-metal: guest free 60 MiB, compressing 0 MiB/s: GPU pool back to its keep after 14.0 s tight (lowest free 31
+/// MiB)`.
+const FREE_TRIM_ONEIOS: &str = concat!(
+    "// OneiOS (rt 0073, oneios-tool ios metal-stage-edit, docs/gpu.md \"The GPU pool under low free memory\"): the pool tight\n",
+    "// while the guest's free memory is under oneios-gpu-free-trim-mib= MiB (off without it); weak: an older bridge lacks it.\n",
+    "extern \"C\" uint32_t nmb_device_set_memory_tight(NmbDevice *,bool) __attribute__((weak));\n",
+    "static void nbFreeTrimTick() {   // on the idle timer's queue only (a dispatch source's handler runs one at a time)\n",
+    " static unsigned long limit=~0ul;   // MiB; ~0ul: the boot argument not read yet\n",
+    " if(limit==~0ul){\n",
+    "  limit=0;\n",
+    "  char args[4096]={};size_t size=sizeof(args)-1;\n",
+    "  if(!sysctlbyname(\"kern.bootargs\",args,&size,NULL,0)){\n",
+    "   if(const char *w=strstr(args,\"oneios-gpu-free-trim-mib=\"))limit=strtoul(w+strlen(\"oneios-gpu-free-trim-mib=\"),NULL,10);\n",
+    "  }\n",
+    "  if(limit>4096)limit=4096;\n",
+    " }\n",
+    " if(!limit || !gDevice || !nmb_device_set_memory_tight)return;\n",
+    " static mach_port_t host=mach_host_self();\n",
+    " static vm_size_t pageSize=0;\n",
+    " if(!pageSize && host_page_size(host,&pageSize)!=KERN_SUCCESS)return;\n",
+    " vm_statistics64_data_t vm={};mach_msg_type_number_t count=HOST_VM_INFO64_COUNT;\n",
+    " if(host_statistics64(host,HOST_VM_INFO64,(host_info64_t)&vm,&count)!=KERN_SUCCESS)return;\n",
+    " const uint64_t pages=vm.free_count>vm.speculative_count?vm.free_count-vm.speculative_count:0;\n",
+    " const uint64_t freeMib=pages*pageSize>>20;\n",
+    " // perf1 (2026-12-13): XNU fills its free pages with the file cache, so free alone stayed under 128 MiB through an Instagram\n",
+    " // feed with the compressor empty and 2.9 GiB available, and the tight keep had the render server allocate again and again\n",
+    " // (GA al 11000 a 10 s, 3 s of its threads). perf2: what the compressor holds stays after a Camera session (480-540 MiB for\n",
+    " // the rest of it), so tight came back in bursts through app launches with nothing to give (0 slabs freed). Tight needs the\n",
+    " // compressor at work now: N/4 MiB a second or more compressed since the last tick (a Camera launch: 50 MiB a second and\n",
+    " // more); back at 2 N MiB free, or 10 s after the last such tick.\n",
+    " static uint64_t lastPacked,lastAt,hotAt;\n",
+    " const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n",
+    " const uint64_t packedMibs=lastAt && now>lastAt && vm.compressions>=lastPacked?\n",
+    "  ((vm.compressions-lastPacked)*pageSize>>20)*NSEC_PER_SEC/(now-lastAt):0;   // MiB a second compressed since the last tick\n",
+    " lastPacked=vm.compressions;lastAt=now;\n",
+    " const bool hot=packedMibs*4>=limit;\n",
+    " if(hot)hotAt=now;\n",
+    " static bool tight;static uint64_t since,lowest,notBefore,idle;\n",
+    " // perf4 (2026-12-13): 31 tight periods, mostly entered with 0 slabs freed: nothing idle to give, and the tight keep\n",
+    " // then had the pools give back each block after 250 ms and make it again. A tight entry that frees nothing is undone at\n",
+    " // once and not tried again for 10 s (counted, said with the next tight line).\n",
+    " if(!tight && freeMib<limit && hot && now>=notBefore){\n",
+    "  const uint32_t r=nmb_device_set_memory_tight(gDevice,true);\n",
+    "  if(!(r&0x7fffffffu)){\n",
+    "   (void)nmb_device_set_memory_tight(gDevice,false);\n",
+    "   notBefore=now+10*NSEC_PER_SEC;idle++;\n",
+    "   return;\n",
+    "  }\n",
+    "  tight=true;since=now;lowest=freeMib;\n",
+    "  NBLOG(@\"native-metal: guest free %llu MiB under %lu MiB, compressing %llu MiB/s (oneios-gpu-free-trim-mib): GPU pool tight (idle 250 ms, 32 MiB a class), %u slabs and heap blocks freed (%llu tight entries with nothing to free undone since)\",(unsigned long long)freeMib,limit,(unsigned long long)packedMibs,r&0x7fffffffu,(unsigned long long)idle);idle=0;\n",
+    " } else if(tight){\n",
+    "  if(freeMib<lowest)lowest=freeMib;\n",
+    "  if((freeMib>=2*limit || now-hotAt>=10*NSEC_PER_SEC) && now-since>=10*NSEC_PER_SEC){\n",
+    "   (void)nmb_device_set_memory_tight(gDevice,false);\n",
+    "   tight=false;\n",
+    "   NBLOG(@\"native-metal: guest free %llu MiB, compressing %llu MiB/s: GPU pool back to its keep after %.1f s tight (lowest free %llu MiB)\",(unsigned long long)freeMib,(unsigned long long)packedMibs,(double)(now-since)/1e9,(unsigned long long)lowest);\n",
+    "  } else gTrimmedBlocks+=nmb_device_trim_memory(gDevice,250);   // what stayed idle 250 ms, each tick while tight\n",
+    " }\n",
+    "}\n"
+);
+
+/// The frontend's own kernel calls, a line every 30 s (2026-12-13, the trap census of camera-free hitches): each
+/// call the frontend makes to the kernel itself is a trap that the hosted kernel hands to a vCPU (5-8 us each way on
+/// the S25 Ultra). zm189's backboardd made 33,860 `mach_msg2` and 32,106 `bsdthread_ctl` (syscall 478) traps in 30 s
+/// of Spotlight and widgets, and no line said which of them were ours. The frontend's are a display hold taken and
+/// ended at each display-thread commit (`displayhold::call`, one IOConnect call each), a surface ticket begun and
+/// ended at each commit that uses IOSurfaces (`surfacesync::call`), and a completion handler hop to the client's
+/// completion queue or the early-completion queue (`dispatch_async`: a work-queue thread's wake and, for a thread of
+/// another QoS or voucher, its `bsdthread_ctl` set-self). The line, iOS's log, every Metal process, only when a
+/// count moved: `native-metal: 30 s own kernel calls: display holds 3600, surface tickets 1800, completion hops 0`
+/// (each count over the 30 s), to read beside xnuhost's `oneios-top: PROCESS ... calls -47 N ... 478 M` of the same
+/// period: what of N and M the GPU path is. The thread clock (`thread_info`, a Mach message) is not counted: the
+/// staged frontend reads it only under sheng-diag (trace-metal-surfaces.patch's `traceWanted`).
+const OWN_CALLS_ONEIOS: &str = concat!(
+    "// OneiOS (oneios-tool ios metal-stage-edit, docs/gpu.md \"The GPU path's own kernel calls\"): the frontend's own traps,\n",
+    "// counted where it makes them: [0] display holds (take and end), [1] surface tickets (begin, add, end), [2] completion\n",
+    "// handler hops (dispatch_async to a completion queue).\n",
+    "static std::atomic<uint64_t> gOneiosOwnCalls[3];\n",
+    "static void nbOwnCallsReport() {   // the idle timer's 15th tick (30 s)\n",
+    " static uint64_t shown[3];\n",
+    " // The host imports (each one vkAllocateMemory of host memory, a host blob, 0.2-0.3 ms on the caller's thread): no-copy\n",
+    " // buffers (newBufferWithBytesNoCopy) and surface imports, made and freed in the 30 s (perf1: backboardd's GA al 11000 a 10 s\n",
+    " // with 0-16 MiB of blocks through an Instagram feed, and no line said whose).\n",
+    " static uint64_t importsShown[4];\n",
+    " const uint64_t imports[4]={gNoCopyAll.load(),gNoCopyReleased.load(),gSurfaceImportsMade.load(),gSurfaceImportsReleased.load()};\n",
+    " if(memcmp(imports,importsShown,sizeof imports)) {\n",
+    "  os_log(OS_LOG_DEFAULT,\"native-metal: 30 s host imports: no-copy buffers +%llu (freed +%llu), surfaces +%llu (freed +%llu)\",\n",
+    "         (unsigned long long)(imports[0]-importsShown[0]),(unsigned long long)(imports[1]-importsShown[1]),\n",
+    "         (unsigned long long)(imports[2]-importsShown[2]),(unsigned long long)(imports[3]-importsShown[3]));\n",
+    "  memcpy(importsShown,imports,sizeof importsShown);\n",
+    " }\n",
+    " uint64_t now[3];for(int i=0;i<3;i++)now[i]=gOneiosOwnCalls[i].load(std::memory_order_relaxed);\n",
+    " if(!memcmp(now,shown,sizeof now))return;\n",
+    " os_log(OS_LOG_DEFAULT,\"native-metal: 30 s own kernel calls: display holds %llu, surface tickets %llu, completion hops %llu\",\n",
+    "        (unsigned long long)(now[0]-shown[0]),(unsigned long long)(now[1]-shown[1]),(unsigned long long)(now[2]-shown[2]));\n",
+    " memcpy(shown,now,sizeof shown);\n",
+    "}\n"
+);
+
 fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
     vec![
         (
@@ -567,7 +823,7 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
         ),
         (
             "static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {\n",
-            concat!(
+            [concat!(
                 "// OneiOS (NativeMetal 0003, Droid-VM/macOS-DroidVM 4f77b11 / NativeMetal 43f78ae): two-plane YCbCr video/camera surfaces\n",
                 "// in backboardd are counted in use only while a command buffer reads them (commit -> finish) instead of for the texture's life.\n",
                 "static bool dvmBlockFormat(MTLPixelFormat format, NSUInteger &bytes, NSUInteger &width, NSUInteger &height);\n",
@@ -591,40 +847,84 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
                 "}\n",
                 "@interface NBTexture ()\n",
                 "@property(nonatomic) BOOL commandUse;\n",
-                "@end\n",
-                "static int surfaceUseMode() {\n",
-                " static const int mode=[]{\n",
-                "  const char *v=getenv(\"ONEIOS_SURFACE_USE\");\n",
-                "  if(v && !strcmp(v,\"life\"))return 0;\n",
-                "  if(v && !strcmp(v,\"all\"))return 2;\n",
-                "  return 1;\n",
-                " }();\n",
-                " return mode;\n",
-                "}\n",
-                "static bool surfaceUseByCommand(IOSurfaceRef surface) {\n",
-                " if(!surface || !gCountsSurfaceUse)return false;\n",
-                " switch(surfaceUseMode()) {\n",
-                "  case 0:return false;\n",
-                "  case 2:return true;\n",
-                " }\n",
-                " if(IOSurfaceGetPlaneCount(surface)!=2)return false;\n",
-                " const size_t luma=IOSurfaceGetBytesPerElementOfPlane(surface,0),chroma=IOSurfaceGetBytesPerElementOfPlane(surface,1);\n",
-                " return (luma==1 || luma==2) && chroma==2*luma;\n",
-                "}\n",
-                "static std::atomic<uint64_t> gSurfacesByCommand;\n",
-                "static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {\n"
+                "- (NBBuffer *)surfaceImport;   // the surface's import (the texture's buffer, which -buffer hides for a surface)\n",
+                "@end\n"
+            ),
+            SURFACE_USE_ONEIOS,
+            "static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {\n",
+            ]
+            .concat(),
+            "NBTexture commandUse helpers (YCbCr and GPU-written surfaces, the surface use line), MTLTextureDescriptor.swizzle weak forwarding, and block-row region helper",
+        ),
+        (
+            "@property(nonatomic) IOSurfaceRef importedSurface;\n@end\n",
+            concat!(
+                "@property(nonatomic) IOSurfaceRef importedSurface;\n",
+                "// OneiOS: this process's GPU has written the surface (a render target, a blit's destination, a shader write), so it is\n",
+                "// one the process makes and reuses itself: its textures count it in use only while a command buffer uses it.\n",
+                "@property(atomic) BOOL gpuWritten;\n",
+                "@end\n"
             )
             .into(),
-            "NBTexture commandUse helpers, MTLTextureDescriptor.swizzle weak forwarding, and block-row region helper",
+            "a surface import says whether this process's GPU has written its surface (gpuWritten)",
+        ),
+        (
+            "static void watchIdleMemory() {\n",
+            [
+                "static void nbSurfaceUseReport();   // OneiOS: the render server's surface use line, every 10 s (below)\n",
+                FREE_TRIM_ONEIOS,
+                OWN_CALLS_ONEIOS,
+                "static void watchIdleMemory() {\n",
+            ]
+            .concat(),
+            "declare the surface use line's report for the idle timer, and the GPU pool's tight word from the guest's free memory (oneios-gpu-free-trim-mib=, rt 0073), and the own kernel calls line's counters",
+        ),
+        (
+            "  dispatch_source_set_event_handler(timer,^{if(gDevice)gTrimmedBlocks+=nmb_device_trim_memory(gDevice,2000);});\n",
+            concat!(
+                "  dispatch_source_set_event_handler(timer,^{\n",
+                "   if(gDevice)gTrimmedBlocks+=nmb_device_trim_memory(gDevice,2000);\n",
+                "   // OneiOS: held surface imports whose surface only the import still retains go every tick too. They went only at the next\n",
+                "   // import, a command buffer's completion or memory pressure, so a process whose GPU work stopped kept them wired: cameracaptured\n",
+                "   // held 44 imports (408 MiB, GH sbuf 408M, oneios-gpu-kinds wired IOSurface 408 MiB) for minutes after the Camera closed (zm111).\n",
+                "   trimHeldImports(false);\n",
+                "   nbFreeTrimTick();   // OneiOS: the GPU pool tight while the guest's free memory is low (rt 0073)\n",
+                "   static unsigned tick;if(++tick%5==0)nbSurfaceUseReport();   // OneiOS: every 10 s, when a figure moved\n",
+                "   static unsigned own;if(++own%15==0)nbOwnCallsReport();   // OneiOS: every 30 s, when a count moved\n",
+                "  });\n"
+            )
+            .into(),
+            "the idle timer lets held surface imports whose surface is gone go every tick, and says the surface use line every fifth tick (10 s) and the own kernel calls line every fifteenth (30 s)",
+        ),
+        (
+            " uint32_t in[4]={0x4e544e4cu,0x7200+10};",
+            " gOneiosOwnCalls[0].fetch_add(1,std::memory_order_relaxed);   // OneiOS: the own kernel calls line\n uint32_t in[4]={0x4e544e4cu,0x7200+10};".into(),
+            "a display hold's call counted for the own kernel calls line",
+        ),
+        (
+            " in.magic=0x4e544e4cu;in.method=0x7200+11;",
+            " gOneiosOwnCalls[1].fetch_add(1,std::memory_order_relaxed);   // OneiOS: the own kernel calls line\n in.magic=0x4e544e4cu;in.method=0x7200+11;".into(),
+            "a surface ticket's call counted for the own kernel calls line",
+        ),
+        (
+            " if(queue)dispatch_async(queue,run);else run();\n",
+            " if(queue){gOneiosOwnCalls[2].fetch_add(1,std::memory_order_relaxed);dispatch_async(queue,run);}else run();   // OneiOS: counted\n".into(),
+            "a completion handler hop to the client's completion queue counted for the own kernel calls line",
+        ),
+        (
+            " dispatch_async(queue,^{for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);});\n",
+            " gOneiosOwnCalls[2].fetch_add(1,std::memory_order_relaxed);   // OneiOS: the own kernel calls line\n dispatch_async(queue,^{for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);});\n".into(),
+            "an early completion hop counted for the own kernel calls line",
         ),
         (
             "- (BOOL)isFramebufferOnly {return _descriptor.framebuffer_only!=0;}\n",
             concat!(
                 "- (BOOL)isFramebufferOnly {return _descriptor.framebuffer_only!=0;}\n",
-                "- (BOOL)isCompressed {NSUInteger b=0,w=0,h=0;return _pvrtc!=0 || dvmBlockFormat((MTLPixelFormat)_descriptor.format,b,w,h);}\n"
+                "- (BOOL)isCompressed {NSUInteger b=0,w=0,h=0;return _pvrtc!=0 || dvmBlockFormat((MTLPixelFormat)_descriptor.format,b,w,h);}\n",
+                "- (NBBuffer *)surfaceImport {return _surface?_buffer:nil;}\n"
             )
             .into(),
-            "NBTexture answers isCompressed (cameracaptured)",
+            "NBTexture answers isCompressed (cameracaptured) and its surface's import (surfaceImport)",
         ),
         (
             " if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);[view countUse];}\n",
@@ -699,14 +999,19 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
             " self.committedUs=nowUs();\n",
             concat!(
                 " self.committedUs=nowUs();\n",
+                " // OneiOS: the textures of surfaces this process's GPU writes are counted by command from this commit on\n",
+                " NSArray *givenBack=nbSurfacesWrittenAtCommit(_surfaces,_writtenSurfaces);\n",
                 " for(NBTexture *texture in _surfaces)\n",
                 "  if(texture.commandUse && texture.surface) {\n",
                 "   if(!_surfacesInUse)_surfacesInUse=[NSMutableArray array];\n",
                 "   IOSurfaceIncrementUseCount(texture.surface);[_surfacesInUse addObject:texture];\n",
-                "  }\n"
+                "  }\n",
+                " // their lifetime counts go once this command buffer's own are taken: the surface stays in use, without a gap, until it\n",
+                " // completes (and with it the earlier work of its queue that the lifetime count covered)\n",
+                " for(NBTexture *texture in givenBack)IOSurfaceDecrementUseCount(texture.surface);\n"
             )
             .into(),
-            "NBCommandBuffer commit increments IOSurface use count of commandUse surfaces",
+            "NBCommandBuffer commit increments IOSurface use count of commandUse surfaces (GPU-written ones among them)",
         ),
         (
             "- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {\n return ((NSUInteger (*)(id,SEL,NSUInteger))objc_msgSend)(self,sel_registerName(\"minimumLinearTextureAlignmentForPixelFormat:\"),MTLPixelFormatRGBA16Float);\n}\n",
@@ -723,7 +1028,7 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
         (
             " gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);[texture countUse];return (id<MTLTexture>)texture;\n",
             concat!(
-                " if(surfaceUseByCommand(surface)) {\n",
+                " if(surfaceUseByCommand(surface,buffer)) {\n",
                 "  if(gSurfacesByCommand++<4)NBLOG(@\"native-metal: surface texture %lux%lu format %lu over a %c%c%c%c surface: in use while a command buffer reads it\",\n",
                 "   (unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(char)(IOSurfaceGetPixelFormat(surface)>>24),\n",
                 "   (char)(IOSurfaceGetPixelFormat(surface)>>16),(char)(IOSurfaceGetPixelFormat(surface)>>8),(char)IOSurfaceGetPixelFormat(surface));\n",
@@ -1281,6 +1586,288 @@ fn frontend_camera_edits() -> Vec<(&'static str, String, &'static str)> {
             .into(),
             "append opt-in render pipeline prewarm (SOURCE@SPECIALIZED), opt-in async binary-archive compile, and always-on shader-cache proof line",
         ),
+        (
+            "@implementation NBComputeEncoder\n- (MTLDispatchType)dispatchType {return MTLDispatchTypeSerial;}\n",
+            concat!(
+                "@implementation NBComputeEncoder\n- (MTLDispatchType)dispatchType {return MTLDispatchTypeSerial;}\n",
+                "// OneiOS (oneios-tool ios metal-stage-edit, zm68: CMCapture's photo fusion asked it, answered nil through the forwarder):\n",
+                "// Metal's flush before a texture's compressed bytes are read through a view of another format. In Vulkan a view of\n",
+                "// another format reads the image's bytes as written with no such step (Turnip leaves UBWC off an image whose views\n",
+                "// cannot share it), so there is nothing to flush.\n",
+                "- (void)insertCompressedTextureReinterpretationFlush {}\n",
+            )
+            .into(),
+            "NBComputeEncoder answers insertCompressedTextureReinterpretationFlush (zm68), nothing to flush",
+        ),
+        (
+            "- (BOOL)isDrawable {return _descriptor.is_drawable!=0;}\n",
+            concat!(
+                "- (BOOL)isDrawable {return _descriptor.is_drawable!=0;}\n",
+                "// OneiOS (zm68: CMCapture's photo fusion asked it, answered nil through the forwarder): Metal's compression feedback\n",
+                "// for the texture (an option set, GPUTools' GetMTLTextureCompressionFeedbackAsString takes it as an integer). The\n",
+                "// runtime's images carry no lossless compression Metal could report on: none of its flags.\n",
+                "- (NSUInteger)compressionFeedback {return 0;}\n"
+            )
+            .into(),
+            "NBTexture answers compressionFeedback (zm68) with no flags",
+        ),
+        (
+            " if(!handle){\n  noteProblem([NSString stringWithFormat:@\"specialized function %@: %@\",name,lastError()]);\n",
+            concat!(
+                " if(!handle){\n",
+                "  // OneiOS (oneios-tool ios metal-stage-edit, zm66/zm68): Core Image asks its 233-function library for each kernel by\n",
+                "  // name first (_blendWithAlphaMask, _radialGradient, CMCapture's _previewStitcherTwoY ...) and takes nil for one\n",
+                "  // it does not hold, as Metal answers; iOS logs nothing for these. Each was a client problem row of three or\n",
+                "  // four parts (zm66: 79 rows of the 250 a process has for its GT rows). A function absent from its library is\n",
+                "  // said in iOS's log, the first 24 times, and is no problem row; any other refusal is one, as before.\n",
+                "  NSString *oneiosWhy=lastError();\n",
+                "  if([oneiosWhy containsString:@\"EntryNotFound\"]) {\n",
+                "   static std::atomic<unsigned> oneiosTold{0};\n",
+                "   if(oneiosTold.fetch_add(1)<24)\n",
+                "    os_log(OS_LOG_DEFAULT,\"native-metal: function %{public}s is not in its library: nil, as Metal answers (%{public}s)\",\n",
+                "           name.UTF8String?:\"?\",oneiosWhy.UTF8String?:\"?\");\n",
+                "  } else noteProblem([NSString stringWithFormat:@\"specialized function %@: %@\",name,oneiosWhy]);\n",
+            )
+            .into(),
+            "a function absent from its library answers nil with a log line, not a client problem row (zm66/zm68)",
+        ),
+    ]
+}
+
+/// What CMCapture's SoftISP and CMImaging's style engine (cameracaptured, Galaxy S25 Ultra 24B156, 2026-12-09) need of the
+/// frontend at b0d6a07, as text edits of the staged copy after `frontend_camera_edits` (docs/gpu.md, "What the camera needs"):
+/// - NBFunction answers functionConstantsDictionary from the bridge (`nmb_function_constant_count`/`_at`, weak):
+///   -[SoftISPKernelWithFunctionConstants _loadWithMetalContext:kernelName:functionConstantNamespace:paramCombinations:]
+///   reads it for every kernel before it gives a value; nil was "SoftISP signalled err=-73633 at <>:396" and every SoftISP
+///   stage refused (H13FastDemosaic, H13FastRawScale, H13FastPostDemosaicProc);
+/// - the device answers newResidencySetWithDescriptor:error: (NBResidencySet), the queue and command buffer take residency
+///   sets: -[CMIMetalResourceCache initWithMetalDevice:] makes one (+_enableResidencySets is YES) and returns nil without
+///   it, before CVMetalTextureCacheCreate is ever called ("Unable to create a metal texture cache", CMIStyleEngineProcessor.m:508).
+/// - the device answers newBufferWithIOSurface: (a buffer over the surface import its textures share): NRFV4's
+///   -[UBProcessorV4 setOutput:] asks it for the still photo's output; unanswered, cameracaptured died at the first photo (zm31).
+fn camera_capture_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        (
+            "@implementation NBFunction\n",
+            concat!(
+                "// OneiOS (oneios-tool ios metal-stage-edit): MTLFunction.functionConstantsDictionary. CMCapture's SoftISP\n",
+                "// (SoftISPKernelWithFunctionConstants) reads it for every kernel before it gives a value and checks each constant's\n",
+                "// type and index; unanswered (nil) it signalled err=-73633 at <>:396 and refused every SoftISP stage (S25 Ultra, 24B156).\n",
+                "// The bridge reads the constants once (the metallib's CNST tag, or the AIR); weak, so the 624bab3 bridge still links.\n",
+                "struct NmbFunctionConstantInfo {uint64_t data_type,index,required;};\n",
+                "extern \"C\" int64_t nmb_function_constant_count(const NmbFunction *) __attribute__((weak));\n",
+                "extern \"C\" size_t nmb_function_constant_at(const NmbFunction *,uint32_t,struct NmbFunctionConstantInfo *,char *,size_t) __attribute__((weak));\n",
+                "@interface NBFunctionConstant : MTLFunctionConstant\n",
+                "- (instancetype)initWithName:(NSString *)name type:(MTLDataType)type index:(NSUInteger)index required:(BOOL)required;\n",
+                "@end\n",
+                "@implementation NBFunctionConstant {\n",
+                " NSString *_nbName;MTLDataType _nbType;NSUInteger _nbIndex;BOOL _nbRequired;\n",
+                "}\n",
+                "- (instancetype)initWithName:(NSString *)name type:(MTLDataType)type index:(NSUInteger)index required:(BOOL)required {\n",
+                " if((self=[super init])){_nbName=[name copy];_nbType=type;_nbIndex=index;_nbRequired=required;}\n",
+                " return self;\n",
+                "}\n",
+                "- (NSString *)name {return _nbName;}\n",
+                "- (MTLDataType)type {return _nbType;}\n",
+                "- (NSUInteger)index {return _nbIndex;}\n",
+                "- (BOOL)required {return _nbRequired;}\n",
+                "- (NSString *)description {\n",
+                " return [NSString stringWithFormat:@\"<NBFunctionConstant %@ type %lu index %lu%s>\",_nbName,(unsigned long)_nbType,(unsigned long)_nbIndex,\n",
+                "         _nbRequired?\" required\":\"\"];\n",
+                "}\n",
+                "@end\n",
+                "static char kFunctionConstantsKey;\n",
+                "// The function's constants by name (made once per function object), an empty dictionary for a Core Image kernel (no\n",
+                "// runtime handle: stitched, never specialized), nil when the bridge has no answer (said in the log, 64 times at most).\n",
+                "static NSDictionary *nbFunctionConstants(NBFunction *function) {\n",
+                " if(!function.handle)return @{};\n",
+                " if(NSDictionary *kept=objc_getAssociatedObject(function,&kFunctionConstantsKey))return kept;\n",
+                " static std::atomic<int> told{0};\n",
+                " if(!nmb_function_constant_count || !nmb_function_constant_at) {\n",
+                "  if(told.fetch_add(1)<1)NBLOG(@\"native-metal: functionConstantsDictionary: the bridge has no function constants (nil answered)\");\n",
+                "  return nil;\n",
+                " }\n",
+                " const int64_t count=nmb_function_constant_count(function.handle);\n",
+                " NSMutableDictionary *answer=[NSMutableDictionary dictionaryWithCapacity:count>0?(NSUInteger)count:0];\n",
+                " for(int64_t i=0;i<count;i++) {\n",
+                "  NmbFunctionConstantInfo info={};std::string name(128,'\\0');\n",
+                "  size_t length=nmb_function_constant_at(function.handle,(uint32_t)i,&info,name.data(),name.size());\n",
+                "  if(length>=name.size()){name.assign(length+1,'\\0');length=nmb_function_constant_at(function.handle,(uint32_t)i,&info,name.data(),name.size());}\n",
+                "  NSString *key=length?[[NSString alloc] initWithBytes:name.data() length:length encoding:NSUTF8StringEncoding]:nil;\n",
+                "  if(!key){answer=nil;break;}\n",
+                "  answer[key]=[[NBFunctionConstant alloc] initWithName:key type:(MTLDataType)info.data_type index:(NSUInteger)info.index required:info.required!=0];\n",
+                " }\n",
+                " if(count<0 || !answer) {\n",
+                "  if(told.fetch_add(1)<64)NBLOG(@\"native-metal: function constants of %@ refused: %@\",function.name,lastError());\n",
+                "  return nil;\n",
+                " }\n",
+                " NSDictionary *made=[answer copy];\n",
+                " objc_setAssociatedObject(function,&kFunctionConstantsKey,made,OBJC_ASSOCIATION_RETAIN);\n",
+                " return made;\n",
+                "}\n",
+                "// A specialized function refused before the runtime saw it (the constant values' ABI, a constant type this frontend does\n",
+                "// not size): said in the log, 64 times at most. It was a silent nil: cameracaptured's FigMetalContext.m:565 \"function is\n",
+                "// nil\" (the portrait prewarm's _downscaleGaussian3x3, _gaussianFilter3x3) came with no runtime line at all.\n",
+                "static id nbRefusedSpecialization(NSString *name,NSString *why,NSError **error) {\n",
+                " static std::atomic<int> told{0};\n",
+                " if(told.fetch_add(1)<64)NBLOG(@\"native-metal: specialized function %@ refused: %@\",name,why);\n",
+                " if(error)*error=nbError(why);\n",
+                " return nil;\n",
+                "}\n",
+                "@implementation NBFunction\n"
+            )
+            .into(),
+            "NBFunctionConstant and the bridge's function constants (weak), for functionConstantsDictionary",
+        ),
+        (
+            "  if(error)*error=nbError(@\"unqualified function constant values\");return nil;\n",
+            "  return nbRefusedSpecialization(name,@\"unqualified function constant values\",error);\n".into(),
+            "a specialized function refused for its constant values' ABI is said in the log",
+        ),
+        (
+            "   if(error)*error=nbError(@\"unqualified constant value ABI\");return nil;\n",
+            "   return nbRefusedSpecialization(name,@\"unqualified constant value ABI\",error);\n".into(),
+            "a specialized function refused for a constant value's ABI is said in the log",
+        ),
+        (
+            "  if(!bytes || !v.data){if(error)*error=nbError([NSString stringWithFormat:@\"constant type %lu is not qualified\",(unsigned long)v.dataType]);return nil;}\n",
+            concat!(
+                "  if(!bytes || !v.data)return nbRefusedSpecialization(name,[NSString stringWithFormat:@\"constant %@ #%lu: type %lu is not qualified\",\n",
+                "   group?v.name:@\"\",(unsigned long)(group?0:v.index),(unsigned long)v.dataType],error);\n"
+            )
+            .into(),
+            "a specialized function refused for a constant type the frontend does not size is said in the log, with the constant",
+        ),
+        (
+            "- (id)returnType {return nil;}\n- (NSArray *)arguments {return @[];}\n",
+            concat!(
+                "- (id)returnType {return nil;}\n",
+                "- (NSArray *)arguments {return @[];}\n",
+                "- (NSDictionary *)functionConstantsDictionary {return nbFunctionConstants(self);}\n"
+            )
+            .into(),
+            "NBFunction answers functionConstantsDictionary (CMCapture's SoftISP: err=-73633 at <>:396)",
+        ),
+        (
+            "@interface NBDeviceMethods : NSObject\n@end\n",
+            concat!(
+                "// OneiOS (oneios-tool ios metal-stage-edit): MTLResidencySet. CMImaging's CMIMetalResourceCache (the style engine's\n",
+                "// texture cache) makes one in initWithMetalDevice: and returns nil without it (\"Unable to create a metal texture cache\",\n",
+                "// CMIStyleEngineProcessor.m:508); _MTLDevice's own newResidencySetWithDescriptor:error: answers nil for a plug-in device.\n",
+                "// Every allocation of this runtime stays resident (residency does not page Vulkan memory out), so a set only keeps its\n",
+                "// list, weakly (it never extends an allocation's life): requestResidency, endResidency and commit do nothing.\n",
+                "@interface NBResidencySet : NBObject\n",
+                "@end\n",
+                "@implementation NBResidencySet {\n",
+                " NSHashTable *_allocations;\n",
+                "}\n",
+                "- (instancetype)init {if((self=[super init]))_allocations=[NSHashTable weakObjectsHashTable];return self;}\n",
+                "- (void)requestResidency {}\n",
+                "- (void)endResidency {}\n",
+                "- (void)commit {}\n",
+                "- (void)addAllocation:(id)a {if(a)@synchronized(self){[_allocations addObject:a];}}\n",
+                "- (void)addAllocations:(const id __unsafe_unretained [])a count:(NSUInteger)n {@synchronized(self){for(NSUInteger i=0;i<n;i++)if(a[i])[_allocations addObject:a[i]];}}\n",
+                "- (void)removeAllocation:(id)a {if(a)@synchronized(self){[_allocations removeObject:a];}}\n",
+                "- (void)removeAllocations:(const id __unsafe_unretained [])a count:(NSUInteger)n {@synchronized(self){for(NSUInteger i=0;i<n;i++)if(a[i])[_allocations removeObject:a[i]];}}\n",
+                "- (void)removeAllAllocations {@synchronized(self){[_allocations removeAllObjects];}}\n",
+                "- (BOOL)containsAllocation:(id)a {BOOL held=NO;if(a)@synchronized(self){held=[_allocations containsObject:a];}return held;}\n",
+                "- (NSArray *)allocations {NSArray *all=nil;@synchronized(self){all=_allocations.allObjects;}return all;}\n",
+                "- (NSUInteger)allocationCount {return self.allocations.count;}\n",
+                "- (uint64_t)allocatedSize {\n",
+                " uint64_t total=0;\n",
+                " for(id a in self.allocations)if([a respondsToSelector:@selector(allocatedSize)])total+=((NSUInteger (*)(id,SEL))objc_msgSend)(a,@selector(allocatedSize));\n",
+                " return total;\n",
+                "}\n",
+                "@end\n",
+                "@interface NBDeviceMethods : NSObject\n",
+                "@end\n"
+            )
+            .into(),
+            "NBResidencySet: an MTLResidencySet that keeps its list (CMImaging's CMIMetalResourceCache)",
+        ),
+        (
+            "- (NSUInteger)gpuCoreCount {return 8;}\n",
+            concat!(
+                "- (NSUInteger)gpuCoreCount {return 8;}\n",
+                "// OneiOS: a residency set (NBResidencySet above): CMIMetalResourceCache's, without which the style engine has no texture cache.\n",
+                "- (id)newResidencySetWithDescriptor:(id)d error:(NSError **)error {\n",
+                " NBResidencySet *set=[NBResidencySet new];\n",
+                " if([d respondsToSelector:@selector(label)])set.label=[d label];\n",
+                " if(error)*error=nil;return set;\n",
+                "}\n"
+            )
+            .into(),
+            "the device answers newResidencySetWithDescriptor:error: (CMImaging's CMIMetalResourceCache)",
+        ),
+        // -[MTLDevice newBufferWithIOSurface:] (SPI): NRFV4's -[UBProcessorV4 setOutput:] asks it for the still photo's
+        // output surface through CMImaging's CMMTLDevice, which forwards what it does not answer to the device; unanswered,
+        // cameracaptured died at the first photo ("-[CMMTLDevice newBufferWithIOSurface:]: unrecognized selector", S25
+        // Ultra zm31). The buffer is the same import of the surface's pages that its textures use (surfaceBuffer).
+        (
+            "- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {\n",
+            concat!(
+                "// OneiOS: a buffer over a surface's memory (SPI; NRFV4's UBProcessorV4 output): the import its textures share.\n",
+                "- (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface {\n",
+                " void *base=surface?IOSurfaceGetBaseAddress(surface):nullptr;\n",
+                " const size_t page=(size_t)getpagesize(),allocation=surface?IOSurfaceGetAllocSize(surface):0;\n",
+                " if(!base || !page || (page&(page-1)) || ((uintptr_t)base&(page-1)) || !allocation || allocation>SIZE_MAX-(page-1)) {\n",
+                "  NBLOG(@\"native-metal: newBufferWithIOSurface: refused: surface %p base %p, %zu bytes\",surface,base,allocation);return nil;\n",
+                " }\n",
+                " NBBuffer *buffer=surfaceBuffer(surface,base,(allocation+page-1)&~(page-1));\n",
+                " if(!buffer)NBLOG(@\"native-metal: newBufferWithIOSurface: the import of surface %u (%zu bytes) refused\",IOSurfaceGetID(surface),allocation);\n",
+                " return (id<MTLBuffer>)buffer;\n",
+                "}\n",
+                "- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {\n"
+            )
+            .into(),
+            "the device answers newBufferWithIOSurface: (NRFV4's still photo output, through CMImaging's CMMTLDevice)",
+        ),
+        (
+            "@implementation NBQueue\n",
+            concat!(
+                "@implementation NBQueue\n",
+                "// OneiOS: residency sets on a queue (NBResidencySet: every allocation stays resident); taken, nothing to do.\n",
+                "- (void)addResidencySet:(id)set {(void)set;}\n",
+                "- (void)addResidencySets:(const id __unsafe_unretained [])sets count:(NSUInteger)n {(void)sets;(void)n;}\n",
+                "- (void)removeResidencySet:(id)set {(void)set;}\n",
+                "- (void)removeResidencySets:(const id __unsafe_unretained [])sets count:(NSUInteger)n {(void)sets;(void)n;}\n"
+            )
+            .into(),
+            "NBQueue takes residency sets (nothing to do)",
+        ),
+        (
+            "@implementation NBCommandBuffer\n",
+            concat!(
+                "@implementation NBCommandBuffer\n",
+                "// OneiOS: residency sets on a command buffer (NBResidencySet: every allocation stays resident); taken, nothing to do.\n",
+                "- (void)useResidencySet:(id)set {(void)set;}\n",
+                "- (void)useResidencySets:(const id __unsafe_unretained [])sets count:(NSUInteger)n {(void)sets;(void)n;}\n"
+            )
+            .into(),
+            "NBCommandBuffer takes residency sets (nothing to do)",
+        ),
+        (
+            "{\"NBHeap\",\"MTLHeap\"},",
+            "{\"NBHeap\",\"MTLHeap\"},{\"NBResidencySet\",\"MTLResidencySet\"},".into(),
+            "NBResidencySet conforms to MTLResidencySet",
+        ),
+        // The frontend sized no 3-component vector, so a specialization with one was refused before the runtime saw
+        // it: cameracaptured's portrait prewarm (downscaleGaussian3x3, gaussianFilter3x3) gives kWeights2DRow0_half3
+        // as MTLDataTypeUShort3 (43) and FigMetalContext.m:565 said "function is nil" (S25 Ultra, 2026-12-09). The
+        // bridge reads them packed (nmb constant_bytes: components x scalar), which the first bytes of any storage
+        // Metal keeps for them are.
+        (
+            "  case 19:case 40:case 44:return 8;\n",
+            concat!(
+                "  case 19:case 40:case 44:return 8;\n",
+                "  case 5:case 31:case 35:return 12;\n",
+                "  case 18:case 39:case 43:return 6;\n",
+                "  case 47:case 51:case 55:return 3;\n",
+                "  case 83:case 87:return 24;\n"
+            )
+            .into(),
+            "3-component vector function constants are sized (packed, as the bridge reads them)",
+        ),
     ]
 }
 
@@ -1706,7 +2293,9 @@ pub fn bundle_record(root: &Path, bundle: &Path, record: &Path, target: &str, so
         };
     }
     let mut r = Map::new();
-    r.insert("bundle".into(), Value::String(addon_bundle_name(bundle).to_string() + ".bundle"));
+    // The native guest bundle is separate from the hosted kernel add-ons.
+    let name = if bundle.ends_with("reims-graphics.bundle") { "reims-graphics" } else { addon_bundle_name(bundle) };
+    r.insert("bundle".into(), Value::String(name.to_string() + ".bundle"));
     r.insert("target".into(), Value::String(target.into()));
     r.insert("files".into(), Value::Object(files));
     r.insert("cdhashes".into(), Value::Array(cdhashes.into_iter().map(Value::String).collect()));
@@ -2001,6 +2590,249 @@ mod tests {
         assert!(text.contains(" if(access(\"/private/var/ngpu/debug/no-encode-priority\",F_OK)==0)return false;\n"));
     }
 
+    /// The surface use rule as `frontend_camera_edits` leaves the frontend (SURFACE_USE_ONEIOS): the import says whether the
+    /// process's GPU wrote its surface, a commit marks the written ones before its use-count loop and gives the converted
+    /// textures' lifetime counts back only after that loop, a texture over a written surface is made counted by command,
+    /// and the idle timer says the surface use line every fifth tick, its report declared before the timer and defined
+    /// after the state it reads.
+    /// The GT and GQ rows' window: defined before the completion that adds to it, which adds each command buffer once.
+    fn check_gpu_time(text: &str) {
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("no {needle:?}"));
+        assert!(
+            at("static void oneiosGpuWindowAdd(NBCommandBuffer *commandBuffer) {")
+                < at("static void completed(void *context) {")
+        );
+        assert!(text.contains(
+            "extern \"C\" size_t native_bridge_metal_gpu_window(uint64_t *out,size_t count,char *labels,size_t size) {"
+        ));
+        assert_eq!(text.matches("  oneiosGpuWindowAdd(commandBuffer);\n").count(), 1);
+        assert!(at("  oneiosGpuWindowAdd(commandBuffer);\n") > at("static void completed(void *context) {"));
+    }
+
+    fn check_surface_copies(text: &str) {
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("no {needle:?}"));
+        // The announcer and the timers come before every use: the commit, the submit and the iosurface texture method.
+        let defined = at("static void oneiosAnnounceSurfaceWrites(NSMutableSet *surfaces) {");
+        assert!(defined < at("@implementation NBCommandBuffer"));
+        assert!(at("@property(atomic) uint32_t oneiosSeenSeed;") < defined);
+        assert!(at("@property(atomic) BOOL oneiosSeedMoves;") < defined);
+        // the import (surfaceImport, declared with NBTexture), never -buffer, which is nil for a texture over a surface
+        assert!(at("- (NBBuffer *)surfaceImport;") < defined);
+        assert!(text.contains("  NBBuffer *buffer=texture.surfaceImport;IOSurfaceRef surface=texture.surface;\n"));
+        assert!(text.contains("  if(seen==seed && buffer.oneiosSeedMoves)continue;\n"));
+        // the bytes are compared only after the seed rule kept nothing, and before the announcement
+        assert!(
+            at("  if(seen==seed && buffer.oneiosSeedMoves)continue;\n")
+                < at("  if(compared && nmb_buffer_host_bytes_moved && !nmb_buffer_host_bytes_moved(buffer.handle,256u<<10))")
+        );
+        assert!(
+            at("!nmb_buffer_host_bytes_moved(buffer.handle,256u<<10)")
+                < at("  nmb_buffer_host_writes_done(buffer.handle);gOneiosSurfacesAnnounced++;\n")
+        );
+        // zm64: the thread clock (syscall 482) killed backboardd, whose sandbox denies it fatally. The
+        // command buffer's CPU stamps stay the pinned frontend's thread_info ones, which every sandbox allowed.
+        assert!(text.contains("createCpu=threadCpuUs();") && text.contains(" commitCpu=threadCpuUs();commitTid="));
+        let submit = at("- (void)submit {\n OneiosTimer oneiosTimed(gOneiosSubmitUs);\n");
+        assert!(submit < at("  oneiosAnnounceSurfaceWrites(_surfaces);\n  flushSurfaces(_surfaces);\n"));
+        assert!(at("{OneiosTimer oneiosTimed(gOneiosSyncUs);surfaceTicket=surfacesync::begin(") > defined);
+        assert!(at(" OneiosTimer oneiosTimed(gOneiosSurfaceTextureUs);") > defined);
+        // The window reads the timers, defined before it.
+        assert!(at("out[5]=gOneiosSubmitUs.exchange(0);") > defined);
+        assert_eq!(text.matches("oneiosAnnounceSurfaceWrites(_surfaces);").count(), 1);
+    }
+
+    /// The compute encoder implements the setters NRFV4 and CMImaging send it (the dyld cache's call sites, 24B156), each
+    /// in its own `@implementation NBComputeEncoder`: a selector its protocol declares and it lacks is dropped by
+    /// `forwardInvocation:` (zm73-zm75: setImageblockWidth:height:, every photograph green), now said once a process.
+    fn check_imageblock(text: &str) {
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("no {needle:?}"));
+        let begin = at("@implementation NBComputeEncoder\n");
+        let end = begin + text[begin..].find("\n@end\n").expect("the implementation's end");
+        let encoder = &text[begin..end];
+        for selector in [
+            "- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {",
+            "- (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {",
+            "- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {",
+            "- (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {",
+            "- (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {",
+            "- (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h {",
+            "- (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {",
+            "- (void)dispatchThreadgroups:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {",
+        ] {
+            assert_eq!(encoder.matches(selector).count(), 1, "NBComputeEncoder: {selector}");
+        }
+        assert!(encoder.contains("nmb_compute_set_imageblock_size(self.handle,(uint32_t)w,(uint32_t)h)"));
+        // the weak declaration and the drop note come before every use
+        let declared = at(
+            "extern \"C\" bool nmb_compute_set_imageblock_size(NmbEncoder *,uint32_t,uint32_t) __attribute__((weak));",
+        );
+        assert!(declared < begin);
+        let noted = at("static void oneiosNoteDropped(NSInvocation *invocation) {");
+        assert!(noted < at("static void answerMissing(NSInvocation *invocation) {\n oneiosNoteDropped(invocation);\n"));
+        assert_eq!(text.matches(" oneiosNoteDropped(invocation);\n").count(), 1);
+    }
+
+    /// A command buffer's `setLabel:` keeps the label and gives it to the rt bridge (the GPU readback tool), declared weak
+    /// before the implementation.
+    fn check_label(text: &str) {
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("no {needle:?}"));
+        let begin = at("@implementation NBCommandBuffer\n");
+        let end = begin + text[begin..].find("\n@end\n").expect("the implementation's end");
+        assert_eq!(text[begin..end].matches("- (void)setLabel:(NSString *)label {[super setLabel:label];").count(), 1);
+        assert!(
+            at("extern \"C\" void nmb_command_buffer_set_label(NmbCommandBuffer *,const char *) __attribute__((weak));")
+                < begin
+        );
+    }
+
+    fn check_queue_priority(text: &str) {
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("no {needle:?}"));
+        // The bridge's call is declared weak and tested before it is called; the note is defined after the queue's
+        // interface and before its implementation, and each of the two setters calls it once, before the process-wide
+        // forward, which stays.
+        let declared =
+            at("extern \"C\" void nmb_queue_set_gpu_priority(NmbQueue *,uint32_t,uint32_t) __attribute__((weak));");
+        let defined = at("static void oneiosQueueAsk(NBQueue *queue,uint32_t priority,uint32_t background) {");
+        let begin = at("@implementation NBQueue\n");
+        assert!(declared < defined && at("@interface NBQueue : NBObject\n") < defined && defined < begin);
+        assert!(at("if(nmb_queue_set_gpu_priority && queue.handle)nmb_queue_set_gpu_priority(") > defined);
+        let end = begin + text[begin..].find("\n@end\n").expect("the implementation's end");
+        let body = &text[begin..end];
+        assert_eq!(body.matches(" oneiosQueueAsk(self,(uint32_t)priority,0);\n gAskFg.store(").count(), 1);
+        assert_eq!(body.matches(" oneiosQueueAsk(self,(uint32_t)priority,1);\n gAskBg.store(").count(), 1);
+        assert_eq!(body.matches("nbForwardPriority(").count(), 2);
+        // the lines keep the prefixes the frontend's harmlessProblem knows
+        assert!(text.contains("background?\"setBackgroundGPUPriority\":\"setGPUPriority\""));
+        assert!(text.contains("NBLOG(@\"native-metal: %s:%u of queue %p"));
+    }
+
+    fn check_encode_thread(text: &str) {
+        assert!(text.contains(" bool workerWaiting=false;\n uint32_t drainWaiters=0;\n};"));
+        assert!(text.contains("    if(t.batches.empty()) {\n     t.workerWaiting=true;\n     t.work.wait(lock,[&]{return !t.batches.empty();});\n     t.workerWaiting=false;\n    }\n"));
+        assert!(text.contains("lock.lock();t.spare.push_back(batch);t.done++;if(t.drainWaiters)t.idle.notify_all();"));
+        assert!(text.contains(" bool wake=false;\n {std::lock_guard<std::mutex> lock(t.lock);t.batches.push_back(tBatch);t.queued++;tBatch=nullptr;if(t.workerWaiting){t.workerWaiting=false;wake=true;}}\n if(wake)t.work.notify_one();\n"));
+        // The batch size and the flush at endEncoding stay (the worker starts on an encoder while the next records).
+        assert!(text.contains(" if(tBatch->count>=64)encodeFlush();\n"));
+        assert!(text.contains(" if(t.done<target) {\n  t.drainWaiters++;\n  t.idle.wait(lock,[&]{return t.done>=target;});\n  t.drainWaiters--;\n }\n"));
+        assert!(text.contains("[self check:nmb_encoder_end(handle) what:\"endEncoding\"]);\n encodeFlush();\n"));
+        // commit and encodeDrain still flush
+        assert!(text.contains(" ENCODE([self submit]);\n encodeFlush();\n"));
+        assert!(text.contains(
+            "static void encodeDrain() {\n if(!encodeThreadOn() || onEncodeQueue())return;\n encodeFlush();\n"
+        ));
+    }
+
+    #[test]
+    fn encode_thread_batching_and_conditional_wake() {
+        let exact_snippet = concat!(
+            "struct EncodeThread {\n",
+            " std::mutex lock;\n",
+            " std::condition_variable work,idle;\n",
+            " std::deque<EncodeBatch *> batches;\n",
+            " std::vector<EncodeBatch *> spare;\n",
+            " uint64_t queued=0,done=0;\n",
+            "};\n",
+            "   for(;;) {\n",
+            "    t.work.wait(lock,[&]{return !t.batches.empty();});\n",
+            "    EncodeBatch *batch=t.batches.front();t.batches.pop_front();\n",
+            "    lock.unlock();\n",
+            "    @autoreleasepool {batch->run();}\n",
+            "    lock.lock();t.spare.push_back(batch);t.done++;t.idle.notify_all();\n",
+            "   }\n",
+            "static void encodeFlush() {\n",
+            " if(!tBatch || !tBatch->count)return;\n",
+            " EncodeThread &t=encodeThread();\n",
+            " {std::lock_guard<std::mutex> lock(t.lock);t.batches.push_back(tBatch);t.queued++;tBatch=nullptr;}\n",
+            " t.work.notify_one();\n",
+            "}\n",
+            "template<class F> static void encodeLater(F &&work) {\n",
+            " tBatch->add(std::forward<F>(work));\n",
+            " if(tBatch->count>=64)encodeFlush();\n",
+            "}\n",
+            "static void encodeDrain() {\n",
+            " if(!encodeThreadOn() || onEncodeQueue())return;\n",
+            " encodeFlush();\n",
+            " EncodeThread &t=encodeThread();\n",
+            " std::unique_lock<std::mutex> lock(t.lock);\n",
+            " const uint64_t target=t.queued;\n",
+            " t.idle.wait(lock,[&]{return t.done>=target;});\n",
+            "}\n",
+            "- (void)endEncoding {\n",
+            " ENCODE(NmbEncoder *handle=self->_handle;self->_handle=nullptr;\n",
+            "        if(!handle){[self->_commandBuffer refuse:@\"endEncoding twice\"];return;}\n",
+            "        [self check:nmb_encoder_end(handle) what:\"endEncoding\"]);\n",
+            " encodeFlush();\n",
+            "}\n",
+            "- (void)commit {\n",
+            " ENCODE([self submit]);\n",
+            " encodeFlush();\n",
+            "}\n",
+        );
+        let dir = std::env::temp_dir().join(format!("oneios-ios-encode-thread-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::write(dir.join("d/F.mm"), exact_snippet).unwrap();
+        edit(&dir, "d/F.mm", &encode_thread_frontend_edits()).unwrap();
+        let after = std::fs::read_to_string(dir.join("d/F.mm")).unwrap();
+        check_encode_thread(&after);
+
+        // Fails loudly if upstream context changes (e.g. threshold or flush call shifted).
+        let drifted = exact_snippet.replace(" t.work.notify_one();\n", " t.work.notify_all();\n");
+        std::fs::write(dir.join("d/F.mm"), drifted).unwrap();
+        let err = edit(&dir, "d/F.mm", &encode_thread_frontend_edits()).unwrap_err();
+        assert!(err.to_string().contains("no longer has exactly one"), "{err}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn check_refusals(text: &str) {
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("no {needle:?}"));
+        // The note is defined at file scope before the command buffer's implementation, and called once from each of
+        // the two ends: the frontend's refusal and the runtime's error at the completion.
+        let defined = at("static void oneiosNoteRefusal(const char *what) {");
+        assert!(defined < at("@implementation NBCommandBuffer\n"));
+        assert!(at("extern \"C\" uint64_t native_bridge_metal_refusals(char *why,size_t size) {") > defined);
+        assert_eq!(text.matches("oneiosNoteRefusal(what.UTF8String);").count(), 1);
+        assert_eq!(text.matches("oneiosNoteRefusal(oneiosWhy[0]?oneiosWhy:\"runtime error\");").count(), 1);
+        // a refused command buffer has no runtime handle to ask by then; the runtime's error is asked before it goes
+        assert!(
+            at("if(!self.failedLocally && _handle && nmb_command_buffer_status(_handle)==MTLCommandBufferStatusError)")
+                < at("  NmbCommandBuffer *handle=_handle;_handle=nullptr;\n")
+        );
+    }
+
+    fn check_surface_use(text: &str) {
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("no {needle:?}"));
+        assert_eq!(text.matches("@property(atomic) BOOL gpuWritten;").count(), 1);
+        assert!(at("@property(atomic) BOOL gpuWritten;") < at("@implementation NBBuffer\n"));
+        assert!(text.contains("- (NBBuffer *)surfaceImport {return _surface?_buffer:nil;}"));
+        assert!(at("- (NBBuffer *)surfaceImport;") < at("@implementation NBTexture\n"));
+        // the default is the new rule; the rule before stays as a switch
+        assert!(text.contains("  return 3;\n }();"));
+        assert!(text.contains("if(v && !strncmp(v,\"ycbcr\",5))return 1;"));
+        assert!(text.contains("strstr(args,\"oneios-surface-use=\")"));
+        assert!(text.contains("  case 3:if(imported.gpuWritten)return true;break;\n"));
+        assert!(text.contains(" if(surfaceUseByCommand(surface,buffer)) {\n"));
+        // commit: mark, count by command, then give the lifetime counts back
+        let (mark, count, back) = (
+            at(" NSArray *givenBack=nbSurfacesWrittenAtCommit(_surfaces,_writtenSurfaces);\n"),
+            at("   IOSurfaceIncrementUseCount(texture.surface);[_surfacesInUse addObject:texture];\n"),
+            at(" for(NBTexture *texture in givenBack)IOSurfaceDecrementUseCount(texture.surface);\n"),
+        );
+        assert!(at(" self.committedUs=nowUs();\n") < mark && mark < count && count < back);
+        assert!(at("static NSArray *nbSurfacesWrittenAtCommit(") < mark);
+        // the report: declared before the idle timer, defined after the held imports and the counters it reads
+        let (declared, timer, defined) = (
+            at("static void nbSurfaceUseReport();"),
+            at("static unsigned tick;if(++tick%5==0)nbSurfaceUseReport();"),
+            at("static void nbSurfaceUseReport() {\n"),
+        );
+        assert!(declared < timer && timer < defined);
+        assert!(at("struct HeldImport {NBBuffer *buffer;IOSurfaceRef surface;};") < defined);
+        assert!(
+            text.contains("native-metal: surface use (%{public}s): imports %llu (+%llu -%llu), held %llu: in use %llu")
+        );
+    }
+
     #[test]
     fn render_target_barriers_and_encode_priority() {
         let dir = std::env::temp_dir().join(format!("oneios-ios-barrier-{}", std::process::id()));
@@ -2011,6 +2843,49 @@ mod tests {
         edit(&dir, "d/F.mm", &edits).unwrap();
         check_barrier_and_priority(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_stage_edit_makes_a_call_a_sandbox_denies() {
+        // zm64: the frontend and the plug-in run in every Metal process, backboardd among them, whose sandbox ends the
+        // process at a syscall it denies (`deny(1) syscall-unix 482`, OS_REASON_SANDBOX: the thread clock a GW stamp read
+        // killed it every 10 s and iOS never came up). A stage edit uses only calls the pinned code already makes in
+        // every process (mapped reads, mach_absolute_time, thread_info): none of these. The names are built from pieces
+        // so .github/scripts/check-invariants.sh, which greps this file for them, finds only real uses.
+        let banned = [
+            ["CLOCK_THREAD", "_CPUTIME_ID"],
+            ["CLOCK_PROCESS", "_CPUTIME_ID"],
+            ["thread_self", "usage"],
+            ["thread_self", "counts"],
+            ["proc_pid", "_rusage"],
+            ["getrusage", "("],
+            ["syscall", "("],
+        ]
+        .map(|parts| parts.concat());
+        let lists = [
+            frontend_camera_edits(),
+            camera_capture_edits(),
+            prime_shaders_edits(),
+            pool_row_edits(),
+            client_cache_edits(),
+            boot_args_plugin_edits(),
+            boot_args_frontend_edits(),
+            surface_heap_frontend_edits(),
+            gpu_time_frontend_edits(),
+            surface_copies_frontend_edits(),
+            imageblock_frontend_edits(),
+            label_frontend_edits(),
+            refusal_frontend_edits(),
+            queue_priority_frontend_edits(),
+            encode_thread_frontend_edits(),
+            slow_work_frontend_edits(),
+            library_read_frontend_edits(),
+        ];
+        for (old, new, why) in lists.iter().flatten() {
+            for name in &banned {
+                assert!(!new.contains(name.as_str()) || old.contains(name.as_str()), "{why}: adds {name}");
+            }
+        }
     }
 
     /// Every frontend edit against the pinned NativeMetal's NativeBridgeMetalFrontend.mm (when external/ has it), as
@@ -2030,7 +2905,88 @@ mod tests {
         std::fs::create_dir_all(dir.join("d")).unwrap();
         std::fs::write(dir.join("d/F.mm"), format!("{}{}", &text[..b], &text[e..])).unwrap();
         edit(&dir, "d/F.mm", &frontend_camera_edits()).unwrap();
+        edit(&dir, "d/F.mm", &camera_capture_edits()).unwrap();
+        edit(&dir, "d/F.mm", &boot_args_frontend_edits()).unwrap();
+        edit(&dir, "d/F.mm", &surface_heap_frontend_edits()).unwrap();
+        edit(&dir, "d/F.mm", &gpu_time_frontend_edits()).unwrap();
+        edit(&dir, "d/F.mm", &surface_copies_frontend_edits()).unwrap();
+        edit(&dir, "d/F.mm", &imageblock_frontend_edits()).unwrap();
+        edit(&dir, "d/F.mm", &label_frontend_edits()).unwrap();
+        edit(&dir, "d/F.mm", &refusal_frontend_edits()).unwrap();
+        edit(&dir, "d/F.mm", &queue_priority_frontend_edits()).unwrap();
+        edit(&dir, "d/F.mm", &encode_thread_frontend_edits()).unwrap();
+        edit(&dir, "d/F.mm", &slow_work_frontend_edits()).unwrap();
+        edit(&dir, "d/F.mm", &library_read_frontend_edits()).unwrap();
+        let staged = std::fs::read_to_string(dir.join("d/F.mm")).unwrap();
+        assert!(
+            !staged.contains("nmb_library_new(gDevice,bytes,size,false)"),
+            "a data library goes through oneiosLibraryNew"
+        );
+        assert!(
+            !staged.contains("nmb_library_new(gDevice,bytes.bytes,"),
+            "a file library goes through oneiosLibraryNew"
+        );
+        assert_eq!(staged.matches("oneiosLibraryNew(gDevice,").count(), 2);
+        assert!(
+            staged.contains("native-metal: library make %llu ms on %{public}s, %llu KiB from %{public}s: read %llu ms")
+        );
+        assert_eq!(staged.matches("oneiosLibraryTimed(how,length,").count(), 1, "one timing line per make");
+        // lib1: the process's kept library asked before the read, a made one kept
+        assert_eq!(staged.matches("handle=nmb_library_find(device,bytes,length);").count(), 1);
+        assert_eq!(staged.matches("(void)nmb_library_keep(handle);").count(), 1);
+        // lib2: a file's first make from its mapping, before the read; the line has the functions asked and the makes' kinds
+        assert_eq!(staged.matches("handle=nmb_library_new_file(device,path,length,bytes,").count(), 1);
+        assert!(
+            staged.find("nmb_library_new_file(device,path").unwrap()
+                < staged.find("const int fd=open(path,O_RDONLY|O_CLOEXEC);").unwrap()
+        );
+        assert!(staged.contains("functions asked %llu of %llu made; makes from a file's mapping %llu, copied %llu"));
+        assert!(staged.contains("the process's library cache: %{public}s %llu given, %llu not found"));
+        assert!(std::fs::read_to_string(dir.join("d/F.mm"))
+            .unwrap()
+            .contains("if(took>=30000)oneiosSlowWork(this,took);"));
+        assert!(!std::fs::read_to_string(dir.join("d/F.mm")).unwrap().contains("char args[1100]"));
         check_barrier_and_priority(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
+        check_camera_capture(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
+        check_surface_use(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
+        check_gpu_time(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
+        check_surface_copies(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
+        check_imageblock(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
+        check_label(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
+        check_refusals(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
+        check_queue_priority(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
+        check_encode_thread(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
+        // the own kernel calls line's counters are declared before the namespaces that count
+        let staged = std::fs::read_to_string(dir.join("d/F.mm")).unwrap();
+        // the host imports line reads the import counters the pinned frontend declares before it
+        let report = staged.find("static void nbOwnCallsReport() {").unwrap();
+        assert!(staged.find("static std::atomic<uint64_t> gNoCopyAll,").unwrap() < report);
+        for counter in ["gNoCopyReleased", "gSurfaceImportsMade", "gSurfaceImportsReleased"] {
+            assert!(staged.find(counter).unwrap() < report, "{counter} declared after the report");
+        }
+        assert!(
+            staged.find("static std::atomic<uint64_t> gOneiosOwnCalls[3];") < staged.find("namespace displayhold {")
+                && staged.contains("namespace displayhold {")
+        );
+        // The plug-in script applies userland/metal/trace-metal-surfaces.patch to the edited frontend with no fuzz
+        // (patch -F 0): its context must still be there after these edits (when the host has patch(1)).
+        let trace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/metal/trace-metal-surfaces.patch");
+        std::fs::copy(dir.join("d/F.mm"), dir.join("NativeBridgeMetalFrontend.mm")).unwrap();
+        match std::process::Command::new("patch")
+            .args(["-s", "-F", "0", "-p1", "--dry-run", "-d"])
+            .arg(&dir)
+            .arg("-i")
+            .arg(&trace)
+            .output()
+        {
+            Ok(out) => assert!(
+                out.status.success(),
+                "trace-metal-surfaces.patch no longer applies after the edits: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(e) => eprintln!("skipped the trace patch check: no patch(1): {e}"),
+        }
         // Also verify client_cache_edits and pool_row_edits against the pinned NativeAdrenoMetalPlugin.mm.
         let plugin =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeAdrenoMetalPlugin.mm");
@@ -2041,6 +2997,10 @@ mod tests {
             let patched = std::fs::read_to_string(dir.join("d/P.mm")).unwrap();
             assert!(patched.contains("clientPersistentCache(candidates[1], candidates[2]"));
             assert!(patched.contains("if (!device && !usable) {"));
+            // zm68: a missing selector's problem row names the selector whole
+            assert!(patched.contains("oneiosMissing = std::string(\"missing \") + (selector + 1);"));
+            assert!(patched.contains("if (length <= room) strlcpy(shown, detail, room + 1);"));
+            assert!(patched.contains("if (!strcmp(step, \"problem\") && length > room)"));
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2062,6 +3022,61 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// functionConstantsDictionary and the residency sets, as `camera_capture_edits` leaves the frontend: the class and its
+    /// helper before NBFunction's implementation (which answers through it), the set before the device methods that make it.
+    fn check_camera_capture(text: &str) {
+        let helper = text.find("static NSDictionary *nbFunctionConstants(NBFunction *function) {").unwrap();
+        assert!(helper < text.find("@implementation NBFunction\n").unwrap());
+        assert!(
+            text.find("- (NSDictionary *)functionConstantsDictionary {return nbFunctionConstants(self);}").unwrap()
+                > helper
+        );
+        assert!(text
+            .contains("extern \"C\" int64_t nmb_function_constant_count(const NmbFunction *) __attribute__((weak));"));
+        assert!(text.contains("if(!nmb_function_constant_count || !nmb_function_constant_at) {"));
+        let set = text.find("@interface NBResidencySet : NBObject\n").unwrap();
+        assert!(set < text.find("@interface NBDeviceMethods : NSObject\n").unwrap());
+        assert!(set < text.find("- (id)newResidencySetWithDescriptor:(id)d error:(NSError **)error {").unwrap());
+        assert!(text.contains("_allocations=[NSHashTable weakObjectsHashTable]"));
+        assert!(text.contains("- (void)addResidencySet:(id)set {(void)set;}"));
+        assert!(text.contains("- (void)useResidencySet:(id)set {(void)set;}"));
+        assert!(text.contains("{\"NBResidencySet\",\"MTLResidencySet\"}"));
+        assert!(text.contains("- (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface {"));
+        assert!(
+            text.find("static id nbRefusedSpecialization(").unwrap()
+                < text.find("@implementation NBFunction\n").unwrap()
+        );
+        assert_eq!(text.matches("return nbRefusedSpecialization(name,").count(), 3);
+    }
+
+    #[test]
+    fn the_plugin_reads_the_whole_boot_args() {
+        let upstream =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../external/NativeMetal/NativeAdrenoMetalPlugin.mm");
+        let Ok(text) = std::fs::read_to_string(&upstream) else {
+            eprintln!("skipped: no {} (scripts/setup/get-references.sh NativeMetal)", upstream.display());
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("oneios-ios-plugin-bootargs-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::write(dir.join("d/P.mm"), text).unwrap();
+        edit(&dir, "d/P.mm", &boot_args_plugin_edits()).unwrap();
+        let edited = std::fs::read_to_string(dir.join("d/P.mm")).unwrap();
+        assert!(!edited.contains("char args[1024]") && !edited.contains("char args[1100]"));
+        assert_eq!(edited.matches("char args[4096]").count(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn the_camera_capture_edits_apply_once_each() {
+        let dir = std::env::temp_dir().join(format!("oneios-ios-capture-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        let edits = camera_capture_edits();
+        let stand_in: String = edits.iter().map(|(old, _, _)| format!("{old}\n/* between */\n")).collect();
+        std::fs::write(dir.join("d/F.mm"), &stand_in).unwrap();
+        edit(&dir, "d/F.mm", &edits).unwrap();
+        check_camera_capture(&std::fs::read_to_string(dir.join("d/F.mm")).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn the_camera_edits_apply_once_each() {
         let dir = std::env::temp_dir().join(format!("oneios-ios-frontend-{}", std::process::id()));
@@ -2084,12 +3099,60 @@ mod tests {
         assert!(!text.contains("  NBFunction *rebuilt=zeroRestFunction((NBFunction *)d.computeFunction);"));
         assert!(text.contains("static dispatch_source_t timer=dispatch_source_create("));
         assert!(text.contains("- (BOOL)isCompressed {"));
+        // zm68: CMCapture's photo fusion asks these; each answered nil through the forwarder
+        assert!(text.contains("- (NSUInteger)compressionFeedback {return 0;}"));
+        assert!(text.contains(
+            "@implementation NBComputeEncoder\n- (MTLDispatchType)dispatchType {return MTLDispatchTypeSerial;}\n"
+        ));
+        assert!(text.contains("- (void)insertCompressedTextureReinterpretationFlush {}\n"));
+        // zm66/zm68: a function absent from its library is nil with a log line, not a problem row
+        assert!(text.contains("  if([oneiosWhy containsString:@\"EntryNotFound\"]) {\n"));
+        assert!(text.contains(
+            "  } else noteProblem([NSString stringWithFormat:@\"specialized function %@: %@\",name,oneiosWhy]);\n"
+        ));
+        assert!(!text
+            .contains("noteProblem([NSString stringWithFormat:@\"specialized function %@: %@\",name,lastError()]);"));
         assert!(text.contains("- (id)returnType {return nil;}"));
         assert!(text.contains("- (NSArray *)arguments {return @[];}"));
         assert!(text.contains("- (uint64_t)globalTraceObjectID {"));
         assert!(text.contains("- (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)block {"));
         assert!(text.contains("sel_registerName(\"iosurfaceTextureAlignmentBytes\")"));
-        assert!(text.contains("if(surfaceUseByCommand(surface))"));
+        assert!(text.contains("if(surfaceUseByCommand(surface,buffer))"));
+        assert!(text.contains("NSArray *givenBack=nbSurfacesWrittenAtCommit(_surfaces,_writtenSurfaces);"));
+        assert!(text.contains("@property(atomic) BOOL gpuWritten;"));
+        assert!(text.contains("if(++tick%5==0)nbSurfaceUseReport();"));
+        assert!(text.contains("   trimHeldImports(false);\n   nbFreeTrimTick();"));
+        // the GPU pool tight under low guest free memory (rt 0073): defined before the idle timer, off without the word
+        assert!(text.contains("static void nbFreeTrimTick() {"));
+        assert!(text.find("static void nbFreeTrimTick() {") < text.find("static void watchIdleMemory() {"));
+        assert!(text.contains("strstr(args,\"oneios-gpu-free-trim-mib=\")"));
+        assert!(text.contains("if(!limit || !gDevice || !nmb_device_set_memory_tight)return;"));
+        // perf1/perf2: tight only while the compressor works now (N/4 MiB a second), not from free pages or what it holds
+        assert!(text.contains("if(!tight && freeMib<limit && hot && now>=notBefore){"));
+        // perf4: an entry that frees nothing is undone at once and not tried again for 10 s
+        assert!(text.contains("   (void)nmb_device_set_memory_tight(gDevice,false);\n   notBefore=now+10*NSEC_PER_SEC;idle++;\n   return;"));
+        assert!(text.contains("if((freeMib>=2*limit || now-hotAt>=10*NSEC_PER_SEC) && now-since>=10*NSEC_PER_SEC){"));
+        assert!(text.contains(" const bool hot=packedMibs*4>=limit;\n"));
+        assert!(!text.contains("compressor_page_count"));
+        assert!(!text.contains("if(!tight && freeMib<limit){"));
+        // the host imports line beside it, from the frontend's own import counters
+        assert!(text.contains(
+            "native-metal: 30 s host imports: no-copy buffers +%llu (freed +%llu), surfaces +%llu (freed +%llu)"
+        ));
+        // the own kernel calls line: counters declared before the idle timer and the namespaces that count, one count at
+        // each call site, said every 15th tick
+        let own = text.find("static std::atomic<uint64_t> gOneiosOwnCalls[3];").unwrap();
+        assert!(Some(own) < text.find("static void watchIdleMemory() {"));
+        assert!(text.contains("   static unsigned own;if(++own%15==0)nbOwnCallsReport();"));
+        assert_eq!(text.matches("gOneiosOwnCalls[0].fetch_add(1,").count(), 1);
+        assert_eq!(text.matches("gOneiosOwnCalls[1].fetch_add(1,").count(), 1);
+        assert_eq!(text.matches("gOneiosOwnCalls[2].fetch_add(1,").count(), 2);
+        assert!(text.contains(
+            " gOneiosOwnCalls[0].fetch_add(1,std::memory_order_relaxed);   // OneiOS: the own kernel calls line\n uint32_t in[4]={0x4e544e4cu,0x7200+10};"
+        ));
+        assert!(text.contains(
+            "native-metal: 30 s own kernel calls: display holds %llu, surface tickets %llu, completion hops %llu"
+        ));
         assert!(text.contains("if(!tQuietProblems)"));
         assert!(text.contains("nbRegionRows(_descriptor.format,r.size.height)"));
         assert!(text.contains("nmb_texture_new_swizzle("));
@@ -2281,7 +3344,607 @@ fn pool_row_edits() -> Vec<(&'static str, String, &'static str)> {
             "        startPassReporter(port);\n        startMemoryWriter();\n        oneios_gpu_pool_row_start(port);\n".into(),
             "a client's command pool row",
         ),
+        (
+            concat!(
+                "        if (!strncmp(detail, \"native-metal: \", 14)) detail += 14;\n",
+                "        char shown[48];\n",
+                "        const size_t length = strlen(detail);\n",
+                "        if (length <= 46) strlcpy(shown, detail, sizeof shown);\n",
+                "        else snprintf(shown, sizeof shown, \"%.18s~%s\", detail, detail + length - 27);\n",
+            ),
+            concat!(
+                "        if (!strncmp(detail, \"native-metal: \", 14)) detail += 14;\n",
+                "        // OneiOS (oneios-tool ios metal-stage-edit, zm68: \"missing NBComputeE~etationFlush (answered nil)\" named\n",
+                "        // neither the class nor the selector, and the process ended before the rest's rows): a missing selector's\n",
+                "        // row is `missing <selector>`, its class and \"(answered nil)\" dropped (iOS's log keeps them), and a problem\n",
+                "        // row shows up to the 55 characters the row has after its step.\n",
+                "        std::string oneiosMissing;\n",
+                "        if (!strncmp(detail, \"missing \", 8)) {\n",
+                "            if (const char *selector = strchr(detail + 8, ' ')) {\n",
+                "                oneiosMissing = std::string(\"missing \") + (selector + 1);\n",
+                "                const size_t answered = oneiosMissing.find(\" (answered nil)\");\n",
+                "                if (answered != std::string::npos) oneiosMissing.erase(answered);\n",
+                "                detail = oneiosMissing.c_str();\n",
+                "            }\n",
+                "        }\n",
+                "        const size_t room = !strcmp(step, \"problem\") ? 55 : 46;\n",
+                "        char shown[56];\n",
+                "        const size_t length = strlen(detail);\n",
+                "        if (length <= room) strlcpy(shown, detail, room + 1);\n",
+                "        else snprintf(shown, sizeof shown, \"%.18s~%s\", detail, detail + length - 27);\n",
+            )
+            .into(),
+            "a problem row names a missing selector whole (zm68), up to 55 characters",
+        ),
+        (
+            "        if (!strcmp(step, \"problem\") && length > 46)\n",
+            "        if (!strcmp(step, \"problem\") && length > room)   // OneiOS: a problem shown whole has no parts\n".into(),
+            "a problem row shown whole sends no continuation rows",
+        ),
     ]
+}
+
+/// The plug-in's own readers of `kern.bootargs` (upstream's `ca-triple-buffer=1`, `bootArgSet`, `sheng-tu-debug=`) asked
+/// for at most 1023 or 1099 bytes, so `sysctlbyname` failed with ENOMEM on a longer line and the word read as absent:
+/// the S25 Ultra's boot-args are 1113 bytes (zm50; docs/gpu.md, "The boot-args read whole"). 4096, all the kernel keeps.
+fn boot_args_plugin_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        (
+            "    char args[1024] = {};\n    size_t size = sizeof(args) - 1;\n    if (strcmp(getprogname(), \"backboardd\") || sysctlbyname(\"kern.bootargs\", args, &size, nullptr, 0) || !strstr(args, \"ca-triple-buffer=1\"))\n",
+            "    char args[4096] = {};\n    size_t size = sizeof(args) - 1;\n    if (strcmp(getprogname(), \"backboardd\") || sysctlbyname(\"kern.bootargs\", args, &size, nullptr, 0) || !strstr(args, \"ca-triple-buffer=1\"))\n".into(),
+            "ca-triple-buffer= reads the whole boot-args (4096 bytes)",
+        ),
+        (
+            "static bool bootArgSet(const char *key) {\n    char args[1100] = {};\n",
+            "static bool bootArgSet(const char *key) {\n    char args[4096] = {};\n".into(),
+            "bootArgSet reads the whole boot-args (4096 bytes)",
+        ),
+        (
+            "            char args[1100] = {};\n            size_t size = sizeof args - 1;\n            if (sysctlbyname(\"kern.bootargs\", args, &size, nullptr, 0) == 0)\n                if (const char *at = strstr(args, \"sheng-tu-debug=\")) {\n",
+            "            char args[4096] = {};\n            size_t size = sizeof args - 1;\n            if (sysctlbyname(\"kern.bootargs\", args, &size, nullptr, 0) == 0)\n                if (const char *at = strstr(args, \"sheng-tu-debug=\")) {\n".into(),
+            "sheng-tu-debug= reads the whole boot-args (4096 bytes)",
+        ),
+    ]
+}
+
+/// The surface ID under a two-plane YCbCr texture's converted image and the always-on refusal of a placed heap texture
+/// (zm51, docs/gpu.md "The surfaces under the converted images" and "Textures in a Shared heap"):
+/// - a two-plane surface's import is named by its IOSurface ID for the rt bridge at each texture over it
+///   (`textureOnSurface`, `nmb_buffer_set_surface_id`, weak: an older bridge has none), which keys rt 0049's shared images on it, not on the mapped address, and counts the surfaces under
+///   the images (the GY row);
+/// - `-[NBHeap textureWithDescriptor:offset:]` at an explicit offset gives the caller nil when rt refuses the placement,
+///   and only said so under log-gpu (GLOG): CMImaging's FigMetalAllocator then failed its photo pyramids with no line of
+///   ours (zm51). Said now always, the first 8 and every 256th, with the reason and the texture.
+fn surface_heap_frontend_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        (
+            "static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger plane,NSUInteger offset,NSUInteger row) {\n",
+            concat!(
+                "// OneiOS (oneios-tool ios metal-stage-edit): the import named by its IOSurface ID (rt bridge; weak, an older one has none).\n",
+                "extern \"C\" void nmb_buffer_set_surface_id(NmbBuffer *,uint32_t) __attribute__((weak));\n",
+                "static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger plane,NSUInteger offset,NSUInteger row) {\n",
+                " if(buffer && surface && nmb_buffer_set_surface_id)nmb_buffer_set_surface_id(buffer.handle,IOSurfaceGetID(surface));\n",
+            )
+            .into(),
+            "textureOnSurface names the surface import by its IOSurface ID for rt (nmb_buffer_set_surface_id, weak)",
+        ),
+        (
+            "  GLOG(@\"native-metal: heap texture refused: %@ | fmt",
+            concat!(
+                "  // OneiOS: a placed texture (an explicit offset) that rt refuses comes back nil: said always, the first 8 and every 256th.\n",
+                "  static std::atomic<uint64_t> placedRefused{0};\n",
+                "  if(offset!=UINT64_MAX){const uint64_t n=++placedRefused;if(n<=8 || !(n&255))NBLOG(@\"native-metal: placed heap texture refused, nil to the caller (%llu so far): %@ | fmt %lu %lux%lu L%lu usage %lu at %#llx heap %#lx storage %lu type %lu\",\n",
+                "   (unsigned long long)n,why,(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,(unsigned long)d.usage,\n",
+                "   (unsigned long long)offset,(unsigned long)nmb_heap_size(_handle),(unsigned long)self.storageMode,(unsigned long)_heapType);}\n",
+                "  GLOG(@\"native-metal: heap texture refused: %@ | fmt",
+            )
+            .into(),
+            "a placed heap texture's refusal is said always (NBLOG, the first 8 and every 256th)",
+        ),
+    ]
+}
+
+/// The process's GPU time per command buffer and label, for the GT and GQ rows (`userland/metal/CommandPoolRow.inc`, the
+/// gpu-time-row thread; docs/gpu.md "Where a client's GPU time goes"). zm55: cameracaptured's preview fell to 1.5-6 fps
+/// after each lens switch and no line said whether its GPU work, its encoding or something else took the time (the only GPU
+/// times were the render server's, xnuhost's `frame:` and `gpu:` lines). At each completion the runtime's own timestamps
+/// (`nmb_command_buffer_gpu_time`, `GPUStartTime`/`GPUEndTime`), the time from the command buffer's making to its commit and
+/// its label go into a window, and `native_bridge_metal_gpu_window` reads the window and starts the next.
+fn gpu_time_frontend_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        (
+            "// The runtime's completion: the command buffer's own reference, taken at commit, is given back here.\nstatic void completed(void *context) {\n",
+            concat!(
+                "// OneiOS (oneios-tool ios metal-stage-edit): the GT and GQ rows' window (userland/metal/CommandPoolRow.inc): the command\n",
+                "// buffers completed, their GPU microseconds by the runtime's timestamps, the longest, their making-to-commit microseconds,\n",
+                "// and the same by label for the 16 labels of the most GPU time (an unlabelled one is \"-\").\n",
+                "struct OneiosGpuWindow {uint64_t n=0,gpuUs=0,maxUs=0,encUs=0,cpuUs=0;struct Label {char name[24];uint64_t n,us,maxUs;} labels[16];unsigned used=0;};\n",
+                "static std::mutex &gOneiosGpuWindowLock=*new std::mutex;   // never destroyed (see gAskedLock)\n",
+                "static OneiosGpuWindow gOneiosGpuWindow;\n",
+                "static void oneiosGpuWindowAdd(NBCommandBuffer *commandBuffer) {\n",
+                " const double began=commandBuffer.GPUStartTime,ended=commandBuffer.GPUEndTime;\n",
+                " const uint64_t gpu=began>0 && ended>began?(uint64_t)((ended-began)*1e6):0;\n",
+                " const uint64_t encode=commandBuffer.committedUs>commandBuffer->createdUs?commandBuffer.committedUs-commandBuffer->createdUs:0;\n",
+                " char name[24];NSString *label=commandBuffer.label;const char *text=label.length?label.UTF8String:nullptr;strlcpy(name,text?text:\"-\",sizeof name);\n",
+                " std::lock_guard<std::mutex> lock(gOneiosGpuWindowLock);\n",
+                " OneiosGpuWindow &w=gOneiosGpuWindow;\n",
+                " w.n++;w.gpuUs+=gpu;w.encUs+=encode;if(gpu>w.maxUs)w.maxUs=gpu;\n",
+                " if(commandBuffer->commitTid==commandBuffer->createTid)w.cpuUs+=(uint32_t)(commandBuffer->commitCpu-commandBuffer->createCpu);\n",
+                " unsigned i=0;while(i<w.used && strcmp(w.labels[i].name,name))i++;\n",
+                " if(i==w.used) {\n",
+                "  if(w.used<16)w.used++;else{i=0;for(unsigned j=1;j<16;j++)if(w.labels[j].us<w.labels[i].us)i=j;}\n",
+                "  strlcpy(w.labels[i].name,name,sizeof w.labels[i].name);w.labels[i].n=0;w.labels[i].us=0;w.labels[i].maxUs=0;\n",
+                " }\n",
+                " w.labels[i].n++;w.labels[i].us+=gpu;if(gpu>w.labels[i].maxUs)w.labels[i].maxUs=gpu;\n",
+                "}\n",
+                "// The window since the last call, and a new one begun: [0] command buffers completed, [1] their GPU microseconds, [2] the\n",
+                "// longest one's, [3] their making-to-commit microseconds, and where `count` is 13 or more (rt 0053's GW row, zm60:\n",
+                "// 29.8 s of making-to-commit in 10 s): [4] the encoding thread's CPU microseconds of those made and committed on one\n",
+                "// thread, then over the window, all threads: [5] microseconds in the runtime half of commits (submit: the surfaces'\n",
+                "// seed checks and the runtime's commit), [6] in surfacesync::begin (the kernel's surface tickets), [7] making textures\n",
+                "// over IOSurfaces, [8] surfaces checked and [9] announced as written (oneiosAnnounceSurfaceWrites), [10] microseconds\n",
+                "// in waitUntilCompleted, [11] in waitUntilScheduled, [12] in resource waits. `labels` the three labels of the most GPU\n",
+                "// time, each \"name n us maxUs\" on a line of its own. Returns the words written (4 or 13), 0 where `count` is under 4.\n",
+                "extern \"C\" size_t native_bridge_metal_gpu_window(uint64_t *out,size_t count,char *labels,size_t size) {\n",
+                " if(!out || count<4)return 0;\n",
+                " OneiosGpuWindow w;\n",
+                " {std::lock_guard<std::mutex> lock(gOneiosGpuWindowLock);w=gOneiosGpuWindow;gOneiosGpuWindow=OneiosGpuWindow();}\n",
+                " out[0]=w.n;out[1]=w.gpuUs;out[2]=w.maxUs;out[3]=w.encUs;\n",
+                " size_t words=4;\n",
+                " if(count>=13) {\n",
+                "  static uint64_t last[3];   // one caller, the row's thread\n",
+                "  const uint64_t waits[3]={gTimeWaitCompleted.total.load(),gTimeWaitScheduled.total.load(),gTimeResourceWait.total.load()};\n",
+                "  out[4]=w.cpuUs;out[5]=gOneiosSubmitUs.exchange(0);out[6]=gOneiosSyncUs.exchange(0);out[7]=gOneiosSurfaceTextureUs.exchange(0);\n",
+                "  out[8]=gOneiosSurfacesChecked.exchange(0);out[9]=gOneiosSurfacesAnnounced.exchange(0);\n",
+                "  for(int i=0;i<3;i++){out[10+i]=waits[i]-last[i];last[i]=waits[i];}\n",
+                "  words=13;\n",
+                " }\n",
+                " if(labels && size) {\n",
+                "  labels[0]=0;size_t at=0;\n",
+                "  std::sort(w.labels,w.labels+w.used,[](const OneiosGpuWindow::Label &a,const OneiosGpuWindow::Label &b){return a.us>b.us;});\n",
+                "  for(unsigned i=0;i<w.used && i<3;i++) {\n",
+                "   const int n=snprintf(labels+at,size-at,\"%s %llu %llu %llu\\n\",w.labels[i].name,(unsigned long long)w.labels[i].n,\n",
+                "    (unsigned long long)w.labels[i].us,(unsigned long long)w.labels[i].maxUs);\n",
+                "   if(n<=0 || (size_t)n>=size-at)break;\n",
+                "   at+=(size_t)n;\n",
+                "  }\n",
+                " }\n",
+                " return words;\n",
+                "}\n",
+                "// The runtime's completion: the command buffer's own reference, taken at commit, is given back here.\nstatic void completed(void *context) {\n",
+            )
+            .into(),
+            "the GT and GQ rows' window of GPU time per command buffer and label (native_bridge_metal_gpu_window)",
+        ),
+        (
+            "  gTimeEncodeToCommit.count++;gTimeEncodeToCommit.total+=took;\n",
+            "  gTimeEncodeToCommit.count++;gTimeEncodeToCommit.total+=took;\n  oneiosGpuWindowAdd(commandBuffer);\n".into(),
+            "each completion adds its GPU time to the GT and GQ rows' window",
+        ),
+    ]
+}
+
+/// rt 0053 (2026-12-10, zm59/zm60: cameracaptured decoded 1860-3970 two-plane surfaces a 10 s, GT cp, for 9-30 camera
+/// pictures a second, and its command buffers spent 1.1-29.8 s a 10 s from making to commit, GT enc): the frontend tells rt
+/// when the host wrote a surface (its IOSurface seed moved since a commit last used it: the camera hub's write lock, a CPU
+/// write), so rt decodes a two-plane texture over it once per picture, not at every submission
+/// (`nmb_buffer_host_writes_done`, weak: an older bridge has none; only with METAL2VULKAN_SURFACE_COPIES_KEPT=1, the
+/// boot word oneios-camera-surface-copies=1, cameracaptured on the S25 Ultra's row); and it times a commit's phases for the
+/// GW row (userland/metal/CommandPoolRow.inc): the runtime half (submit), surfacesync::begin, and making textures over
+/// IOSurfaces.
+fn surface_copies_frontend_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        (
+            "@property(nonatomic) IOSurfaceRef importedSurface;\n",
+            concat!(
+                "@property(nonatomic) IOSurfaceRef importedSurface;\n",
+                "// OneiOS (oneios-tool ios metal-stage-edit): a surface import's IOSurface seed + 1 at the last commit that used it (0:\n",
+                "// none yet), and whether a commit saw it move, for rt 0053's announcements (oneiosAnnounceSurfaceWrites).\n",
+                "@property(atomic) uint32_t oneiosSeenSeed;\n",
+                "@property(atomic) BOOL oneiosSeedMoves;\n",
+            )
+            .into(),
+            "NBBuffer keeps the seed its surface had at the last commit that used it, and whether it moved (rt 0053)",
+        ),
+        (
+            "static void completed(void *context);\n",
+            concat!(
+                "// OneiOS (oneios-tool ios metal-stage-edit): rt 0053's announcements of the host's writes to surfaces, and the GW\n",
+                "// row's phases of a commit (native_bridge_metal_gpu_window).\n",
+                "static std::atomic<uint64_t> gOneiosSurfacesChecked,gOneiosSurfacesAnnounced,gOneiosSubmitUs,gOneiosSyncUs,gOneiosSurfaceTextureUs;\n",
+                "struct OneiosTimer {std::atomic<uint64_t> &sum;const uint64_t began;\n",
+                " explicit OneiosTimer(std::atomic<uint64_t> &to):sum(to),began(nowUs()){}\n",
+                " ~OneiosTimer(){sum+=nowUs()-began;}};\n",
+                "extern \"C\" void nmb_buffer_host_writes_done(NmbBuffer *) __attribute__((weak));\n",
+                "extern \"C\" uint32_t nmb_buffer_host_bytes_moved(NmbBuffer *, uint64_t) __attribute__((weak));\n",
+                "// Each surface the command buffer uses is announced to rt as written (rt decodes the two-plane textures over it again\n",
+                "// at the next submission that reads them) unless its IOSurface seed is the one the last commit saw and was seen to\n",
+                "// move before. IOSurfaceUnlock of a write lock moves it (the camera hub's frames, any CPU write under a lock); a\n",
+                "// surface whose writer never moves it (another process's GPU, a write without a lock) is announced at every commit and\n",
+                "// decodes at every use, as without rt 0053, and so is an import at its first commit: when in doubt, decode (zm61\n",
+                "// showed stale pictures). Only with METAL2VULKAN_SURFACE_COPIES_KEPT=1 (read once, after RtSwitches set it) and a\n",
+                "// bridge that has the call.\n",
+                "static void oneiosAnnounceSurfaceWrites(NSMutableSet *surfaces) {\n",
+                " static const bool on=[]{const char *v=getenv(\"METAL2VULKAN_SURFACE_COPIES_KEPT\");return v && !strcmp(v,\"1\");}();\n",
+                " // METAL2VULKAN_SURFACE_BYTES_COMPARED=1 (the boot word oneios-render-surface-copies=1, backboardd): a surface of up\n",
+                " // to 256 KiB that would be announced (its seed moved, is new, or never moved) is not where its bytes are those of the\n",
+                " // last look (nmb_buffer_host_bytes_moved, a mark of the bytes kept with the import): zm124, backboardd copied in about\n",
+                " // 8 textures over surfaces a frame, masks and labels whose seed never moves while it looks.\n",
+                " static const bool compared=[]{const char *v=getenv(\"METAL2VULKAN_SURFACE_BYTES_COMPARED\");return v && !strcmp(v,\"1\");}();\n",
+                " if(!on || !nmb_buffer_host_writes_done || !surfaces.count)return;\n",
+                " for(NBTexture *texture in surfaces) {\n",
+                "  // the import: -buffer is nil for a texture over a surface (zm61: an 0/0, every surface skipped and never announced)\n",
+                "  NBBuffer *buffer=texture.surfaceImport;IOSurfaceRef surface=texture.surface;\n",
+                "  if(!surface || !buffer.handle)continue;\n",
+                "  gOneiosSurfacesChecked++;\n",
+                "  const uint32_t seed=IOSurfaceGetSeed(surface)+1,seen=buffer.oneiosSeenSeed;\n",
+                "  if(seen && seen!=seed)buffer.oneiosSeedMoves=YES;\n",
+                "  if(seen==seed && buffer.oneiosSeedMoves)continue;\n",
+                "  if(compared && nmb_buffer_host_bytes_moved && !nmb_buffer_host_bytes_moved(buffer.handle,256u<<10)){buffer.oneiosSeenSeed=seed;continue;}\n",
+                "  nmb_buffer_host_writes_done(buffer.handle);gOneiosSurfacesAnnounced++;\n",
+                "  buffer.oneiosSeenSeed=seed;   // after the announcement: a commit that reads it here finds rt told\n",
+                " }\n",
+                "}\n",
+                "static void completed(void *context);\n",
+            )
+            .into(),
+            "rt 0053: a commit announces the surfaces whose seed moved, is new or never moved (oneiosAnnounceSurfaceWrites), and the GW row's timers",
+        ),
+        (
+            "- (void)submit {\n if(!self.encodeFailure) {\n  flushSurfaces(_surfaces);\n",
+            "- (void)submit {\n OneiosTimer oneiosTimed(gOneiosSubmitUs);\n if(!self.encodeFailure) {\n  oneiosAnnounceSurfaceWrites(_surfaces);\n  flushSurfaces(_surfaces);\n".into(),
+            "the runtime half of a commit announces its surfaces' writes and is timed (GW sub)",
+        ),
+        (
+            " surfaceTicket=surfacesync::begin(_surfaces,_writtenSurfaces);   // before the commit returns: the caller may lock a surface next\n",
+            " {OneiosTimer oneiosTimed(gOneiosSyncUs);surfaceTicket=surfacesync::begin(_surfaces,_writtenSurfaces);}   // before the commit returns: the caller may lock a surface next\n".into(),
+            "a commit's surface tickets are timed (GW sy)",
+        ),
+        (
+            "- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {\n",
+            "- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {\n OneiosTimer oneiosTimed(gOneiosSurfaceTextureUs);   // OneiOS: the GW row's tx\n".into(),
+            "making a texture over an IOSurface is timed (GW tx)",
+        ),
+    ]
+}
+
+/// `setImageblockWidth:height:` on the compute encoder (2026-12-11, zm73-zm75: every photograph green, the fused
+/// output Y 0 but one texel of each 32 by 32 block). The frontend had no such method; the encoder declares
+/// `MTLComputeCommandEncoder`, so the protocol gave the selector its signature, `missingSignature` never saw it and
+/// `forwardInvocation:` dropped the call without a word. rt then ran every kernel's explicit imageblock 1 by 1 (Metal's
+/// size for an encoder that never sets one): NRF's `LTM` (imageblock 32x32, threadgroups 16x16) stages its luma 2x2 a
+/// thread in the imageblock and thread 0 writes the slice of the imageblock's size, 1x1, so one luma texel of each
+/// 32x32 block reached the output and the rest stayed 0. NRFV4 calls the setter 119 times and CMImaging 84 (the
+/// fusion's kernels, the pyramid's, the warps). Now it goes to rt (`nmb_compute_set_imageblock_size`, the rt bridge,
+/// weak: an older bridge refuses the command buffer, as a tile call does), and a selector the protocol answers but the
+/// object lacks is said once a process (`native-metal: dropped CLASS SELECTOR (no method; answered 0)`).
+fn imageblock_frontend_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        (
+            "static void answerMissing(NSInvocation *invocation) {\n const NSUInteger length=invocation.methodSignature.methodReturnLength;\n",
+            concat!(
+                "// OneiOS (oneios-tool ios metal-stage-edit): a selector the object lacks whose signature its Metal protocol gave\n",
+                "// (missingSignature never saw it) was dropped without a word (zm73-zm75: setImageblockWidth:height:, every photograph\n",
+                "// green). Each one is said once a process, as missingSignature says its own.\n",
+                "static void oneiosNoteDropped(NSInvocation *invocation) {\n",
+                " static std::mutex &lock=*new std::mutex;   // never destroyed (see gAskedLock)\n",
+                " static std::unordered_set<std::string> &seen=*new std::unordered_set<std::string>;\n",
+                " std::string key=std::string(class_getName(object_getClass(invocation.target)))+\" \"+sel_getName(invocation.selector);\n",
+                " {std::lock_guard<std::mutex> hold(lock);if(!seen.insert(key).second)return;}\n",
+                " os_log(OS_LOG_DEFAULT,\"native-metal: dropped %{public}s (no method; answered 0)\",key.c_str());\n",
+                "}\n",
+                "// setImageblockWidth:height: (the rt bridge's abi/command.rs); weak: an older bridge has none.\n",
+                "extern \"C\" bool nmb_compute_set_imageblock_size(NmbEncoder *,uint32_t,uint32_t) __attribute__((weak));\n",
+                "static void answerMissing(NSInvocation *invocation) {\n",
+                " oneiosNoteDropped(invocation);\n",
+                " const NSUInteger length=invocation.methodSignature.methodReturnLength;\n",
+            )
+            .into(),
+            "a selector the objects lack is said once a process even where the protocol gave its signature (zm73-zm75's setImageblockWidth:height:)",
+        ),
+        (
+            "- (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {\n ENCODE([self check:nmb_compute_set_threadgroup_memory(self.handle,(uint32_t)n,(uint32_t)i) what:\"setThreadgroupMemoryLength\"]);\n}\n",
+            concat!(
+                "- (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {\n ENCODE([self check:nmb_compute_set_threadgroup_memory(self.handle,(uint32_t)n,(uint32_t)i) what:\"setThreadgroupMemoryLength\"]);\n}\n",
+                "// OneiOS (oneios-tool ios metal-stage-edit): the explicit imageblock's size of the later dispatches. Without it rt runs\n",
+                "// every imageblock 1 by 1 and a kernel that writes its imageblock's slice writes one texel a threadgroup (zm73-zm75).\n",
+                "- (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h {\n",
+                " if(!nmb_compute_set_imageblock_size){[self.commandBuffer refuse:@\"setImageblockWidth:height: needs a newer rt bridge\"];return;}\n",
+                " ENCODE([self check:nmb_compute_set_imageblock_size(self.handle,(uint32_t)w,(uint32_t)h) what:\"setImageblockWidth:height:\"]);\n",
+                "}\n",
+            )
+            .into(),
+            "the compute encoder sets its imageblock size in rt (setImageblockWidth:height:, zm73-zm75's green photographs)",
+        ),
+    ]
+}
+
+/// A command buffer's label reaches the rt bridge (`nmb_command_buffer_set_label`, weak), for the GPU readback tool's
+/// `oneios-gpu-stat-labels=` (the bridge's `stat.rs`, docs/gpu.md "The GPU readback tool"): NRF's fusion runs in labelled
+/// command buffers, and the tool reads back every dispatch and pass of the first one a label names. With the tool off
+/// the bridge reads one `OnceLock` and returns.
+fn label_frontend_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        (
+            "extern \"C\" bool nmb_compute_set_imageblock_size(NmbEncoder *,uint32_t,uint32_t) __attribute__((weak));\n",
+            concat!(
+                "extern \"C\" bool nmb_compute_set_imageblock_size(NmbEncoder *,uint32_t,uint32_t) __attribute__((weak));\n",
+                "// A command buffer's label, for the GPU readback tool (the rt bridge's stat.rs); weak: an older bridge has none.\n",
+                "extern \"C\" void nmb_command_buffer_set_label(NmbCommandBuffer *,const char *) __attribute__((weak));\n",
+            )
+            .into(),
+            "the rt bridge's label call is declared (the GPU readback tool)",
+        ),
+        (
+            "// IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer",
+            concat!(
+                "// OneiOS (oneios-tool ios metal-stage-edit): the label also reaches the rt bridge, for oneios-gpu-stat-labels=.\n",
+                "- (void)setLabel:(NSString *)label {[super setLabel:label];if(nmb_command_buffer_set_label && self.handle)nmb_command_buffer_set_label(self.handle,label.UTF8String);}\n",
+                "// IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer",
+            )
+            .into(),
+            "a command buffer's label reaches the rt bridge (the GPU readback tool)",
+        ),
+    ]
+}
+
+/// Each Metal queue's own `setGPUPriority:` and `setBackgroundGPUPriority:` (2026-12-12). The pinned frontend logs the
+/// process's first ask alone and gives every ask to Turnip for the whole process; zm153's log has cameracaptured asking
+/// `setGPUPriority:4` and no line says of which queue, nor what its other queues asked. Each queue now keeps its last
+/// asks; a changed one is logged with the queue and its label (`native-metal: setGPUPriority:4 of queue 0x... (label),
+/// its ask before -1`, at most 64 lines a process) and given to the rt bridge (`nmb_queue_set_gpu_priority`, weak: an
+/// older bridge has none), where rt 0062 keeps a lowered queue to one submission in flight
+/// (`METAL2VULKAN_QUEUE_YIELD_MS`). The process-wide forward and the answer NO stay as they were.
+fn queue_priority_frontend_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        (
+            "extern \"C\" void nmb_command_buffer_set_label(NmbCommandBuffer *,const char *) __attribute__((weak));\n",
+            concat!(
+                "extern \"C\" void nmb_command_buffer_set_label(NmbCommandBuffer *,const char *) __attribute__((weak));\n",
+                "// A queue's own setGPUPriority: (background 0) or setBackgroundGPUPriority: (1), for rt 0062's yielding queues;\n",
+                "// weak: an older bridge has none.\n",
+                "extern \"C\" void nmb_queue_set_gpu_priority(NmbQueue *,uint32_t,uint32_t) __attribute__((weak));\n",
+            )
+            .into(),
+            "the rt bridge's per-queue priority call is declared",
+        ),
+        (
+            "@interface NBQueue : NBObject\n@property(nonatomic) NmbQueue *handle;\n",
+            concat!(
+                "@interface NBQueue : NBObject\n@property(nonatomic) NmbQueue *handle;\n",
+                "// OneiOS (oneios-tool ios metal-stage-edit): the queue's last setGPUPriority: and setBackgroundGPUPriority:, each\n",
+                "// plus one; 0 while it asked none.\n",
+                "@property(nonatomic) uint32_t oneiosAskFg,oneiosAskBg;\n",
+            )
+            .into(),
+            "a queue keeps its own last priority asks",
+        ),
+        (
+            "@implementation NBQueue\n",
+            concat!(
+                "// OneiOS (oneios-tool ios metal-stage-edit): a queue's ask that differs from its last is logged with the queue\n",
+                "// (at most 64 lines a process) and given to the rt bridge, which keeps a lowered queue to one submission in\n",
+                "// flight where METAL2VULKAN_QUEUE_YIELD_MS is set (rt 0062).\n",
+                "static void oneiosQueueAsk(NBQueue *queue,uint32_t priority,uint32_t background) {\n",
+                " static std::atomic<uint32_t> lines{0};\n",
+                " const uint32_t before=background?queue.oneiosAskBg:queue.oneiosAskFg;\n",
+                " if(before==priority+1)return;\n",
+                " if(background)queue.oneiosAskBg=priority+1;else queue.oneiosAskFg=priority+1;\n",
+                " if(lines.fetch_add(1)<64)NBLOG(@\"native-metal: %s:%u of queue %p (%@), its ask before %d\",background?\"setBackgroundGPUPriority\":\"setGPUPriority\",priority,queue,queue.label?:@\"-\",(int)before-1);\n",
+                " if(nmb_queue_set_gpu_priority && queue.handle)nmb_queue_set_gpu_priority(queue.handle,priority,background);\n",
+                "}\n",
+                "@implementation NBQueue\n",
+            )
+            .into(),
+            "each queue's changed priority ask is logged and reaches the rt bridge",
+        ),
+        (
+            " gAskFg.store((uint32_t)priority);\n nbForwardPriority((uint32_t)priority,0xffffffffu);\n",
+            " oneiosQueueAsk(self,(uint32_t)priority,0);\n gAskFg.store((uint32_t)priority);\n nbForwardPriority((uint32_t)priority,0xffffffffu);\n"
+                .into(),
+            "setGPUPriority: notes the queue's own ask",
+        ),
+        (
+            " gAskBg.store((uint32_t)priority);\n nbForwardPriority(0xffffffffu,(uint32_t)priority);\n",
+            " oneiosQueueAsk(self,(uint32_t)priority,1);\n gAskBg.store((uint32_t)priority);\n nbForwardPriority(0xffffffffu,(uint32_t)priority);\n"
+                .into(),
+            "setBackgroundGPUPriority: notes the queue's own ask",
+        ),
+    ]
+}
+
+/// `EncodeThread` conditional wakes in `NativeBridgeMetalFrontend.mm` (2026-12-12): each `encodeFlush()` (every
+/// `endEncoding`, every 64 calls, `commit`) and each finished batch signalled a condition variable, a
+/// `psynch_cvsignal` trap (about 8 us here, zm189 `oneios-perf` bsd 304) even while the worker was busy draining or no
+/// one waited. The batch size (64) and the flush at `endEncoding` stay as they were, so the worker still starts on an
+/// encoder while the app records the next one.
+/// - Tracks `workerWaiting` and `drainWaiters` under `t.lock` so `t.work.notify_one()` is called only when the encode
+///   worker is actually waiting, and `t.idle.notify_all()` is called only when a drainer is waiting.
+/// A Metal call that blocks its thread long (2026-12-13): ig2 and chk1 have Instagram's main thread held 1.1 s at the
+/// start of a story recording, with Core Image's queues made inside that second and no line saying whether a library,
+/// function or pipeline make (MSL/AIR -> SPIR-V -> Turnip), a shader compile, or a `waitUntilCompleted`/resource wait
+/// held it. Each such wait already goes through `Timed::add`; one that takes at least 30 ms on the main thread, or
+/// 100 ms on another, is now said (`native-metal: slow pipeline make: 312 ms on the main thread (3 so far)`): the first
+/// 40 of a process, then every 100th. Unified log only (not a problem row); costs nothing for a fast call.
+fn slow_work_frontend_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        (
+            " void add(uint64_t began){const uint64_t took=nowUs()-began;count++;total+=took;uint64_t seen=slowest.load();while(took>seen && !slowest.compare_exchange_weak(seen,took)){}}};\n",
+            concat!(
+                " void add(uint64_t began){const uint64_t took=nowUs()-began;count++;total+=took;uint64_t seen=slowest.load();while(took>seen && !slowest.compare_exchange_weak(seen,took)){}\n",
+                "  if(took>=30000)oneiosSlowWork(this,took);}};\n",
+            )
+            .into(),
+            "a Metal call that held its thread 30 ms (main) or 100 ms (other) is said (native-metal: slow ...)",
+        ),
+        (
+            "struct Timed {std::atomic<uint64_t> count{0},total{0},slowest{0};\n",
+            concat!(
+                "static void oneiosSlowWork(const void *timed,uint64_t tookUs);\n",
+                "struct Timed {std::atomic<uint64_t> count{0},total{0},slowest{0};\n",
+            )
+            .into(),
+            "the slow Metal call's line is declared before Timed",
+        ),
+        (
+            "static Timed gTimeSurfaceFlush;\n",
+            concat!(
+                "static Timed gTimeSurfaceFlush;\n",
+                "// OneiOS (oneios-tool ios metal-stage-edit): which Metal call held a thread (Instagram's 1.1 s main-thread stall, ig2).\n",
+                "static void oneiosSlowWork(const void *timed,uint64_t tookUs) {\n",
+                " const bool main=pthread_main_np()!=0;\n",
+                " if(!main && tookUs<100000)return;\n",
+                " const char *what=timed==&gTimePipeline?\"pipeline make\":timed==&gTimeLibrary?\"library make\":timed==&gTimeFunction?\"function make\":\n",
+                "  timed==&gTimeCompile?\"shader compile\":timed==&gTimeWaitCompleted?\"waitUntilCompleted\":timed==&gTimeWaitScheduled?\"waitUntilScheduled\":\n",
+                "  timed==&gTimeResourceWait?\"resource wait\":timed==&gTimeSurfaceFlush?\"surface flush\":nullptr;\n",
+                " if(!what)return;   // encode to commit: not a wait\n",
+                " static std::atomic<uint64_t> said{0};\n",
+                " const uint64_t n=++said;\n",
+                " if(n>40 && n%100)return;\n",
+                " os_log(OS_LOG_DEFAULT,\"native-metal: slow %{public}s: %llu ms on %{public}s (%llu so far)\",what,(unsigned long long)(tookUs/1000),\n",
+                "        main?\"the main thread\":\"another thread\",(unsigned long long)n);\n",
+                "}\n",
+            )
+            .into(),
+            "the slow Metal call's line: which wait, how long, on which thread",
+        ),
+    ]
+}
+
+fn encode_thread_frontend_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        (
+            concat!(
+                "struct EncodeThread {\n",
+                " std::mutex lock;\n",
+                " std::condition_variable work,idle;\n",
+                " std::deque<EncodeBatch *> batches;\n",
+                " std::vector<EncodeBatch *> spare;\n",
+                " uint64_t queued=0,done=0;\n",
+                "};\n",
+            ),
+            concat!(
+                "struct EncodeThread {\n",
+                " std::mutex lock;\n",
+                " std::condition_variable work,idle;\n",
+                " std::deque<EncodeBatch *> batches;\n",
+                " std::vector<EncodeBatch *> spare;\n",
+                " uint64_t queued=0,done=0;\n",
+                " // OneiOS (oneios-tool ios metal-stage-edit): conditional condvar wake state (under lock).\n",
+                " bool workerWaiting=false;\n",
+                " uint32_t drainWaiters=0;\n",
+                "};\n",
+            )
+            .into(),
+            "EncodeThread tracks workerWaiting and drainWaiters under lock",
+        ),
+        (
+            "    t.work.wait(lock,[&]{return !t.batches.empty();});\n",
+            concat!(
+                "    if(t.batches.empty()) {\n",
+                "     t.workerWaiting=true;\n",
+                "     t.work.wait(lock,[&]{return !t.batches.empty();});\n",
+                "     t.workerWaiting=false;\n",
+                "    }\n",
+            )
+            .into(),
+            "EncodeThread worker marks workerWaiting while sleeping on t.work",
+        ),
+        (
+            "    lock.lock();t.spare.push_back(batch);t.done++;t.idle.notify_all();\n",
+            "    lock.lock();t.spare.push_back(batch);t.done++;if(t.drainWaiters)t.idle.notify_all();\n".into(),
+            "EncodeThread worker only signals t.idle when drainWaiters > 0",
+        ),
+        (
+            concat!(
+                " {std::lock_guard<std::mutex> lock(t.lock);t.batches.push_back(tBatch);t.queued++;tBatch=nullptr;}\n",
+                " t.work.notify_one();\n",
+            ),
+            concat!(
+                " bool wake=false;\n",
+                " {std::lock_guard<std::mutex> lock(t.lock);t.batches.push_back(tBatch);t.queued++;tBatch=nullptr;if(t.workerWaiting){t.workerWaiting=false;wake=true;}}\n",
+                " if(wake)t.work.notify_one();\n",
+            )
+            .into(),
+            "encodeFlush only signals t.work when workerWaiting is true",
+        ),
+        (
+            " t.idle.wait(lock,[&]{return t.done>=target;});\n",
+            concat!(
+                " if(t.done<target) {\n",
+                "  t.drainWaiters++;\n",
+                "  t.idle.wait(lock,[&]{return t.done>=target;});\n",
+                "  t.drainWaiters--;\n",
+                " }\n",
+            )
+            .into(),
+            "encodeDrain tracks drainWaiters around t.idle.wait",
+        ),
+    ]
+}
+
+/// The GF row (userland/metal/CommandPoolRow.inc, 2026-12-12): the command buffers that ended without their work done,
+/// and why. zm126 (`oneios-surface-in-place=2`): the render server's frames reached the GPU in a few of each hundred
+/// for seven minutes (`oneios-gpu-report: frames +0` beside 43-1195 display frames a 10 s), its render targets piled
+/// up to the task's limit (`GK rt 15979/2703M`), and xnuhost.log had no line for it: the frontend's `command buffer
+/// refused:` lines go to iOS's log alone. The frontend counts each refusal of its own (`-refuse:`: an encoder the
+/// runtime did not make, a commit it did not take) and each command buffer the runtime completed with an error, and
+/// keeps the first reason since the row last read them (`native_bridge_metal_refusals`).
+fn refusal_frontend_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        (
+            "static void completed(void *context);\nstatic void scheduled(void *context);\n",
+            concat!(
+                "static void completed(void *context);\nstatic void scheduled(void *context);\n",
+                "// OneiOS (oneios-tool ios metal-stage-edit): the GF row (userland/metal/CommandPoolRow.inc): the command buffers that\n",
+                "// ended without their work done (a refusal of the frontend's, or the runtime's error at the completion), and the\n",
+                "// first reason since the row last read them.\n",
+                "static std::atomic<uint64_t> gOneiosRefused;\n",
+                "static std::mutex &gOneiosRefusedLock=*new std::mutex;   // never destroyed (see gAskedLock)\n",
+                "static char gOneiosRefusedWhy[48];\n",
+                "static void oneiosNoteRefusal(const char *what) {\n",
+                " gOneiosRefused++;\n",
+                " std::lock_guard<std::mutex> lock(gOneiosRefusedLock);\n",
+                " if(!gOneiosRefusedWhy[0])strlcpy(gOneiosRefusedWhy,what?what:\"?\",sizeof gOneiosRefusedWhy);\n",
+                "}\n",
+                "extern \"C\" uint64_t native_bridge_metal_refusals(char *why,size_t size) {\n",
+                " std::lock_guard<std::mutex> lock(gOneiosRefusedLock);\n",
+                " if(why && size){strlcpy(why,gOneiosRefusedWhy,size);gOneiosRefusedWhy[0]=0;}\n",
+                " return gOneiosRefused.load();\n",
+                "}\n",
+            )
+            .into(),
+            "the GF row's count of command buffers that ended without their work, and the first reason",
+        ),
+        (
+            " if(!self.encodeFailure){self.encodeFailure=what;NBLOG(@\"native-metal: command buffer refused: %@\",what);}\n",
+            " if(!self.encodeFailure){self.encodeFailure=what;NBLOG(@\"native-metal: command buffer refused: %@\",what);oneiosNoteRefusal(what.UTF8String);}\n"
+                .into(),
+            "a refused command buffer is counted for the GF row",
+        ),
+        (
+            " surfacesync::end(surfaceTicket);   // its GPU work is done: a lock of its surfaces waits for it no more\n",
+            concat!(
+                " surfacesync::end(surfaceTicket);   // its GPU work is done: a lock of its surfaces waits for it no more\n",
+                " // OneiOS: a command buffer the runtime completed with an error, for the GF row.\n",
+                " if(!self.failedLocally && _handle && nmb_command_buffer_status(_handle)==MTLCommandBufferStatusError) {\n",
+                "  char oneiosWhy[48]={};nmb_command_buffer_error(_handle,oneiosWhy,sizeof oneiosWhy);\n",
+                "  oneiosNoteRefusal(oneiosWhy[0]?oneiosWhy:\"runtime error\");\n",
+                " }\n",
+            )
+            .into(),
+            "a command buffer the runtime completed with an error is counted for the GF row",
+        ),
+    ]
+}
+
+/// The frontend's reader of `kern.bootargs` (upstream's `sheng-gpu-sample=1`), as [`boot_args_plugin_edits`].
+fn boot_args_frontend_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![(
+        "  char args[1100]={};size_t size=sizeof args-1;\n  return !sysctlbyname(\"kern.bootargs\",args,&size,NULL,0) && strstr(args,\"sheng-gpu-sample=1\");\n",
+        "  char args[4096]={};size_t size=sizeof args-1;\n  return !sysctlbyname(\"kern.bootargs\",args,&size,NULL,0) && strstr(args,\"sheng-gpu-sample=1\");\n".into(),
+        "sheng-gpu-sample= reads the whole boot-args (4096 bytes)",
+    )]
 }
 
 /// Persistent shader-cache directory fallback for clients whose confstr temp directory is emptied at boot
@@ -2403,6 +4066,156 @@ fn client_cache_edits() -> Vec<(&'static str, String, &'static str)> {
             )
             .into(),
             "clientDevice tries persistent $HOME/Library/Caches/<app>/m2v before emptied/unwritable temp dirs",
+        ),
+    ]
+}
+
+/// A library's bytes read in large requests before the runtime's make copies them (ig6, 2026-12-13). The make copies the
+/// whole metallib (the runtime keeps its own bytes); from a file opened as a mapping (`newLibraryWithFile:`, `URL:`,
+/// `newDefaultLibrary...`) that copy faulted the file in one page at a time: ig5's Instagram story camera made 36 libraries
+/// at 336-511 ms each on other threads (`native-metal: slow library make`), four at once finishing one after another,
+/// while the system volume served 32250 requests of about 5 KiB in 10 s (`oneios-disk: systemos +32250 requests ...
+/// 158784 KiB`) and Instagram took 106487 page faults (2.5 s) in 30 s; the parse itself is 2-5 ms on the PC (rt 0074). A
+/// file of 64 KiB or more is now read with `pread` into a buffer the make copies (the file's own mapping stays the
+/// library's storage, untouched until a Core Image tag or a function's bitcode is read from it); bytes handed in as data
+/// are asked in ahead with `madvise(MADV_WILLNEED)` (the kernel reads a mapped file's pages in clusters). Off with the
+/// boot argument `oneios-library-read=0` (the make copies from the mapping as before). ig7 (all1: the makes still took
+/// 101-701 ms with ig6) says where a slow make's time goes, as the slow line is said (30 ms main, 100 ms other):
+/// `native-metal: library make T ms on another thread, K KiB from a file read: read R ms, make (copy and parse) M ms;
+/// thread cpu C ms; task faults +F, page-ins +P (N so far)` (task faults and page-ins are the whole task's).
+/// lib1 (trap2/blob0: Instagram made its 749-4935 KiB libraries several times in each process, 300-706 ms each): a make
+/// first asks the bridge for the library made before in this process from the same bytes (`nmb_library_find`, rt 0074's
+/// `quick_key`), and keeps what it made (`nmb_library_keep`); the line ends `the process's library cache: on, H given, M
+/// not found, K kept (X MiB), E let go` (`oneios-library-cache=0`: off, every make as before).
+fn library_read_frontend_edits() -> Vec<(&'static str, String, &'static str)> {
+    vec![
+        (
+            "static Timed gTimeSurfaceFlush;\n",
+            concat!(
+                "static Timed gTimeSurfaceFlush;\n",
+                "// OneiOS (oneios-tool ios metal-stage-edit, ig6): a library's bytes read in large requests, not faulted in a page\n",
+                "// at a time by the make's copy (ig5: Instagram's story camera made 36 libraries at 336-511 ms each, the system\n",
+                "// volume serving 32250 requests of about 5 KiB in 10 s). oneios-library-read=0: from the mapping as before.\n",
+                "static bool oneiosLibraryReadOn() {\n",
+                " static const bool on=[]{char args[4096]={};size_t n=sizeof args-1;\n",
+                "  if(sysctlbyname(\"kern.bootargs\",args,&n,nullptr,0)!=0)return true;\n",
+                "  return strstr(args,\"oneios-library-read=0\")==nullptr;}();\n",
+                " return on;\n",
+                "}\n",
+                "// OneiOS (ig7): where a slow library make's time goes (all1: ig6's pread left Instagram's makes at 101-701 ms): the\n",
+                "// read, the runtime's make (its copy and parse), this thread's CPU time over both, and the task's faults and\n",
+                "// page-ins over both (the whole task's: other threads' too). Said as the slow line is (30 ms on the main thread,\n",
+                "// 100 ms on another; the first 40 of a process, then every 100th): a fast make costs two thread_info calls and a task_info.\n",
+                "static uint64_t oneiosThreadCpuUs() {\n",
+                " // thread_info of this thread (a Mach call every Metal process makes), not the thread clock: backboardd's sandbox\n",
+                " // denies that system call and ends the process (zm64; check-invariants M-3).\n",
+                " thread_basic_info_data_t info;mach_msg_type_number_t n=THREAD_BASIC_INFO_COUNT;const mach_port_t self=mach_thread_self();\n",
+                " const kern_return_t kr=thread_info(self,THREAD_BASIC_INFO,(thread_info_t)&info,&n);mach_port_deallocate(mach_task_self(),self);\n",
+                " if(kr!=KERN_SUCCESS)return 0;\n",
+                " return (uint64_t)info.user_time.seconds*1000000u+(uint64_t)info.user_time.microseconds+\n",
+                "        (uint64_t)info.system_time.seconds*1000000u+(uint64_t)info.system_time.microseconds;\n",
+                "}\n",
+                "static void oneiosTaskFaults(uint64_t out[2]) {\n",
+                " task_events_info_data_t e;mach_msg_type_number_t n=TASK_EVENTS_INFO_COUNT;\n",
+                " if(task_info(mach_task_self(),TASK_EVENTS_INFO,(task_info_t)&e,&n)==KERN_SUCCESS){out[0]=(uint64_t)(uint32_t)e.faults;out[1]=(uint64_t)(uint32_t)e.pageins;}\n",
+                " else out[0]=out[1]=0;\n",
+                "}\n",
+                "// OneiOS (lib1): a library made once in this process is given again for the same bytes, not copied and parsed\n",
+                "// again (trap2/blob0: Instagram made its 749-4935 KiB libraries several times in each process, 300-706 ms a\n",
+                "// make, +5000-11000 task faults): asked before the bytes are read (nmb_library_find: their header and 32 bytes of\n",
+                "// every 64 KiB), kept after a make (nmb_library_keep). Weak: an older bridge has neither. oneios-library-cache=0:\n",
+                "// every make copies and parses as before.\n",
+                "extern \"C\" NmbLibrary *nmb_library_find(NmbDevice *,const void *,size_t) __attribute__((weak));\n",
+                "extern \"C\" bool nmb_library_keep(const NmbLibrary *) __attribute__((weak));\n",
+                "extern \"C\" size_t nmb_library_cache_counts(uint64_t *,size_t) __attribute__((weak));\n",
+                "// OneiOS (lib2): a library file's first make in a process kept as the file's read-only mapping, not read into a\n",
+                "// buffer and copied again (some 2400 fresh pages for 4.9 MB): its functions' bitcode is faulted in from the page\n",
+                "// cache only when a pipeline compiles it. Weak; null (another size, no plain metallib): read and copied as\n",
+                "// before. oneios-library-map=0: read and copied as before.\n",
+                "extern \"C\" NmbLibrary *nmb_library_new_file(NmbDevice *,const char *,size_t,const void *,size_t) __attribute__((weak));\n",
+                "static bool oneiosLibraryMapOn() {\n",
+                " static const bool on=[]{char args[4096]={};size_t n=sizeof args-1;\n",
+                "  if(sysctlbyname(\"kern.bootargs\",args,&n,nullptr,0)!=0)return true;\n",
+                "  return strstr(args,\"oneios-library-map=0\")==nullptr;}();\n",
+                " return on && nmb_library_new_file;\n",
+                "}\n",
+                "static bool oneiosLibraryCacheOn() {\n",
+                " static const bool on=[]{char args[4096]={};size_t n=sizeof args-1;\n",
+                "  if(sysctlbyname(\"kern.bootargs\",args,&n,nullptr,0)!=0)return true;\n",
+                "  return strstr(args,\"oneios-library-cache=0\")==nullptr;}();\n",
+                " return on && nmb_library_find && nmb_library_keep;\n",
+                "}\n",
+                "static void oneiosLibraryTimed(const char *how,size_t length,uint64_t tookUs,uint64_t readUs,uint64_t makeUs,uint64_t cpuUs,\n",
+                "                               const uint64_t faultsBegan[2]) {\n",
+                " const bool main=pthread_main_np()!=0;\n",
+                " if(tookUs<(main?30000u:100000u))return;\n",
+                " static std::atomic<uint64_t> said{0};\n",
+                " const uint64_t n=++said;\n",
+                " if(n>40 && n%100)return;\n",
+                " uint64_t faults[2];oneiosTaskFaults(faults);\n",
+                " uint64_t kept[9]={};const bool cache=oneiosLibraryCacheOn() && nmb_library_cache_counts && nmb_library_cache_counts(kept,9)>=5;\n",
+                " os_log(OS_LOG_DEFAULT,\"native-metal: library make %llu ms on %{public}s, %llu KiB from %{public}s: read %llu ms, make (copy and parse) %llu ms; \"\n",
+                "        \"thread cpu %llu ms; task faults +%llu, page-ins +%llu (%llu so far); the process's library cache: %{public}s %llu given, %llu not found, \"\n",
+                "        \"%llu kept (%llu MiB), %llu let go; functions asked %llu of %llu made; makes from a file's mapping %llu, copied %llu\",\n",
+                "        (unsigned long long)(tookUs/1000),\n",
+                "        main?\"the main thread\":\"another thread\",(unsigned long long)(length>>10),how,(unsigned long long)(readUs/1000),\n",
+                "        (unsigned long long)(makeUs/1000),(unsigned long long)(cpuUs/1000),(unsigned long long)(uint32_t)(faults[0]-faultsBegan[0]),\n",
+                "        (unsigned long long)(uint32_t)(faults[1]-faultsBegan[1]),(unsigned long long)n,cache?\"on,\":\"off (oneios-library-cache=0 or an older bridge),\",\n",
+                "        (unsigned long long)kept[0],(unsigned long long)kept[1],(unsigned long long)kept[2],(unsigned long long)(kept[3]>>20),(unsigned long long)kept[4],\n",
+                "        (unsigned long long)kept[6],(unsigned long long)kept[5],(unsigned long long)kept[7],(unsigned long long)kept[8]);\n",
+                "}\n",
+                "static NmbLibrary *oneiosLibraryNew(NmbDevice *device,const char *path,const void *bytes,size_t length) {\n",
+                " const uint64_t began=nowUs(),cpuBegan=oneiosThreadCpuUs();uint64_t faultsBegan[2];oneiosTaskFaults(faultsBegan);\n",
+                " uint64_t readUs=0,makeUs=0;const char *how=path?\"a mapped file\":\"data\";NmbLibrary *handle=nullptr;bool made=false;\n",
+                " if(oneiosLibraryCacheOn() && length>=(64u<<10)) {\n",
+                "  const uint64_t findBegan=nowUs();handle=nmb_library_find(device,bytes,length);\n",
+                "  if(handle){oneiosLibraryTimed(\"the process's kept library\",length,nowUs()-began,0,nowUs()-findBegan,oneiosThreadCpuUs()-cpuBegan,faultsBegan);\n",
+                "   return handle;}\n",
+                " }\n",
+                " if(oneiosLibraryReadOn() && length>=(64u<<10)) {\n",
+                "  const uint64_t readBegan=nowUs();\n",
+                "  if(path && oneiosLibraryMapOn()) {\n",
+                "   const uint64_t makeBegan=nowUs();handle=nmb_library_new_file(device,path,length,bytes,std::min<size_t>(length,64));\n",
+                "   if(handle){makeUs=nowUs()-makeBegan;made=true;how=\"the file's mapping\";}\n",
+                "  }\n",
+                "  if(path && !made) {\n",
+                "   const int fd=open(path,O_RDONLY|O_CLOEXEC);\n",
+                "   if(fd>=0) {\n",
+                "    uint8_t *copy=(uint8_t *)malloc(length);size_t got=0;\n",
+                "    while(copy && got<length){const ssize_t n=pread(fd,copy+got,length-got,(off_t)got);\n",
+                "     if(n<0 && errno==EINTR)continue;if(n<=0)break;got+=(size_t)n;}\n",
+                "    close(fd);\n",
+                "    if(copy && got==length && !memcmp(copy,bytes,std::min<size_t>(length,64))) {\n",
+                "     readUs=nowUs()-readBegan;how=\"a file read\";\n",
+                "     const uint64_t makeBegan=nowUs();handle=nmb_library_new(device,copy,length,false);makeUs=nowUs()-makeBegan;made=true;\n",
+                "    }\n",
+                "    free(copy);\n",
+                "   }\n",
+                "  } else if(!path) {\n",
+                "   const uintptr_t page=(uintptr_t)getpagesize(),start=(uintptr_t)bytes&~(page-1);\n",
+                "   (void)madvise((void *)start,(uintptr_t)bytes+length-start,MADV_WILLNEED);\n",
+                "   how=\"data asked ahead\";\n",
+                "  }\n",
+                "  if(!made)readUs=nowUs()-readBegan;\n",
+                " }\n",
+                " if(!made){const uint64_t makeBegan=nowUs();handle=nmb_library_new(device,bytes,length,false);makeUs=nowUs()-makeBegan;}\n",
+                " if(handle && oneiosLibraryCacheOn())(void)nmb_library_keep(handle);\n",
+                " oneiosLibraryTimed(how,length,nowUs()-began,readUs,makeUs,oneiosThreadCpuUs()-cpuBegan,faultsBegan);\n",
+                " return handle;\n",
+                "}\n",
+            )
+            .into(),
+            "a library's bytes read in large requests before the make's copy (oneios-library-read=0: from the mapping)",
+        ),
+        (
+            " NmbLibrary *handle=nmb_library_new(gDevice,bytes,size,false);gTimeLibrary.add(libraryBegan);\n",
+            " NmbLibrary *handle=oneiosLibraryNew(gDevice,nullptr,bytes,size);gTimeLibrary.add(libraryBegan);\n".into(),
+            "newLibraryWithData: asks its bytes in ahead (MADV_WILLNEED) before the make's copy",
+        ),
+        (
+            " NmbLibrary *handle=nmb_library_new(gDevice,bytes.bytes,bytes.length,false);gTimeLibrary.add(libraryBegan);\n",
+            " NmbLibrary *handle=oneiosLibraryNew(gDevice,path.fileSystemRepresentation,bytes.bytes,bytes.length);gTimeLibrary.add(libraryBegan);\n".into(),
+            "newLibraryWithFile: reads the file with pread for the make's copy, not through its mapping",
         ),
     ]
 }

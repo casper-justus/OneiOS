@@ -1,0 +1,85 @@
+# Turnip: a refusal for the heap's size says which bound the heap is, its size and what the process holds.
+#
+# Turnip's one memory heap is the smaller of 3/4 of the RAM (os_get_gpu_heap_size's heuristic) and the process's GPU
+# address range (tu_get_system_heap_size: va_size, from MSM_PARAM_VA_SIZE). On the virtio GPU that range is the part of
+# the host's VBO drm2kgsl gave the process's context (runtime/xnuhost/drm2kgsl/patches/0004: 12 GiB for the render
+# server, 2 GiB for any other), so a client's heap was 2 GiB. tu_add_to_heap and tu_AllocateMemory's own check refuse
+# every allocation past it, an IOSurface's import (VK_EXT_external_memory_host) included, with nothing in iOS's log but
+# the Metal bridge's "vkAllocateMemory failed". zm38/zm39 (2026-12-10): cameracaptured at 1443+600 and 1425+584 MiB of
+# GPU memory, then every allocation of the photo's Smart HDR processing refused and the photo ended -12780.
+#
+# Each refusal now writes one line to iOS's log (the first four of a process, then every 64th):
+#   turnip: GPU memory refused (N so far): H MiB held + A MiB asked > the heap's S MiB, this process's GPU address room
+#   (GPU address room R MiB; RAM share M MiB of T MiB)
+# ("the RAM share" when that is the smaller bound). Nothing else changes.
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -23,6 +23,9 @@
+ #include "util/u_atomic.h"
+ #include "util/u_debug.h"
+ #include "util/u_process.h"
++#ifdef __APPLE__
++#include <os/log.h>
++#endif
+ #include "vk_android.h"
+ #include "vk_debug_utils.h"
+ #include "vk_physical_device.h"
+@@ -3584,6 +3587,38 @@
+ }
+ #endif
+ 
++/* OneiOS: a refusal for the heap's size says which bound the heap is, its size and what the process holds. The heap is the
++ * smaller of a share of the RAM (3/4) and the process's GPU address room (va_size: on the virtio GPU, the part of the host
++ * VBO its context got, 2 GiB for a client: drm2kgsl patch 0004); every vkAllocateMemory, an IOSurface's import too, is
++ * refused once the process holds it. The first four refusals of a process, then every 64th. */
++static void
++tu_heap_refusal_note(struct tu_physical_device *pdev, uint64_t held, uint64_t asked)
++{
++   static uint32_t refusals;
++   const uint32_t n = p_atomic_inc_return(&refusals);
++   if (n > 4 && (n & 63))
++      return;
++   uint64_t ram = 0;
++   os_get_total_physical_memory(&ram);
++   /* tu_get_system_heap_size left the percent it used (the heuristic's 0.75) in the drirc value. */
++   const uint64_t share = os_gpu_heap_size_calculate(ram, pdev->instance->drirc.misc.heap_memory_percent, NULL);
++   const char *bound = pdev->va_size && pdev->va_size <= share ? "this process's GPU address room" : "the RAM share";
++#ifdef __APPLE__
++   os_log_error(OS_LOG_DEFAULT,
++                "turnip: GPU memory refused (%u so far): %llu MiB held + %llu MiB asked > the heap's %llu MiB, %s "
++                "(GPU address room %llu MiB; RAM share %llu MiB of %llu MiB)",
++                n, (unsigned long long)(held >> 20), (unsigned long long)((asked + (1 << 20) - 1) >> 20),
++                (unsigned long long)(pdev->heap.size >> 20), bound, (unsigned long long)(pdev->va_size >> 20),
++                (unsigned long long)(share >> 20), (unsigned long long)(ram >> 20));
++#else
++   mesa_loge("turnip: GPU memory refused (%u so far): %llu MiB held + %llu MiB asked > the heap's %llu MiB, %s "
++             "(GPU address room %llu MiB; RAM share %llu MiB of %llu MiB)",
++             n, (unsigned long long)(held >> 20), (unsigned long long)((asked + (1 << 20) - 1) >> 20),
++             (unsigned long long)(pdev->heap.size >> 20), bound, (unsigned long long)(pdev->va_size >> 20),
++             (unsigned long long)(share >> 20), (unsigned long long)(ram >> 20));
++#endif
++}
++
+ static VkResult
+ tu_add_to_heap(struct tu_device *dev, struct tu_bo *bo)
+ {
+@@ -3591,6 +3626,7 @@
+    uint64_t mem_heap_used = p_atomic_add_return(&mem_heap->used, bo->size);
+    if (mem_heap_used > mem_heap->size) {
+       p_atomic_add(&mem_heap->used, -bo->size);
++      tu_heap_refusal_note(dev->physical_device, mem_heap_used - bo->size, bo->size);
+       tu_bo_finish(dev, bo);
+       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                        "Out of heap memory");
+@@ -3752,8 +3788,10 @@
+ 
+    struct tu_memory_heap *mem_heap = &device->physical_device->heap;
+    uint64_t mem_heap_used = p_atomic_read(&mem_heap->used);
+-   if (mem_heap_used > mem_heap->size)
++   if (mem_heap_used > mem_heap->size) {
++      tu_heap_refusal_note(device->physical_device, mem_heap_used, pAllocateInfo->allocationSize);
+       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   }
+ 
+    mem = (struct tu_device_memory *) vk_device_memory_create(
+       &device->vk, pAllocateInfo, pAllocator, sizeof(*mem));

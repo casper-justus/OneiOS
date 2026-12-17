@@ -1,0 +1,468 @@
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 04:00:00 +0000
+Subject: [PATCH] Android: check Turnip pressure while compiles are in flight
+
+The first speculative finish bypassed every pressure check. Deferring
+only overlapping finishes also missed long sequences of single jobs.
+Share the pressure decision and leave required first-use production alone.
+
+An allocator check after a heavy job cannot run until the job returns.
+Use the existing background worker and one deadline per burst. Preserve
+the high private-RSS requirement for purging and the one-second cooldown.
+All driver calls and reclamation run outside the bookkeeping locks.
+
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index 8b12a41..9e10093 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -68,6 +68,8 @@ pub(crate) use host_os::keep_thread_name;
+ /// A compile-pool make of 250 ms or more can request a background heap trim on glibc
+ /// and on Android with Turnip under memory pressure (`os/linux/heap_trim.rs`).
+ pub use host_os::make_ended;
++#[cfg(target_os = "android")]
++pub use host_os::make_started;
+ /// Each live thread of the process, its OS ID, name and CPU time, read at a host's ask for the
+ /// pacing line (`crate::pacing`): from `/proc/self/task` on Linux, with the Mach thread info calls
+ /// on macOS, and from a ToolHelp snapshot with `GetThreadTimes` on Windows
+diff --git a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+index aa93e81..f187c83 100644
+--- a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
++++ b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+@@ -159,6 +159,12 @@ pub(super) fn reclaim_headroom() -> Option<u64> {
+     host::free_memory()
+ }
+
++/// Physical RAM in bytes, for the guest's low-memory threshold.
++#[cfg(target_os = "android")]
++pub(super) fn physical_memory() -> Option<u64> {
++    host::host_memory()
++}
++
+ /// The most memory a helper may hold on any host: 3 GiB.
+ const MEMORY_MOST: u64 = 3 << 30;
+
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
+index 23e2ab9..228b56c 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
+@@ -30,6 +30,8 @@ pub(crate) use device_lend::{dma_bufs_of_host, through_dma_bufs};
+ #[cfg(any(target_env = "gnu", target_os = "android"))]
+ pub use heap_trim::make_ended;
+ #[cfg(target_os = "android")]
++pub use heap_trim::make_started;
++#[cfg(target_os = "android")]
+ pub(crate) use heap_trim::{finish_render_if_room, set_turnip_policy};
+ #[cfg(test)]
+ pub(crate) use import::{FreshImports, imports_need_files, several_dma_bufs_refused};
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
+index 7112e8c..72d9427 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/heap_trim.rs
+@@ -2,6 +2,8 @@
+ //! On Android only Turnip requests this. The S26 Ultra capture showed GiBs of anonymous
+ //! Scudo pages during compilation. Their free fraction is unknown. Ask bionic to return unused
+ //! pages only under memory pressure, coalescing requests for one second after each purge.
++//! During an Android Turnip compile burst, check for pressure every HEAVY interval even
++//! while driver calls are outstanding. Disarm the deadline after the last check at idle.
+ //!
+ //! **Why.** A pipeline's make lowers its functions (rt's translation) in the process, on the thread
+ //! that makes it, and then the driver compiles them. Past rt's stage bound the compile helper does
+@@ -31,7 +33,8 @@
+ //! fill's weight exists only where a fill ran. A make held for its stage is made again on the pool
+ //! once its fill ends, with its lowering, so that second make is timed too.
+ //!
+-//! **Where.** On a thread of its own, `reims-vgpu.heap-trim`, started at the first heavy make. No
++//! **Where.** On a thread of its own, `reims-vgpu.heap-trim`, started on the first Turnip
++//! compile or the first heavy glibc make. No
+ //! guest waits on that thread. The make's thread only asks ([`Trimmer::ask`]): it takes a lock and
+ //! wakes the trim thread. What is left is the trim's locks. glibc's trim takes each arena's lock in
+ //! turn while it walks that arena's free chunks. A thread the guest waits on (a make's, or the
+@@ -55,9 +58,7 @@
+ //! (`heap-trim-us`) and the resident KiB they handed back (`heap-trim-returned-kib`).
+
+ #[cfg(target_os = "android")]
+-use std::sync::atomic::AtomicBool;
+-#[cfg(any(target_os = "android", test))]
+-use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::time::Duration;
+
+ use crate::core::platform::os::Clock as _;
+@@ -116,12 +117,24 @@ pub(crate) fn set_turnip_policy(turnip: bool) {
+     TURNIP.store(turnip, Ordering::Relaxed);
+ }
+
+-/// Track concurrent optional render finishes across the host's compile workers.
+-/// Never wait for another driver call. A failed or unwinding finish must not
+-/// leave the next worker thinking there is still a compile in flight.
++/// Use the same low-memory boundary as iKernel's shed_under_pressure, including
++/// when other processes are using most of RAM. Previously the first speculative
++/// finish always ran, even after the guest started killing processes.
++#[cfg(any(target_os = "android", test))]
++fn defer_render(
++    free: Option<u64>,
++    total: Option<u64>,
++    resident: impl FnOnce() -> Option<Resident>,
++) -> bool {
++    let Some(free) = free else { return false };
++    total.is_some_and(|total| free.saturating_mul(100) < total.saturating_mul(12))
++        || should_purge(true, resident(), || Some(free))
++}
++
++/// Share the sample across compile workers. Release it before entering the
++/// driver. Required first-use work never enters this gate.
+ #[cfg(any(target_os = "android", test))]
+ struct RenderFinishes {
+-    active: AtomicUsize,
+     sample: Mutex<Option<(MonoTime, bool)>>,
+ }
+
+@@ -129,7 +142,6 @@ struct RenderFinishes {
+ impl RenderFinishes {
+     const fn new() -> Self {
+         Self {
+-            active: AtomicUsize::new(0),
+             sample: Mutex::new(None),
+         }
+     }
+@@ -140,26 +152,15 @@ impl RenderFinishes {
+         pressure: impl FnOnce() -> bool,
+         finish: impl FnOnce() -> T,
+     ) -> Option<T> {
+-        struct Active<'a>(&'a AtomicUsize);
+-        impl Drop for Active<'_> {
+-            fn drop(&mut self) {
+-                self.0.fetch_sub(1, Ordering::Relaxed);
+-            }
++        let mut sample = self.sample.lock();
++        let at = now();
++        if sample.is_none_or(|(until, _)| at >= until) {
++            *sample = Some((at.saturating_add(Duration::from_millis(100)), pressure()));
+         }
+-        let previous = self.active.fetch_add(1, Ordering::Relaxed);
+-        let _active = Active(&self.active);
+-        if previous != 0 {
+-            // Sample only during overlapping makes, at most once per 100 ms.
+-            // Drop the sample lock before calling the driver.
+-            let mut sample = self.sample.lock();
+-            let at = now();
+-            if sample.is_none_or(|(until, _)| at >= until) {
+-                *sample = Some((at.saturating_add(Duration::from_millis(100)), pressure()));
+-            }
+-            if sample.is_some_and(|(_, low)| low) {
+-                return None;
+-            }
++        if sample.is_some_and(|(_, low)| low) {
++            return None;
+         }
++        drop(sample);
+         Some(finish())
+     }
+ }
+@@ -176,10 +177,10 @@ pub(crate) fn finish_render_if_room(
+         .try_finish(
+             || LinuxClock::new().now_mono(),
+             || {
+-                should_purge(
+-                    true,
+-                    Resident::now(),
+-                    crate::os::compile_helper::reclaim_headroom,
++                defer_render(
++                    crate::os::compile_helper::reclaim_headroom(),
++                    crate::os::compile_helper::physical_memory(),
++                    Resident::now,
+                 )
+             },
+             finish,
+@@ -217,6 +218,19 @@ pub fn make_ended(took: Duration) {
+     if !TURNIP.load(Ordering::Relaxed) {
+         return;
+     }
++    if start_trimmer() {
++        TRIMMER.ask();
++    }
++}
++
++/// Arm a pressure check before entering the driver. A stuck compile cannot
++/// reach make_ended, and several short jobs can add up to one large burst.
++#[cfg(target_os = "android")]
++pub fn make_started() -> Option<impl Drop> {
++    (TURNIP.load(Ordering::Relaxed) && start_trimmer()).then(|| TRIMMER.begin())
++}
++
++fn start_trimmer() -> bool {
+     static STARTED: Mutex<bool> = Mutex::new(false);
+     if let Err(error) = ensure_trimmer(&STARTED, || {
+         try_spawn_thread(
+@@ -229,9 +243,9 @@ pub fn make_ended(took: Duration) {
+         )
+     }) {
+         log::warn!(kind:% = KIND; "heap trim worker unavailable: {error}");
+-        return;
++        return false;
+     }
+-    TRIMMER.ask();
++    true
+ }
+
+ /// Whether a make of `took` is heavy, so that a trim follows it.
+@@ -259,10 +273,18 @@ fn serve() {
+     }
+ }
+
+-/// The trims asked for, and the wake of the thread that runs them.
++/// Requests from completed jobs, plus one shared deadline across all active
++/// jobs. Only the compile pool touches this state, never the frame path.
++struct Requests {
++    ended: u32,
++    #[cfg(any(target_os = "android", test))]
++    active: usize,
++    #[cfg(any(target_os = "android", test))]
++    check: Option<MonoTime>,
++}
++
+ struct Trimmer {
+-    /// How many heavy makes ended since the trim thread last took its asks.
+-    asked: Mutex<u32>,
++    asked: Mutex<Requests>,
+     /// Wakes the trim thread when a make asks.
+     woken: Condvar,
+ }
+@@ -271,29 +293,71 @@ impl Trimmer {
+     /// No trim asked for.
+     const fn new() -> Trimmer {
+         Trimmer {
+-            asked: Mutex::new(0),
++            asked: Mutex::new(Requests {
++                ended: 0,
++                #[cfg(any(target_os = "android", test))]
++                active: 0,
++                #[cfg(any(target_os = "android", test))]
++                check: None,
++            }),
+             woken: Condvar::new(),
+         }
+     }
+
++    /// One wake for the entire burst. Another job starting or ending must
++    /// never push an existing deadline forward.
++    #[cfg(any(target_os = "android", test))]
++    fn begin(&self) -> impl Drop + '_ {
++        struct Making<'a>(&'a Trimmer);
++        impl Drop for Making<'_> {
++            fn drop(&mut self) {
++                self.0.asked.lock().active -= 1;
++            }
++        }
++        let mut asked = self.asked.lock();
++        asked.active += 1;
++        if asked.check.is_none() {
++            asked.check = Some(LinuxClock::new().now_mono().saturating_add(HEAVY));
++            self.woken.notify_one();
++        }
++        Making(self)
++    }
++
+     /// A heavy make ended: one more ask, and the trim thread woken where it waits.
+     fn ask(&self) {
+         {
+             let mut asked = self.asked.lock();
+-            *asked = asked.saturating_add(1);
++            asked.ended = asked.ended.saturating_add(1);
+         }
+         self.woken.notify_one();
+     }
+
+-    /// Waits for an ask, then takes every ask made since the last take and runs `trim` once with
+-    /// their count. Makes that end during the trim ask for the next one.
++    /// Waits for a completion or for an active compile deadline, then runs `trim` once with
++    /// the completed count. Completions during the trim ask for the next one.
+     fn serve_one(&self, trim: impl FnOnce(u32)) {
+         let asks = {
+             let mut asked = self.asked.lock();
+-            while *asked == 0 {
++            while asked.ended == 0 {
++                #[cfg(any(target_os = "android", test))]
++                if let Some(at) = asked.check {
++                    let deadline = crate::core::platform::os::Deadline::Mono(at);
++                    if LinuxClock::new()
++                        .wait_until(&self.woken, &mut asked, deadline)
++                        .timed_out()
++                    {
++                        break;
++                    }
++                    continue;
++                }
+                 self.woken.wait(&mut asked);
+             }
+-            std::mem::take(&mut *asked)
++            #[cfg(any(target_os = "android", test))]
++            {
++                // One final check covers a burst of individually light jobs.
++                asked.check =
++                    (asked.active != 0).then(|| LinuxClock::new().now_mono().saturating_add(HEAVY));
++            }
++            std::mem::take(&mut asked.ended)
+         };
+         trim(asks);
+     }
+@@ -359,7 +423,7 @@ fn trim(asks: u32, before: Option<Resident>) {
+     };
+     log::info!(
+         kind:% = KIND;
+-        "heap trimmed after {asks} heavy pipeline makes: resident {} before, {} after; the trim \
++        "heap trimmed on compile pressure check ({asks} heavy makes ended): resident {} before, {} after; the trim \
+          took {:.2} ms on {}",
+         shown(before),
+         shown(after),
+@@ -434,9 +498,18 @@ mod tests {
+     }
+
+     #[test]
+-    fn turnip_defers_only_overlapping_finishes_until_headroom_recovers() {
++    fn turnip_defers_even_a_single_speculative_finish_during_pressure() {
+         let gate = RenderFinishes::new();
+         let now = || MonoTime::from_nanos(0);
++        assert_eq!(gate.try_finish(now, || true, || 42), None);
++        let later = || MonoTime::from_nanos(100_000_000);
++        assert_eq!(gate.try_finish(later, || false, || 42), Some(42));
++    }
++
++    #[test]
++    fn turnip_rechecks_pressure_while_another_finish_is_still_running() {
++        let gate = RenderFinishes::new();
++        let now = || MonoTime::from_nanos(100_000_000);
+         let unread = || panic!("pressure must not be sampled");
+         let high = Resident::of_statm("900000 786432 524288", 4096);
+         std::thread::scope(|threads| {
+@@ -444,11 +517,15 @@ mod tests {
+             let (release, hold) = mpsc::channel();
+             let gate = &gate;
+             let first = threads.spawn(move || {
+-                gate.try_finish(now, unread, || {
+-                    started.send(()).unwrap();
+-                    hold.recv().unwrap();
+-                    Err::<(), _>("driver error")
+-                })
++                gate.try_finish(
++                    || MonoTime::from_nanos(0),
++                    || false,
++                    || {
++                        started.send(()).unwrap();
++                        hold.recv().unwrap();
++                        Err::<(), _>("driver error")
++                    },
++                )
+             });
+             ready.recv().unwrap();
+             let low = || should_purge(true, high, || Some(1 << 30));
+@@ -457,15 +534,72 @@ mod tests {
+                 None::<()>
+             );
+             assert_eq!(gate.try_finish(now, unread, || ()), None);
+-            let later = || MonoTime::from_nanos(100_000_000);
++            let later = || MonoTime::from_nanos(200_000_000);
+             let room = || should_purge(true, high, || Some(2 << 30));
+             assert_eq!(gate.try_finish(later, room, || 42), Some(42));
+             assert_eq!(gate.try_finish(later, unread, || 43), Some(43));
+             release.send(()).unwrap();
+             assert_eq!(first.join().unwrap(), Some(Err("driver error")));
+         });
+-        assert_eq!(gate.active.load(Ordering::Relaxed), 0);
+-        assert_eq!(gate.try_finish(now, unread, || 44), Some(44));
++        assert_eq!(
++            gate.try_finish(|| MonoTime::from_nanos(210_000_000), unread, || 44),
++            Some(44)
++        );
++    }
++
++    #[test]
++    fn galaxy_pressure_blocks_speculation_even_with_a_small_private_heap() {
++        // First and late jetsam samples, SM-S938B (0.1.90) and SM-S928B (0.1.89), in KiB.
++        for (total, free) in [
++            (11_379_708, 1_051_528),
++            (11_379_708, 461_224),
++            (11_350_576, 1_155_316),
++            (11_350_576, 529_724),
++        ] {
++            assert!(defer_render(
++                Some(free * 1024),
++                Some(total * 1024),
++                || panic!("already low")
++            ));
++        }
++        assert!(!defer_render(Some(12), Some(100), || None));
++        assert!(!defer_render(None, Some(100), || None));
++        let high = || Resident::of_statm("900000 786432 524288", 4096);
++        assert!(defer_render(Some(1 << 30), Some(4 << 30), high));
++        assert!(!defer_render(Some(2 << 30), Some(4 << 30), high));
++    }
++
++    #[test]
++    fn checks_before_driver_return_then_disarms_at_idle() {
++        let trimmer = Trimmer::new();
++        let first = trimmer.begin();
++        let due = trimmer.asked.lock().check.unwrap();
++        let second = trimmer.begin();
++        assert_eq!(trimmer.asked.lock().check, Some(due));
++        drop(second);
++        // Simulate expiry with the first compile still in the driver.
++        trimmer.asked.lock().check = Some(MonoTime::from_nanos(0));
++        trimmer.serve_one(|ended| {
++            assert_eq!(ended, 0);
++            assert_eq!(trimmer.asked.lock().active, 1);
++            assert!(trimmer.asked.lock().check.is_some());
++        });
++        drop(first);
++        trimmer.ask();
++        trimmer.serve_one(|ended| assert_eq!(ended, 1));
++        assert!(trimmer.asked.lock().check.is_none());
++    }
++
++    #[test]
++    fn short_burst_arms_one_check_without_heavy_completions() {
++        let trimmer = Trimmer::new();
++        drop(trimmer.begin());
++        let due = trimmer.asked.lock().check.unwrap();
++        drop(trimmer.begin());
++        assert_eq!(trimmer.asked.lock().check, Some(due));
++        trimmer.asked.lock().check = Some(MonoTime::from_nanos(0));
++        trimmer.serve_one(|ended| assert_eq!(ended, 0));
++        assert!(trimmer.asked.lock().check.is_none());
+     }
+
+     #[test]
+@@ -537,7 +671,7 @@ mod tests {
+         trimmer.coalesce_for(duration);
+         assert!(clock.now_mono().saturating_duration_since(started) >= duration);
+         trimmer.serve_one(|asks| assert_eq!(asks, 2));
+-        assert_eq!(*trimmer.asked.lock(), 0);
++        assert_eq!(trimmer.asked.lock().ended, 0);
+     }
+
+     /// Makes that end while a trim runs ask, together, for one more trim, and no further trim
+@@ -555,7 +689,7 @@ mod tests {
+         });
+         trimmer.serve_one(|asks| trims.push(asks));
+         assert_eq!(trims, [1, 3]);
+-        assert_eq!(*trimmer.asked.lock(), 0, "nothing more asked");
++        assert_eq!(trimmer.asked.lock().ended, 0, "nothing more asked");
+     }
+
+     /// The trim thread waits until a make asks, and then trims once
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 393868d..2d0cd9f 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -702,7 +702,11 @@ fn run(shared: &Shared, queued: Queued) {
+     let text = in_flight_text(of, &what);
+     trace::event("cmpstart", &[of.obj_id]);
+     let in_flight = InFlight::set(&text);
++    #[cfg(target_os = "android")]
++    let making = reims_vgpu_vulkan::os::make_started();
+     job();
++    #[cfg(target_os = "android")]
++    drop(making);
+     drop(in_flight);
+     trace::event("cmpend", &[of.obj_id]);
+     let ended = (shared.now)();

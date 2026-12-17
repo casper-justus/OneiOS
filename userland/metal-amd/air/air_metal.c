@@ -37,6 +37,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 
 #include "air_metal.h"
@@ -70,6 +71,9 @@
 #include "util/u_inlines.h"
 #include "util/u_sampler.h"
 #include "util/u_debug.h"
+#include "util/blob.h"
+#include "util/mesa-blake3.h"
+#include "nir_serialize.h"
 #include "util/set.h"
 
 /* the Metal driver keeps its own copy of this struct (userland/src/redwoodmetal.m) */
@@ -131,7 +135,19 @@ rwa_unlock(int *guard)
  */
 #define RWA_MAX_TEXTURES 16
 
+struct rwa_stage {
+   struct rwa_stage *next;
+   blake3_hash key;
+   mesa_shader_stage type;
+   void *cso;
+   unsigned refs;
+   unsigned ubo_extent[PIPE_MAX_CONSTANT_BUFFERS];
+};
+
 struct rwa_device {
+   struct rwa_stage *stages;
+   bool cache_stages;
+   bool trace_stage_cache;
    struct pipe_screen *screen;
    struct pipe_context *pipe;
 
@@ -666,6 +682,8 @@ rwa_device_open(char *why, size_t why_size)
     */
    bool software = debug_get_bool_option("RWA_SOFTWARE", false);
    device->software = software;
+   device->cache_stages = !debug_get_bool_option("RWA_DISABLE_STAGE_CACHE", false);
+   device->trace_stage_cache = debug_get_bool_option("RWA_TRACE_STAGE_CACHE", false);
 
 #ifdef ONEIOS_AIR_PANFROST
    if (!software) {
@@ -794,12 +812,47 @@ fail:
    return NULL;
 }
 
+static void
+stage_delete(struct pipe_context *pipe, mesa_shader_stage type, void *cso)
+{
+   /* Unbind first: otherwise the context can retain a pointer to freed state. */
+   if (type == MESA_SHADER_VERTEX) {
+      pipe->bind_vs_state(pipe, NULL);
+      pipe->delete_vs_state(pipe, cso);
+   } else {
+      pipe->bind_fs_state(pipe, NULL);
+      pipe->delete_fs_state(pipe, cso);
+   }
+}
+
+static void
+stage_release(struct rwa_device *device, mesa_shader_stage type, void *cso)
+{
+   for (struct rwa_stage **p = &device->stages; *p; p = &(*p)->next) {
+      struct rwa_stage *stage = *p;
+      if (stage->type != type || stage->cso != cso)
+         continue;
+      if (--stage->refs != 0)
+         return;
+      *p = stage->next;
+      free(stage);
+      break;
+   }
+   stage_delete(device->pipe, type, cso);
+}
+
 void
 rwa_device_close(struct rwa_device *device)
 {
    RWA_GUARD();
    if (!device)
       return;
+   while (device->stages) {
+      struct rwa_stage *stage = device->stages;
+      device->stages = stage->next;
+      stage_delete(device->pipe, stage->type, stage->cso);
+      free(stage);
+   }
    if (device->default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
    for (unsigned i = 0; i < device->placeholders; i++) {
@@ -6536,6 +6589,19 @@ ubo_read_extents(nir_shader *nir, unsigned ext[PIPE_MAX_CONSTANT_BUFFERS])
    }
 }
 
+static bool
+stage_key(const nir_shader *nir, blake3_hash key)
+{
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, false);
+   bool valid = !blob.out_of_memory;
+   if (valid)
+      _mesa_blake3_compute(blob.data, blob.size, key);
+   blob_finish(&blob);
+   return valid;
+}
+
 static void *
 make_stage_cso(struct rwa_device *device, nir_shader *nir, const unsigned *color_format,
                unsigned color_count, bool no_depth, unsigned *ubo_extent, char *why, size_t why_size)
@@ -6549,6 +6615,27 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, const unsigned *color
       retype_integer_outputs(clone, color_format, color_count);
    if (clone->info.stage == MESA_SHADER_FRAGMENT && no_depth)
       drop_depth_outputs(clone);
+
+   /* The cache is per device/context. Hash the actual NIR after linking, output
+    * retyping and depth removal, not the function name or its raw AIR bytes. */
+   blake3_hash key;
+   const mesa_shader_stage type = clone->info.stage;
+   const bool cacheable = device->cache_stages && stage_key(clone, key);
+   if (cacheable) {
+      for (struct rwa_stage *stage = device->stages; stage; stage = stage->next) {
+         if (stage->type != type || memcmp(stage->key, key, sizeof(key)) != 0)
+            continue;
+         if (stage->refs == UINT_MAX)
+            break;
+         ++stage->refs;
+         ralloc_free(clone);
+         memcpy(ubo_extent, stage->ubo_extent, sizeof(stage->ubo_extent));
+         if (device->trace_stage_cache)
+            fprintf(stderr, "radeon-air: shared %s shader stage\n",
+                    type == MESA_SHADER_VERTEX ? "vertex" : "fragment");
+         return stage->cso;
+      }
+   }
    finalize_for_gallium(clone, device->screen);
    /* RWA_PRINT_NIR=1: every stage as it is handed to the driver, on stderr */
    if (getenv("RWA_PRINT_NIR"))
@@ -6561,18 +6648,29 @@ make_stage_cso(struct rwa_device *device, nir_shader *nir, const unsigned *color
     * (24 October, rc.jobs.malidraw).
     */
    nir_shader_gather_info(clone, nir_shader_get_entrypoint(clone));
-   if (ubo_extent)
-      ubo_read_extents(clone, ubo_extent);
+   ubo_read_extents(clone, ubo_extent);
 
    struct pipe_shader_state templ = { .type = PIPE_SHADER_IR_NIR, .ir.nir = clone };
    struct pipe_context *pipe = device->pipe;
    void *cso = nir->info.stage == MESA_SHADER_VERTEX
                   ? pipe->create_vs_state(pipe, &templ)
                   : pipe->create_fs_state(pipe, &templ);
-   if (!cso)
+   if (!cso) {
       say(why, why_size, "%s would not compile the %s stage",
           device->screen->get_name(device->screen),
           nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment");
+   } else if (cacheable) {
+      struct rwa_stage *stage = calloc(1, sizeof(*stage));
+      if (stage) {
+         memcpy(stage->key, key, sizeof(key));
+         memcpy(stage->ubo_extent, ubo_extent, sizeof(stage->ubo_extent));
+         stage->type = type;
+         stage->refs = 1;
+         stage->cso = cso;
+         stage->next = device->stages;
+         device->stages = stage;
+      }
+   }
    return cso;
 }
 
@@ -7786,14 +7884,10 @@ rwa_render_destroy(struct rwa_render *render)
     * it, and softpipe's delete is a plain FREE, so a state deleted while bound leaves
     * the context holding freed memory until something is bound over it.
     */
-   if (render->vs_cso) {
-      pipe->bind_vs_state(pipe, NULL);
-      pipe->delete_vs_state(pipe, render->vs_cso);
-   }
-   if (render->fs_cso) {
-      pipe->bind_fs_state(pipe, NULL);
-      pipe->delete_fs_state(pipe, render->fs_cso);
-   }
+   if (render->vs_cso)
+      stage_release(render->device, MESA_SHADER_VERTEX, render->vs_cso);
+   if (render->fs_cso)
+      stage_release(render->device, MESA_SHADER_FRAGMENT, render->fs_cso);
    if (render->blend) {
       pipe->bind_blend_state(pipe, NULL);
       pipe->delete_blend_state(pipe, render->blend);

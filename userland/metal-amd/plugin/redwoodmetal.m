@@ -105,6 +105,9 @@
 #import <objc/runtime.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
+#include <sys/stat.h>
 #include <mach/mach.h>
 #include <mach/thread_status.h>
 #include <sys/resource.h>
@@ -3151,6 +3154,56 @@ rm_offered(const char *process, char *why, size_t why_size)
 	return YES;
 }
 
+/* RadeonSI keeps ACO results in the current process's own cache. Prefer Metal's
+ * container for backboardd; the sandbox may reject its HOME cache. Mesa can still
+ * open a device when no writable location exists. Never log any cache path. */
+static BOOL
+rw_set_shader_cache(const char *base, const char *kind)
+{
+	if (base == NULL || base[0] != '/')
+		return NO;
+	char cache[PATH_MAX];
+	int len = snprintf(cache, sizeof(cache), "%s/radeonsi", base);
+	if (len < 0 || (size_t)len >= sizeof(cache))
+		return NO;
+	if (mkdir(base, 0700) != 0 && errno != EEXIST)
+		return NO;
+	if (mkdir(cache, 0700) != 0 && errno != EEXIST)
+		return NO;
+	struct stat st;
+	if (stat(cache, &st) != 0 || !S_ISDIR(st.st_mode) || access(cache, W_OK) != 0)
+		return NO;
+	if (setenv("MESA_SHADER_CACHE_DIR", cache, 0) != 0)
+		return NO;
+	m2m_log('I', "DEV", "Radeon shader cache: %s\n", kind);
+	return YES;
+}
+
+static void
+rw_prepare_shader_cache(void)
+{
+	if (getenv("MESA_SHADER_CACHE_DIR")) {
+		m2m_log('I', "DEV", "Radeon shader cache: caller-selected location\n");
+		return;
+	}
+	id (*metal_cache)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "MTLGetShaderCachePath");
+	id path = metal_cache ? metal_cache() : nil;
+	if ([path isKindOfClass:[NSString class]] &&
+	    rw_set_shader_cache([(NSString *)path fileSystemRepresentation], "Metal container"))
+		return;
+	char base[PATH_MAX];
+	size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base));
+	if (n > 0 && n <= sizeof(base) && rw_set_shader_cache(base, "Darwin user cache"))
+		return;
+	const char *home = getenv("HOME");
+	if (home && home[0] == '/') {
+		int len = snprintf(base, sizeof(base), "%s/Library/Caches/%s", home, getprogname());
+		if (len > 0 && (size_t)len < sizeof(base) && rw_set_shader_cache(base, "process cache"))
+			return;
+	}
+	m2m_log('I', "DEV", "Radeon shader cache: no writable cache folder\n");
+}
+
 @implementation OneiOSRadeonMetalDevice
 
 + (void)load
@@ -3205,6 +3258,8 @@ rm_offered(const char *process, char *why, size_t why_size)
 		[self release];
 		return nil;
 	}
+	static pthread_once_t shader_cache_once = PTHREAD_ONCE_INIT;
+	pthread_once(&shader_cache_once, rw_prepare_shader_cache);
 	{
 		char why[256] = { 0 };
 

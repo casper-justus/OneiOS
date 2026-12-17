@@ -70,7 +70,7 @@ run() {
     echo test > "$S/control/keys/session"
     echo 1 > "$S/count"
     rm -f "$S/session/return.request"
-    sh "$SW" --keys-poll test /dev/input/event2 /dev/input/event4
+    sh "$SW" --keys-poll test ${3:+"$3"} /dev/input/event2 /dev/input/event4
     case $2 in
         yes) grep -q '^keys: Volume Up + Volume Down down for 3 s (polled)' "$S/session/return.request" ;;
         no) [ ! -e "$S/session/return.request" ] ;;
@@ -86,3 +86,18 @@ run broken no
 run stale no
 run reenumerated yes
 run reused yes
+
+mkdir -p "$S/runtime/bin"
+cat > "$S/runtime/bin/xnuhost" <<'SH'
+#!/bin/sh
+[ "$*" = "--volume-hold test /dev/input/event2 /dev/input/event4" ] || exit 2
+case "$SCENARIO" in
+    native) exit 42 ;;
+    stale-native) echo replacement > "$TEST_STAGE/control/keys/session"; exit 42 ;;
+    *) exit 2 ;;
+esac
+SH
+chmod 700 "$S/runtime/bin/xnuhost"
+run native yes "$S/runtime/bin/xnuhost"
+run stale-native no "$S/runtime/bin/xnuhost"
+run split yes "$S/runtime/bin/xnuhost"

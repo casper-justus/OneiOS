@@ -1,0 +1,132 @@
+# ir3: a branch whose condition is uniform across the workgroup is no wave-pair reconvergence point.
+#
+# On a dual-wave device (a8xx: has_dual_wave_dispatch, the Adreno 830), ir3_calc_reconvergence first computes the
+# branch stack for the two waves issued together (upstream c6a4b8e9, "ir3: Handle dual-wave reconvergence", MR 39442)
+# and keeps that value. That pass took every two-way branch as divergent ("We don't have info from nir about shader
+# level divergence vs wave level divergence"), so a branch every thread of the workgroup takes the same way still
+# opened a reconvergence point. The branch stack bounds the waves that can run (ir3_get_reg_independent_max_waves:
+# 512 / align(branchstack, 2)), and a compute shader with a workgroup barrier needs all its waves at once: at 1024
+# threads (16 waves) the branch stack must be 32 or less.
+#
+# zm73 (2026-12-10, S25 Ultra): the photo engine's MPPGainMapMax, MPPLogGainMapMinMax and MPPComponentMax (NRFV4) at
+# 1024 threads, dispatched with a partial last threadgroup (metal2vulkan-rt's partial-threadgroups variant), read a
+# reduction loop unrolled into 32 nested branches on the number of simdgroups the threadgroup holds: one value for the
+# whole workgroup, taken as divergent, branch stack 36-37, so "at most 13 can run", the pipeline was refused
+# (ir3-cs-barrier-waves-refuse.patch) and the photograph's gain map was not computed (a green image).
+#
+# NIR's divergence analysis already tells the two apart (nir_divergence_across_subgroups). For a compute shader on a
+# dual-wave device, ir3_context_init now runs it first with that option (and ir3's own options), records the nir_ifs
+# whose condition is uniform across the workgroup, then runs the ordinary analysis the rest of ir3 reads.
+# emit_if marks such a block (ir3_block::wave_uniform_condition), ir3_lower_subgroups' block split carries the mark as it
+# carries divergent_condition, and the wave-pair pass skips the marked branches. Branches ir3 makes itself
+# (getone, the subgroup macros) stay divergent. That a wave pair holds waves of one workgroup only is ir3's own model
+# (waves_per_wg rounds a workgroup up to wave_granularity waves), not measured here; workgroup ids stay uniform as
+# ir3 already takes them. Fragment shaders, single-wave devices and the per-thread pass are unchanged.
+#
+# Test (fake Adreno 830, drm-shim, a debug build of this Mesa, m2v-rt-check --census --census-threads): NRFV4,
+# CMImaging and CMCapture at 1024x1x1, whole and partial threadgroups: before, 4 partial pipelines refused (NRFV4's
+# MPPGainMapMax, MPPLogGainMapMinMax, MPPComponentMax and CMImaging's fpdu_combineRows); after, all made (804), the
+# largest branch stack of a 1024-thread barrier kernel in NRFV4 11. At 512x1x1 all made before and after; no
+# workgroup of 512 threads or fewer (8 waves) can be refused, since the branch stack is at most 64 (512 / 64 = 8).
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -4800,6 +4800,8 @@
+    }
+ 
+    ctx->block->divergent_condition = nir_src_is_divergent(&nif->condition);
++   ctx->block->wave_uniform_condition =
++      ctx->wave_uniform_ifs && _mesa_set_search(ctx->wave_uniform_ifs, nif);
+ 
+    emit_cf_list(ctx, &nif->then_list);
+    emit_cf_list(ctx, &nif->else_list);
+diff --git a/src/freedreno/ir3/ir3_context.c b/src/freedreno/ir3/ir3_context.c
+--- a/src/freedreno/ir3/ir3_context.c
++++ b/src/freedreno/ir3/ir3_context.c
+@@ -151,6 +151,22 @@
+ 
+    NIR_PASS(progress, ctx->s, nir_convert_to_lcssa, true, true);
+ 
++   if (compiler->info->props.has_dual_wave_dispatch && ir3_shader_compute(so)) {
++      /* OneiOS: which branches every wave of the workgroup takes the same
++       * way. Run first: the analysis below recomputes the per-thread
++       * divergence the rest of ir3 reads.
++       */
++      nir_custom_divergence_analysis(ctx->s, nir_divergence_across_subgroups);
++      ctx->wave_uniform_ifs = _mesa_pointer_set_create(ctx);
++      nir_foreach_function_impl (impl, ctx->s) {
++         nir_foreach_block (block, impl) {
++            nir_if *nif = nir_block_get_following_if(block);
++            if (nif && !nir_src_is_divergent(&nif->condition))
++               _mesa_set_add(ctx->wave_uniform_ifs, nif);
++         }
++      }
++   }
++
+    /* This has to go at the absolute end to make sure that all SSA defs are
+     * correctly marked.
+     */
+diff --git a/src/freedreno/ir3/ir3_context.h b/src/freedreno/ir3/ir3_context.h
+--- a/src/freedreno/ir3/ir3_context.h
++++ b/src/freedreno/ir3/ir3_context.h
+@@ -53,6 +53,11 @@
+ 
+    nir_function_impl *impl;
+ 
++   /* OneiOS: the nir_ifs whose condition is uniform across the workgroup, for
++    * a compute shader on a dual-wave device (ir3_block::wave_uniform_condition).
++    */
++   struct set *wave_uniform_ifs;
++
+    /* For fragment shaders, varyings are not actual shader inputs,
+     * instead the hw passes a ij coord which is used with
+     * bary.f.
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -746,6 +746,12 @@
+ 
+    bool divergent_condition;
+ 
++   /* OneiOS: the branch condition is uniform across the whole workgroup (NIR's
++    * divergence across subgroups), so the waves of a dual-wave pair take the
++    * same way: no wave reconvergence point (ir3_reconvergence.c).
++    */
++   bool wave_uniform_condition;
++
+    DECLARE_ARRAY(struct ir3_block *, predecessors);
+    DECLARE_ARRAY(struct ir3_block *, physical_predecessors);
+    DECLARE_ARRAY(struct ir3_block *, physical_successors);
+diff --git a/src/freedreno/ir3/ir3_lower_subgroups.c b/src/freedreno/ir3/ir3_lower_subgroups.c
+--- a/src/freedreno/ir3/ir3_lower_subgroups.c
++++ b/src/freedreno/ir3/ir3_lower_subgroups.c
+@@ -191,6 +191,8 @@
+ 
+    after_block->divergent_condition = before_block->divergent_condition;
+    before_block->divergent_condition = false;
++   after_block->wave_uniform_condition = before_block->wave_uniform_condition;
++   before_block->wave_uniform_condition = false;
+    return after_block;
+ }
+ 
+diff --git a/src/freedreno/ir3/ir3_reconvergence.c b/src/freedreno/ir3/ir3_reconvergence.c
+--- a/src/freedreno/ir3/ir3_reconvergence.c
++++ b/src/freedreno/ir3/ir3_reconvergence.c
+@@ -217,12 +217,13 @@
+       if (terminator->opc == OPC_PREDT || terminator->opc == OPC_PREDF)
+          continue;
+ 
+-      /* We don't have info from nir about shader level divergence vs wave
+-       * level divergence.  So when calculating wave level reconvergence
+-       * consider all blocks as not having a uniform divergence condition
++      /* When calculating wave level reconvergence, consider every block
++       * divergent but one whose condition NIR found uniform across the
++       * workgroup (OneiOS: ir3_block::wave_uniform_condition, compute only).
+        */
+       if (block->successors[0] && block->successors[1] &&
+-          (block->divergent_condition || wave_pair_divergence)) {
++          (block->divergent_condition ||
++           (wave_pair_divergence && !block->wave_uniform_condition))) {
+          struct ir3_block *reconv_points[2];
+          unsigned num_reconv_points;
+          struct ir3_instruction *prev_instr = NULL;

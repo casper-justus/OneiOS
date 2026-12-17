@@ -10,6 +10,24 @@ The legacy `scripts/sapd/build.sh` entry point only dispatches to the Rust build
 Subcommands: `sapd serve` (the HTTP service, default), `sapd assets fetch DIR` (verify and reuse a complete
 cache of the four pinned Apple files, downloading only when it is absent or invalid).
 
+### Native takeover DNS
+
+On iOS, the native launchd job sets `SAPD_HOME=/private/var/oneios/native-sapd/sapd-home`.
+With this exact setting, sapd skips the hosted mDNSResponder wait and requests IPv4 addresses
+from iKernel through `net.idroid.resolve4` for each new connection. iKernel selects the DNS
+servers using its live resolver configuration. An empty answer or lookup error fails that attempt.
+The next warm-up retries without a cached answer or a second resolver in sapd. TLS still verifies
+the original URL hostname. Hosted XNU and host builds keep the system resolver.
+
+Build with `oneios-tool build guest sapd --component ios` and update the installed kit with the
+signed `sapd-ios` using the [kit placement instructions](../../docs/sapd.md#native-ikernel).
+The runtime package alone does not replace the installed daemon. To roll back, reinstall the
+previous kit. On the next takeover, check `/private/var/tmp/oneios-sapd.log` for
+`sapd: signer ready` and a successful signature after Wi-Fi connects, then check the catalog.
+
+Offline host tests cover multiple IPv4 addresses, empty and malformed replies, lookup errors
+and numeric addresses. The signed arm64 iOS build passed. Phone validation is pending.
+
 **Boundary (docs/sapd.md): it signs, it does not decrypt or bypass.** Apple's servers decide what a
 signature may buy; content/install/streaming stay server-gated.
 

@@ -1,0 +1,124 @@
+From: OneiOS maintainers <oneios@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Android: use the host's nominal KMS refresh for HostScreen
+
+Take the READY rate before device creation through an Android host-only entry point. Keep the
+60 Hz fallback for Android hosts without KMS and support the explicit legacy rollback.
+
+---
+diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
+--- a/crates/reims-vgpu-window/src/native/android.rs
++++ b/crates/reims-vgpu-window/src/native/android.rs
+@@ -37,6 +37,8 @@
+ use std::ffi::c_void;
+ use std::ptr::NonNull;
+ use std::sync::{Arc, Weak, mpsc};
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU32, Ordering};
+ use std::time::Duration;
+ 
+ use ash::vk;
+@@ -56,8 +58,27 @@
+ /// (`native/sdl_thread/render.rs`): a presenter's first swapchain is made on it.
+ const STACK: usize = 8 << 20;
+ 
+-/// The rate the host's one screen runs at, in Hz ([`host_screens`]): the window names none.
+-const REFRESH_HZ: f64 = 60.0;
++/// Nominal KMS mode rate set by the embedding host before device creation.
++static KMS_REFRESH_MHZ: AtomicU32 = AtomicU32::new(0);
++static LOGGED_REFRESH: OnceLock<()> = OnceLock::new();
++
++/// Supplies the embedding host's nominal KMS mode rate in millihertz.
++pub fn set_kms_refresh_mhz(refresh_mhz: u32) {
++    KMS_REFRESH_MHZ.store(refresh_mhz, Ordering::Relaxed);
++}
++
++fn screen_refresh_hz() -> f64 {
++    let kms = KMS_REFRESH_MHZ.load(Ordering::Relaxed);
++    let (mhz, source) = if std::env::var_os("IKERNEL_REFRESH_LEGACY").as_deref() == Some("1".as_ref()) {
++        (60_000, "legacy")
++    } else if kms != 0 {
++        (kms.clamp(30_000, 240_000), "kms-ready")
++    } else {
++        (60_000, "default")
++    };
++    LOGGED_REFRESH.get_or_init(|| eprintln!("reims: screen refresh={mhz} mHz source={source}"));
++    f64::from(mhz) / 1000.0
++}
+ 
+ // The NDK's `ANativeWindow` calls (`android/native_window.h`), in `libnativewindow.so` from API
+ // level 26.
+@@ -403,16 +424,13 @@
+ }
+ 
+ /// The host's screens: one of the size the window the host gave last had when it was given, a
+-/// pixel a point, at [`REFRESH_HZ`]; none where the host gave no window.
++/// pixel a point, at the host's nominal rate; none where the host gave no window.
+ pub(crate) fn host_screens() -> Vec<HostScreen> {
+     let pixels = GIVEN.lock().pixels;
+     pixels
+-        .map(|pixels| HostScreen {
+-            id: 0,
+-            pixels,
+-            scale: 1.0,
+-            refresh_hz: REFRESH_HZ,
+-            rates_hz: vec![REFRESH_HZ],
++        .map(|pixels| {
++            let refresh_hz = screen_refresh_hz();
++            HostScreen { id: 0, pixels, scale: 1.0, refresh_hz, rates_hz: vec![refresh_hz] }
+         })
+         .into_iter()
+         .collect()
+diff --git a/crates/reims-vgpu-window/src/native.rs b/crates/reims-vgpu-window/src/native.rs
+--- a/crates/reims-vgpu-window/src/native.rs
++++ b/crates/reims-vgpu-window/src/native.rs
+@@ -40,7 +40,7 @@
+     Surface, close, cursor_changed, guest_mode_changed, host_screens, now, open, pointer_dropped,
+ };
+ #[cfg(target_os = "android")]
+-pub use android::{replace_native_window, set_native_window};
++pub use android::{replace_native_window, set_kms_refresh_mhz, set_native_window};
+ #[cfg(all(target_os = "macos", feature = "macos-sdl"))]
+ pub(crate) use macos::sdl as sdl_os;
+ #[cfg(target_os = "macos")]
+diff --git a/crates/reims-vgpu-window/src/lib.rs b/crates/reims-vgpu-window/src/lib.rs
+--- a/crates/reims-vgpu-window/src/lib.rs
++++ b/crates/reims-vgpu-window/src/lib.rs
+@@ -90,6 +90,8 @@
+ /// (`native/android.rs`).
+ #[cfg(target_os = "android")]
+ pub use native::set_native_window;
++#[cfg(target_os = "android")]
++pub use native::set_kms_refresh_mhz;
+ pub use present::{Drawn, Presenter, VulkanTarget, WindowSystem};
+ pub use screens::HostScreen;
+ 
+diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -65,6 +65,8 @@
+ /// `rvg_android_set_native_window`.
+ #[cfg(target_os = "android")]
+ pub use reims_vgpu_window::set_native_window as set_android_native_window;
++#[cfg(target_os = "android")]
++pub use reims_vgpu_window::set_kms_refresh_mhz as set_android_kms_refresh_mhz;
+ pub use reims_vgpu_window::{
+     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn,
+     MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn, WindowCallbacks,
+diff --git a/crates/reims-vgpu-c/src/window.rs b/crates/reims-vgpu-c/src/window.rs
+--- a/crates/reims-vgpu-c/src/window.rs
++++ b/crates/reims-vgpu-c/src/window.rs
+@@ -357,6 +357,13 @@
+     })
+ }
+ 
++/// Supplies the nominal KMS refresh in millihertz before creating the graphics device.
++#[cfg(target_os = "android")]
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_android_set_kms_refresh_mhz(refresh_mhz: u32) {
++    reims_vgpu::set_android_kms_refresh_mhz(refresh_mhz);
++}
++
+ /// Replaces the active Android display's native window on its render thread. A true
+ /// result means the old swapchain and Vulkan surface are gone. The host keeps the
+ /// new reader alive while in use. On other hosts or without an active display,

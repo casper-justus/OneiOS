@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sat, 12 Dec 2026 05:51:24 -0600
+Subject: [PATCH] Own inputs: use two subpasses for single-colour passes too
+
+Adapted from tiann/iDroid 4bab87218827e9e350e56895a2470362c061c0e1
+gpu/patches/metal2vulkan/0027-Own-inputs-use-two-subpasses-for-single-colour-passe.patch
+---
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index e37a5bb7e5cd8d3670fc4859ebb7f12f57ef2189..6dbd19c2add10eebcdc74479c9e37cdd86227676 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -10,7 +10,7 @@
+ //!   input attachment of the same index too, in the general layout, the one Vulkan leaves a colour
+ //!   and input attachment of one subpass (`VUID-VkSubpassDescription2-layout-02528`), and depends
+ //!   on itself, from colour attachment writes to input attachment reads, by region, so a barrier
+-//!   may be recorded inside it. A single-sample pass of this form with two or more colour
++//!   may be recorded inside it. A single-sample pass of this form with one or more colour
+ //!   attachments prepends an empty subpass 0 that references the pass's attachments and feeds the
+ //!   drawing subpass (subpass 1) through a by-region dependency, so attachment loads complete in
+ //!   subpass 0 and tile-based renderers stay on their on-chip tile path across load and input
+@@ -212,7 +212,7 @@ impl Shape {
+     }
+
+     /// Whether this render pass object prepends an empty subpass 0 before its drawing subpass:
+-    /// a single-sample pass of the own inputs form with two or more colour attachments.
++    /// a single-sample pass of the own inputs form with one or more colour attachments.
+     ///
+     /// Single-sample passes have no resolve attachments, so a pipeline's compatibility object and
+     /// each pass's object keep identical attachment references across both subpasses (Vulkan 1.4,
+@@ -221,7 +221,7 @@ impl Shape {
+     /// path across load and `subpassLoad`.
+     pub(crate) fn two_subpasses(&self) -> bool {
+         self.inputs.is_some()
+-            && self.colors.iter().flatten().count() >= 2
++            && self.colors.iter().any(Option::is_some)
+             && self.resolves.is_empty()
+             && self.depth_stencil_resolve.is_none()
+             && (self.attachments.iter()).all(|a| a.samples == vk::SampleCountFlags::TYPE_1)

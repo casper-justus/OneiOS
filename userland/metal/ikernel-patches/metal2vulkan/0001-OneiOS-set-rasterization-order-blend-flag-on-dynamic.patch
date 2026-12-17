@@ -1,0 +1,195 @@
+From 8d1263d0a2f251ada3224103cbd99abe0871dc32 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 19:44:17 +0530
+Subject: [PATCH] OneiOS: set rasterization-order blend flag on dynamic
+ [[color(n)]] pipelines (rt 0030)
+
+Keep the upstream own-input subpass contract. Also enable raster order on
+devices with dynamic feedback and apply it to dynamic color fetch pipelines.
+---
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 7fa1a7f..2921f32 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1490,7 +1490,7 @@ pub struct Capabilities {
+     /// `VkPipeline`s a link of them without link-time optimization. Where it is false, each of a
+     /// content's `VkPipeline`s is made whole.
+     pub pipeline_libraries: bool,
+-    /// The device lacks the feedback loop and reports both [`RASTER_ORDER_EXTENSIONS`] and
++    /// The device reports both [`RASTER_ORDER_EXTENSIONS`] and
+     /// `rasterizationOrderColorAttachmentAccess`. An in-place input attachment read then sees
+     /// colour writes from earlier primitives of the same draw at its pixel.
+     pub raster_order: bool,
+@@ -1993,8 +1993,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
+-    let raster_order = !feedback_loop
+-        && RASTER_ORDER_EXTENSIONS.iter().all(|&name| listed(name))
++    let raster_order = RASTER_ORDER_EXTENSIONS.iter().all(|&name| listed(name))
+         && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if raster_order {
+         for feature in RASTER_ORDER {
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 186b266..ff5abf0 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3453,16 +3453,16 @@ impl RenderCompiled {
+         // Against the render pass object of its formats where the device renders through them, else
+         // for dynamic rendering of its formats.
+         let (pass, _) = self.form(inputs);
++        // Preserve the render pass contract, and order dynamic framebuffer fetches too.
++        blend = blend.flags(color_blend_flags(
++            core.raster_order,
++            pass.is_some_and(|p| p.ordered),
++            pass.is_none(),
++            !self.draws.fetched.is_empty(),
++            fixed.colors.iter().any(|&f| f != vk::Format::UNDEFINED),
++        ));
+         info = match pass {
+-            Some(pass) => {
+-                // Match the chosen subpass even for draws that read no attachment.
+-                if pass.ordered {
+-                    blend = blend.flags(
+-                        vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
+-                    );
+-                }
+-                info.render_pass(pass.handle()).subpass(pass.subpass())
+-            }
++            Some(pass) => info.render_pass(pass.handle()).subpass(pass.subpass()),
+             None => info.push_next(&mut rendering),
+         };
+         let mut info = info
+@@ -4128,3 +4126,59 @@ impl crate::kept::Handle for RenderPipelineState {
+         Arc::as_ptr(&object.inner) as *const () as usize
+     }
+ }
++/// The `VkPipelineColorBlendStateCreateFlags` of a render pipeline:
++/// `RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT` when the device enabled
++/// `VK_EXT_rasterization_order_attachment_access` (`raster_order`) and either the pipeline targets
++/// an own-inputs subpass (`inputs_pass`) or dynamic rendering (`dynamic_rendering`) with a
++/// fragment function that fetches `[[color(n)]]` (`fetches_color`) and at least one color
++/// attachment (`has_color_attachments`); empty otherwise.
++pub(crate) fn color_blend_flags(
++    raster_order: bool,
++    inputs_pass: bool,
++    dynamic_rendering: bool,
++    fetches_color: bool,
++    has_color_attachments: bool,
++) -> vk::PipelineColorBlendStateCreateFlags {
++    match raster_order
++        && (inputs_pass || (dynamic_rendering && fetches_color && has_color_attachments))
++    {
++        true => vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
++        false => vk::PipelineColorBlendStateCreateFlags::empty(),
++    }
++}
++
++#[cfg(test)]
++mod blend_flag_tests {
++    use super::color_blend_flags;
++    use ash::vk;
++
++    #[test]
++    fn rasterization_order_color_blend_flag_applies_to_inputs_and_dynamic_color_fetch() {
++        for raster_order in [false, true] {
++            for inputs_pass in [false, true] {
++                for dynamic_rendering in [false, true] {
++                    for fetches_color in [false, true] {
++                        for has_color in [false, true] {
++                            let got = color_blend_flags(
++                                raster_order,
++                                inputs_pass,
++                                dynamic_rendering,
++                                fetches_color,
++                                has_color,
++                            );
++                            let expected = if raster_order
++                                && (inputs_pass
++                                    || (dynamic_rendering && fetches_color && has_color))
++                            {
++                                vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT
++                            } else {
++                                vk::PipelineColorBlendStateCreateFlags::empty()
++                            };
++                            assert_eq!(got.as_raw(), expected.as_raw());
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 48e821f..0990e2a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -3043,6 +3043,6 @@ fn clock_calibration_takes_the_khr_then_the_ext_whose_query_reports_both_domains
+-/// Only a device using render pass objects can order input attachments. Even one reporting
++/// Dynamic color fetch also needs rasterization order. Even a device reporting
+ /// all three aspects enables just colour, and the translator sees precisely that choice.
+ #[test]
+-fn raster_order_requires_colour_access_and_the_render_pass_path() {
++fn raster_order_requires_colour_access_on_both_rendering_paths() {
+     use crate::floor::shader_enables;
+     use metal2vulkan::device::{VkExtension, VkFeature};
+@@ -3109,5 +3109,5 @@ fn raster_order_requires_colour_access_and_the_render_pass_path() {
+     device.features.local_read.dynamic_rendering_local_read = vk::FALSE;
+     check(&device, true);
+     device.features.local_read.dynamic_rendering_local_read = vk::TRUE;
+-    check(&device, false);
++    check(&device, true);
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/feature_enables.rs b/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
+index 4ed6d11..6316920 100644
+--- a/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
++++ b/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
+@@ -188,7 +188,7 @@ fn a_portability_device_gives_the_translator_each_portability_feature_it_states(
+
+ /// The enable set is the union of what creation states to the translator. A device with
+ /// everything takes the feedback loop. The same device without local reads takes the render
+-/// pass path, which alone enables rasterization-order colour attachment access.
++/// pass path, which also enables rasterization-order colour attachment access.
+ #[test]
+ fn the_enable_set_is_the_union_of_creation_with_and_without_the_feedback_loop() {
+     let mut device = at_the_floor();
+@@ -209,7 +209,7 @@ fn the_enable_set_is_the_union_of_creation_with_and_without_the_feedback_loop()
+     descriptors.max_update_after_bind_descriptors_in_all_pools = images + SAMPLER_DESCRIPTORS;
+     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+     assert!(capabilities.feedback_loop, "the attachment reads' room");
+-    assert!(!capabilities.raster_order);
++    assert!(capabilities.raster_order);
+     let mut union = shader_enables(&capabilities);
+
+     device.features.local_read.dynamic_rendering_local_read = vk::FALSE;
+@@ -217,22 +217,14 @@ fn the_enable_set_is_the_union_of_creation_with_and_without_the_feedback_loop()
+     assert!(!pass.feedback_loop);
+     assert!(pass.raster_order);
+     let ordered = shader_enables(&pass);
+-    assert_eq!(
+-        ordered
+-            .features
+-            .difference(&union.features)
+-            .copied()
+-            .collect::<Vec<_>>(),
+-        [VkFeature::RasterizationOrderColorAttachmentAccess]
+-    );
+-    assert_eq!(
+-        ordered
+-            .extensions
+-            .difference(&union.extensions)
+-            .copied()
+-            .collect::<Vec<_>>(),
+-        [VkExtension::ExtRasterizationOrderAttachmentAccess]
+-    );
++    assert!(union
++        .features
++        .contains(&VkFeature::RasterizationOrderColorAttachmentAccess));
++    assert!(union
++        .extensions
++        .contains(&VkExtension::ExtRasterizationOrderAttachmentAccess));
++    assert!(ordered.features.is_subset(&union.features));
++    assert!(ordered.extensions.is_subset(&union.extensions));
+     union.features.extend(ordered.features);
+     union.extensions.extend(ordered.extensions);
+     assert_eq!(union, enable_set());

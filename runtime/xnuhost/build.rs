@@ -153,6 +153,27 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(amdgpu_layout)");
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let awdl = Path::new("../../drivers/net/awdl");
+    println!("cargo::rerun-if-changed={}", awdl.display());
+    println!("cargo::rerun-if-changed=src/ikernel_host/awdl_core.c");
+    println!("cargo::rerun-if-changed=../../drivers/bluetooth/oneios_bt_coex.h");
+    let mut native = cc::Build::new();
+    if os == "android" {
+        let ndk_cc = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("../ndk-cc");
+        println!("cargo::rerun-if-changed={}", ndk_cc.display());
+        for name in ["NDK", "ANDROID_NDK_ROOT", "ANDROID_NDK_HOME", "HOME"] {
+            println!("cargo::rerun-if-env-changed={name}");
+        }
+        let ar = Command::new(&ndk_cc).arg("--oneios-print-ar").output().expect("run OneiOS NDK wrapper");
+        assert!(ar.status.success(), "OneiOS NDK wrapper could not locate llvm-ar");
+        let ar = String::from_utf8(ar.stdout).expect("UTF-8 NDK archiver path");
+        native.compiler(ndk_cc).archiver(ar.trim_end());
+    }
+    native.include(awdl).include("../../drivers/bluetooth").std("c11").file("src/ikernel_host/awdl_core.c");
+    for source in ["core", "wire", "tx", "schedule", "data", "radio", "apple80211", "services"] {
+        native.file(awdl.join(format!("awdl_{source}.c")));
+    }
+    native.compile("oneios_native_awdl");
     if os != "android" {
         let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
         let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));

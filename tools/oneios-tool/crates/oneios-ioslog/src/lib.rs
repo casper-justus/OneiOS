@@ -8,11 +8,13 @@
 //! checks and the health counts (`health.rs`). Everything that decodes a log file is the library's.
 
 mod checks;
+mod dyld;
 pub mod haptics;
 pub mod health;
 pub mod keyboard;
 #[cfg(test)]
 mod lib_tests;
+mod personas;
 mod source;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -138,6 +140,9 @@ pub enum Format {
 pub struct Show {
     #[command(flatten)]
     from: From,
+    /// Fill a missing uuidtext/dsc from a matching local dyld_shared_cache_arm64e and its siblings
+    #[arg(long, value_name = "MAIN")]
+    dyld_cache: Option<PathBuf>,
     /// The file to write (default: standard output). An existing file is replaced.
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -703,7 +708,10 @@ impl<'a> Sink<'a> {
 }
 
 fn cmd_show(show: Show) -> Result<()> {
-    let source = open(&show.from)?;
+    let mut source = open(&show.from)?;
+    if let Some(path) = &show.dyld_cache {
+        source.attach_dyld(path)?;
+    }
     let filter = Filter {
         boot: match &show.boot {
             Some(what) => pick_boot(&source, what)?,

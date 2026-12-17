@@ -1,0 +1,150 @@
+From: OneiOS <oneios@localhost>
+Date: Tue, 15 Dec 2026 04:00:00 +0000
+Subject: [PATCH] ir3: check expansion cost for optional indirect loop unrolling
+
+A dereference indexed by a loop counter can set force_unroll after the
+hint and ordinary cost checks would have kept the loop intact. On gen6+
+IR3 can lower variable indexing, so reuse the hint's expansion budget
+for this optimization. Preserve the old behavior on all other backends.
+
+diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_loop_unroll.c
+index a18f4aabd8d94ca8e1687e3916ed99716b4552b9..1a73a05d6b0fc30a6a5118b473259314d4404863 100644
+--- a/src/compiler/nir/nir_opt_loop_unroll.c
++++ b/src/compiler/nir/nir_opt_loop_unroll.c
+@@ -928,11 +928,13 @@ check_unrolling_restrictions(nir_shader *shader, nir_loop *loop)
+    unsigned trip_count =
+       li->max_trip_count ? li->max_trip_count : li->guessed_trip_count;
+
+-   if (li->force_unroll && !li->guessed_trip_count && trip_count <= max_iter)
++   uint64_t cost = (uint64_t)li->instr_cost * trip_count;
++   const unsigned force_limit = shader->options->max_force_unroll_cost;
++   if (li->force_unroll && !li->guessed_trip_count && trip_count <= max_iter &&
++       (!force_limit || cost <= force_limit))
+       return true;
+
+    unsigned cost_limit = max_iter * LOOP_UNROLL_LIMIT;
+-   uint64_t cost = (uint64_t)li->instr_cost * trip_count;
+
+    if (cost <= cost_limit && trip_count <= max_iter)
+       return true;
+diff --git a/src/compiler/nir/nir_shader_compiler_options.h b/src/compiler/nir/nir_shader_compiler_options.h
+index 3fcaf9bc33e942c7cf9d0cea0742a0fe593fa908..a81cc49f767ebdaf9e1a2b6f8fdf9afc4bc144ad 100644
+--- a/src/compiler/nir/nir_shader_compiler_options.h
++++ b/src/compiler/nir/nir_shader_compiler_options.h
+@@ -793,6 +793,11 @@ typedef struct nir_shader_compiler_options {
+    unsigned max_unroll_iterations;
+    unsigned max_unroll_iterations_aggressive;
+    unsigned max_unroll_iterations_fp64;
++   /* A nonzero budget also checks the expanded cost of optional
++    * indirect-index unrolling. Zero keeps the backend's unconditional
++    * preference when the trip count fits.
++    */
++   unsigned max_force_unroll_cost;
+
+    /** Register pressure a loop can be under before nir_opt_gcm stops moving
+     * instructions out of it for free.
+diff --git a/src/compiler/nir/tests/loop_unroll_tests.cpp b/src/compiler/nir/tests/loop_unroll_tests.cpp
+index 28d1f333a7eb42cfb0dfce18ab7fdc14fc6ca312..3ac3a760707e8a29ec793bf845c36b9d1405291c 100644
+--- a/src/compiler/nir/tests/loop_unroll_tests.cpp
++++ b/src/compiler/nir/tests/loop_unroll_tests.cpp
+@@ -63,10 +63,11 @@ namespace {
+
+ class nir_loop_unroll_test : public ::testing::Test {
+ protected:
++   nir_shader_compiler_options options = { };
++
+    nir_loop_unroll_test()
+    {
+       glsl_type_singleton_init_or_ref();
+-      static nir_shader_compiler_options options = { };
+       options.max_unroll_iterations = 32;
+       options.force_indirect_unrolling_sampler = false;
+       options.force_indirect_unrolling = nir_var_all;
+@@ -310,3 +311,71 @@ TEST_F(nir_loop_unroll_test, partial_unroll_oob_load_zero_init)
+    EXPECT_EQ(4, count_used_instr(nir_op_flt));
+    EXPECT_EQ(1, count_unused_instr(nir_op_flt));
+ }
++
++/* Array indexing with the induction variable triggers force_unroll even
++ * without an explicit Unroll hint. A straight-line body of this size can
++ * also result from unrolling an inner loop on an earlier pass.
++ */
++static void
++build_indirect_loop(nir_builder *b, unsigned operations, bool hinted)
++{
++   nir_variable *values = nir_local_variable_create(
++      b->impl, glsl_array_type(glsl_uint_type(), 32, 0), "values");
++   nir_def *zero = nir_imm_int(b, 0);
++   nir_loop *loop = nir_push_loop(b);
++   if (hinted)
++      loop->control = nir_loop_control_unroll;
++
++   nir_phi_instr *i = nir_phi_instr_create(b->shader);
++   nir_def_init(&i->instr, &i->def, 1, 32);
++   nir_phi_instr_add_src(i, nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node)), zero);
++   nir_break_if(b, nir_ige_imm(b, &i->def, 32));
++
++   nir_deref_instr *element =
++      nir_build_deref_array(b, nir_build_deref_var(b, values), &i->def);
++   nir_def *value = nir_load_vertex_id(b);
++   for (unsigned j = 0; j < operations; ++j)
++      value = nir_imul_imm(b, value, 3);
++   nir_store_deref(b, element, value, 1);
++   nir_def *next = nir_iadd_imm(b, &i->def, 1);
++   nir_phi_instr_add_src(i, nir_cursor_current_block(b->cursor), next);
++   nir_pop_loop(b, loop);
++   b->cursor = nir_before_block(nir_loop_first_block(loop));
++   nir_builder_instr_insert(b, &i->instr);
++   nir_validate_shader(b->shader, NULL);
++}
++
++TEST_F(nir_loop_unroll_test, large_indirect_hinted)
++{
++   options.max_force_unroll_cost = 2048;
++   build_indirect_loop(&bld, 128, true);
++   EXPECT_FALSE(nir_opt_loop_unroll(bld.shader));
++   EXPECT_EQ(1, count_loops());
++   EXPECT_EQ(128, count_instr(nir_op_imul));
++}
++
++TEST_F(nir_loop_unroll_test, large_indirect_unhinted)
++{
++   options.max_force_unroll_cost = 2048;
++   build_indirect_loop(&bld, 128, false);
++   EXPECT_FALSE(nir_opt_loop_unroll(bld.shader));
++   EXPECT_EQ(1, count_loops());
++   EXPECT_EQ(128, count_instr(nir_op_imul));
++}
++
++TEST_F(nir_loop_unroll_test, small_indirect_unhinted)
++{
++   options.max_force_unroll_cost = 2048;
++   build_indirect_loop(&bld, 32, false);
++   EXPECT_TRUE(nir_opt_loop_unroll(bld.shader));
++   EXPECT_EQ(0, count_loops());
++   EXPECT_EQ(1024, count_instr(nir_op_imul));
++}
++
++TEST_F(nir_loop_unroll_test, required_indirect_unrolling)
++{
++   build_indirect_loop(&bld, 128, false);
++   EXPECT_TRUE(nir_opt_loop_unroll(bld.shader));
++   EXPECT_EQ(0, count_loops());
++   EXPECT_EQ(4096, count_instr(nir_op_imul));
++}
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+index a75b5fdccf892f091ae7f5970888388e64253a78..e42660fbcf4ee87eedeca4fd7ae06dd60f1d0d0a 100644
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -410,6 +410,11 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
+    compiler->nir_options.has_bfm = compiler->gen >= 4;
+
+    if (compiler->gen >= 6) {
++      /* On gen6+ dynamic array indexing can stay in a loop. A previous
++       * pass may already have expanded an inner loop, so prefer constant
++       * indexing only within the same budget as a SPIR-V unroll hint.
++       */
++      compiler->nir_options.max_force_unroll_cost = 2048;
+       compiler->nir_options.force_indirect_unrolling = nir_var_all,
+       compiler->nir_options.lower_device_index_to_zero = true;
+       compiler->nir_options.instance_id_includes_base_index = true;

@@ -14,6 +14,7 @@ int test_failures;
 #define failures test_failures
 void test_owl_main(void);       // test_owl.c
 void test_sched_main(void);     // test_sched.c
+void test_native_main(void);    // test_native.c
 void test_radio_main(void);     // test_radio.c
 void test_services_main(void);  // test_services.c
 void test_election_main(void);  // test_election.c
@@ -1459,6 +1460,7 @@ int main(int argc, char **argv)
     test_facade_committed_activation();
     test_owl_main();
     test_sched_main();
+    test_native_main();
     test_radio_main();
     test_election_main();
     sim_reset(0);

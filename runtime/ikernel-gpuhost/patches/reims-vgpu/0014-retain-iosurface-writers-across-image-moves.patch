@@ -1,0 +1,266 @@
+From: OneiOS maintainers <oneios@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 07:00:00 +0000
+Subject: [PATCH] Keep IOSurface writers attached across repeated image moves
+
+An IOSurface can move onto its pages and then back to a private image when
+another client asks for a view. Redirect every inherited tag to the new
+image, carrying the formats and uses those views need. Keep the existing
+image's storage class and pixel format when widening it for a reader so
+the transfer copies identical bytes and both views keep their indices.
+
+---
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
+index 6d2f2bf..296010b 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
+@@ -1151,6 +1151,18 @@ pub(crate) struct HeldImage<T> {
+ }
+
+ impl<T> Shape<T> {
++    /// Requirements for the next image this shape moves to.
++    fn note_view(&mut self, usage: u64, format: u64) {
++        self.asked = Some(match self.asked {
++            None => usage,
++            Some(asked) if asked == 0 || usage == 0 => 0,
++            Some(asked) => asked | usage,
++        });
++        if !self.formats.contains(&format) {
++            self.formats.push(format);
++        }
++    }
++
+     /// Its image, and the plain images promoted into it that it holds (the module doc,
+     /// "Promotion"): what goes with it.
+     pub(crate) fn into_images(self) -> impl Iterator<Item = T> {
+@@ -1347,9 +1359,20 @@ impl<T> ShapeTable<T> {
+             into.video = false;
+         }
+         into.dirty |= gone.dirty;
++        // ShapeRef::id reads one hop. A previous promotion or move may already have
++        // brought older views here. Their writes must dirty the new image too.
++        for tag in &gone.took {
++            tag.into.store(storage, Ordering::Release);
++        }
+         gone.tag.into.store(storage, Ordering::Release);
+         into.took.push(Arc::clone(&gone.tag));
+-        into.took.extend(gone.took.iter().cloned());
++        into.took.extend(gone.took);
++        // A later move in place must support all the views we just retargeted.
++        if let Some(usage) = gone.asked {
++            for format in gone.formats {
++                into.note_view(usage, format);
++            }
++        }
+         into.bytes += gone.bytes;
+         into.held.push(HeldImage {
+             image: gone.image,
+@@ -1448,14 +1471,7 @@ impl<T> ShapeTable<T> {
+     /// one, and their formats ([`Shape::formats`]).
+     pub(crate) fn asked(&mut self, id: u64, usage: u64, format: u64) {
+         if let Some(shape) = self.shapes.iter_mut().find(|s| s.id() == id) {
+-            shape.asked = Some(match shape.asked {
+-                None => usage,
+-                Some(asked) if asked == 0 || usage == 0 => 0,
+-                Some(asked) => asked | usage,
+-            });
+-            if !shape.formats.contains(&format) {
+-                shape.formats.push(format);
+-            }
++            shape.note_view(usage, format);
+         }
+     }
+
+@@ -1525,11 +1541,12 @@ impl<T> ShapeTable<T> {
+         Some((shape.id(), shape.key, &shape.image, shape.asked?))
+     }
+
+-    /// The usage of the image of the shape `id`, where it lies in place over the surface's pages
++    /// The usage and key of the shape `id`, where it lies in place over the surface's pages
+     /// (the module doc, "In place"); `None` for any other shape, and where the table holds none
+     /// of `id`.
+-    pub(crate) fn in_place_of(&self, id: u64) -> Option<u64> {
+-        (self.shapes.iter().find(|s| s.id() == id)).and_then(|s| s.in_place)
++    pub(crate) fn in_place_of(&self, id: u64) -> Option<(u64, ShapeKey)> {
++        let shape = self.shapes.iter().find(|s| s.id() == id)?;
++        Some((shape.in_place?, shape.key))
+     }
+
+     /// Whether one of its shapes lies in place over the surface's pages.
+@@ -2515,6 +2532,28 @@ mod tests {
+         );
+     }
+
++    #[test]
++    fn a_promotion_keeps_the_views_needed_for_a_later_move_in_place() {
++        let mut table: ShapeTable<u32> = ShapeTable::default();
++        let k = key(32, 4);
++        let (plain, _) = table.insert(
++            ShapeKey {
++                storage: false,
++                ..k
++            },
++            1,
++            false,
++            0,
++        );
++        table.asked(plain.id(), 0x5, 80);
++        let (storage, _) = table.insert(k, 2, true, 0);
++        table.asked(storage.id(), 0x2, 70);
++        table.refused(storage.id(), "no-pages");
++        table.promote(plain.id(), storage.id(), true).unwrap();
++        assert_eq!(table.view_formats(storage.id()), [70, 80]);
++        assert_eq!(table.movable(|_| true).unwrap().3, 0x7);
++    }
++
+     #[test]
+     fn a_promotion_moves_a_plain_shapes_references_and_write_into_the_storage_shape() {
+         let mut table: ShapeTable<u32> = ShapeTable::default();
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index c730987..b9e7855 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -10392,9 +10392,13 @@ impl<P: Platform> Caches<P> {
+         }
+     }
+
+-    /// The usage of the image of the shape `reference` names of the block at `block`'s cache,
+-    /// where it lies in place over the pages ([`shapes`]' "In place"); `None` for any other.
+-    pub(crate) fn in_place_usage(&self, block: u64, reference: &shapes::ShapeRef) -> Option<u64> {
++    /// The usage and actual key of the shape in place over the pages. A plain
++    /// texture can have found the storage shape of its extent.
++    pub(crate) fn in_place_info(
++        &self,
++        block: u64,
++        reference: &shapes::ShapeRef,
++    ) -> Option<(u64, ShapeKey)> {
+         let state = self.lock();
+         (state.by_block.get(&block)).and_then(|c| c.shapes.in_place_of(reference.id()))
+     }
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+index 30c5d5c..db0294b 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+@@ -325,7 +325,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         };
+         // An in-place image that does not take the texture's usage, or its format, moves to an
+         // image of its kind's usage (`shapes`, "In place").
+-        if let Some(in_place) = caches.in_place_usage(block, &held.0)
++        if let Some((in_place, found)) = caches.in_place_info(block, &held.0)
+             && widens(
+                 in_place,
+                 u64::from(d.usage),
+@@ -333,9 +333,20 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 pixel_format,
+             )
+         {
++            // Widen the image we found, which may serve existing shader writers
++            // even when this request only reads. Keep its format for a byte-exact
++            // GPU copy. A plain image must also support its old and new views.
++            let format = held.1.pixel_format();
++            let mut widened = shape_image_desc(format, &found);
++            if !found.storage
++                && ((in_place | usage) & TEXTURE_USAGE_PIXEL_FORMAT_VIEW != 0
++                    || !views_without_usage(format, pixel_format))
++            {
++                widened.usage |= TEXTURE_USAGE_PIXEL_FORMAT_VIEW;
++            }
+             let shape = held.0.clone_ref();
+             drop(held);
+-            let Some(moved) = caches.widen(device, block, &shape, &image) else {
++            let Some(moved) = caches.widen(device, block, &shape, &widened) else {
+                 return unshaped(|_| {});
+             };
+             held = moved;
+@@ -7190,6 +7201,83 @@ mod tests {
+         );
+     }
+
++    /// The original writer keeps naming the same cache entry as a new reader after
++    /// moving onto the pages and back off them. Its next write must reach a CPU lock.
++    #[test]
++    fn a_surface_writer_survives_two_retargets() {
++        let mut r = shaped_staged_deferred();
++        in_place(&r, |_| None);
++        written_before_its_pages(&mut r);
++        let original = handle(&r, 25);
++        use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 0, false)]);
++        complete_staged(&r);
++        let moved = texture_as_image(&mut r, 26, 80, (32, 8), 0x1);
++        complete_staged(&r);
++        let counts = r.dec.caches().counts().shapes;
++        assert_eq!((counts.moved_in_place, counts.moved_widened), (1, 1));
++        assert_eq!(handle(&r, 25), original);
++        let id = |obj| {
++            r.dec
++                .entry(obj)
++                .unwrap()
++                .shape
++                .as_ref()
++                .unwrap()
++                .reference
++                .id()
++        };
++        assert_eq!(id(25), id(26), "the original writer follows both moves");
++        shader_writes(&mut r, 0x102, 25);
++        complete_staged(&r);
++        let mark = r.p.call_log().mark();
++        let done = download(&r, BLOCK);
++        complete_staged(&r);
++        assert!(done.load(Ordering::SeqCst));
++        assert!(
++            written_back(&r.p.call_log().since(mark))
++                .iter()
++                .any(|&(image, _, _)| image == moved)
++        );
++    }
++
++    /// A read-only RGBA view over a BGRA writer needs the original storage usage
++    /// and the same bytes. No second backing buffer, conversion or lost writer.
++    #[test]
++    fn a_surface_writer_keeps_storage_for_another_channel_order() {
++        use reims_vgpu_vulkan::core::platform::ObjId;
++        use reims_vgpu_vulkan::core::testkit::objects::kind;
++        for (writer, reader, usage, expected) in
++            [(80, 70, 0x2, 0), (70, 80, 0x2, 0), (80, 70, 0x5, 0x15)]
++        {
++            let mut r = shaped_staged();
++            in_place(&r, |_| None);
++            let first = texture_as_image(&mut r, 25, writer, (32, 8), usage);
++            let original = handle(&r, 25);
++            let mark = r.p.call_log().mark();
++            texture(&mut r, 26, reader, (32, 8));
++            let calls = r.p.call_log().since(mark);
++            let counts = r.dec.caches().counts().shapes;
++            assert_eq!((counts.moved_widened, counts.unshaped), (1, 0));
++            let [(second, format, index)] = views(&calls)[..] else {
++                panic!("one new view")
++            };
++            assert_eq!((format, index), (u64::from(reader), 0x40 + 26));
++            let image =
++                r.p.world()
++                    .find(ObjId(second))
++                    .unwrap()
++                    .cast::<kind::Texture>()
++                    .unwrap();
++            assert_eq!(
++                (image.pixel_format(), image.usage()),
++                (u64::from(writer), expected)
++            );
++            assert_eq!(texture_copies(&calls), [(first, second)]);
++            assert_eq!(retargets(&calls), [(original.0, second, 0x40 + 25)]);
++            assert_eq!(handle(&r, 25), original);
++        }
++    }
++
+     /// A texture whose usage the in-place image of its shape lacks (a render target, over an
+     /// image made of `ShaderRead` alone) moves the shape to an image of its kind's usage, the
+     /// platform's own: the in-place image copied into it, the earlier texture's view made a view
+@@ -7959,7 +8047,7 @@ mod tests {
+                     generation: Some(0),
+                 };
+                 let held = caches.shape(&*p, &device, BLOCK, key, (&image, ask));
+-                held.and_then(|(shape, _)| caches.in_place_usage(BLOCK, &shape))
++                held.and_then(|(shape, _)| caches.in_place_info(BLOCK, &shape))
+             });
+             in_window.recv().unwrap();
+             assert_eq!(

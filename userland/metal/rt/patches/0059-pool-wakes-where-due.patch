@@ -1,0 +1,491 @@
+# The pool wakes its block-maker thread only where it has something to do (OneiOS, docs/gpu.md 5.8).
+# Every take and every give-back of a block notified the pool's condition variable, most of them
+# under the pool's lock: a broadcast, a wake of the block-maker thread that met the lock held, a
+# pass over the pool (the work lock for the staging region, the queues, the idle rule of both
+# classes) and a wait again, with nothing to make or free. zm118, the Camera's preview:
+# backboardd made 7775 traps a second, of them 600 psynch_cvbroad, 1700 psynch_cvwait, 1100
+# psynch_cvsignal and 540 psynch_mutexwait (a trap costs about 70 us in the hosted kernel), and
+# ran at 130-175 % of a CPU.
+#
+# With `DeviceOptions::pool_wakes_where_due` (false, the default: woken at each, as before)
+# `Pool::stir` decides at a take and at a give-back: the thread is woken where the class holds
+# no wholly free unit and the pool keeps its reserve, where an idle allocation is due to be
+# freed now (the idle age, the surplus cap, a spilled one that just emptied), or where one is
+# due before the thread's wait ends (`State::sleep_until`, which the thread sets as it waits).
+# A take or a give-back never makes a deadline the thread sleeps to later than it is, so a
+# sleep is never too long by this rule. Releases held for work in flight, imported blocks and
+# loose memory given back, asks and the stop wake it as before.
+#
+# With and without the option: the notifies are made after the lock is dropped; every call
+# that needs the thread sets `State::poke`, which the thread reads before it waits, so a change
+# made while it ran with the lock dropped is not slept through (a notify is lost on a thread
+# that is not waiting; the wake at the next take hid it); and the thread stores that it awaits
+# a retirement round before it reads the rounds again, not after (a round between the two woke
+# nobody). With the option, while a release or a free holds for work in flight the thread
+# sleeps 50 ms at most, doubled at each such sleep up to 3.2 s, for a wait that is over with no
+# round after it (a command buffer ended before its submission).
+#
+# `Metrics::pool_events` (takes, give-backs and held releases: the wakes before) and
+# `Metrics::maker_passes` (the thread's passes) say what is left.
+#
+# Test: `every_device_leaves_the_block_maker_asleep_at_takes_with_nothing_for_it` (lavapipe:
+# 800 pool events, 0 passes with the option, 355 without); the pool's other device tests hold
+# with the rule on for every device (run so before the option existed) and with it off (the
+# idle age, the cap, the reserve made once no unit is whole, the frees under steady commits).
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index ed20572..1dde512 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -857,6 +857,8 @@ struct Atomics {
+     /// Each [`Site`]'s longest allocation, at its index, set whole by the call that passes it.
+     site_longest: [Mutex<Longest>; SITES],
+     maker_waits: AtomicU64,
++    pool_events: AtomicU64,
++    maker_passes: AtomicU64,
+     maker_wait_max_nanos: AtomicU64,
+     maker_memory_calls: AtomicU64,
+     maker_yields: AtomicU64,
+@@ -1618,6 +1620,16 @@ impl Counters {
+         a.maker_wait_max_nanos.fetch_max(nanos, Relaxed);
+     }
+ 
++    /// A take, a give-back or a release held for work in flight ([`Metrics::pool_events`]).
++    pub(crate) fn pool_event(&self) {
++        self.atomics.pool_events.fetch_add(1, Relaxed);
++    }
++
++    /// A pass of the block-maker thread over the pool ([`Metrics::maker_passes`]).
++    pub(crate) fn maker_pass(&self) {
++        self.atomics.maker_passes.fetch_add(1, Relaxed);
++    }
++
+     /// A `vkAllocateMemory` or `vkFreeMemory` made ahead of need, before which the thread waited
+     /// `waited` nanoseconds for the submit calls its previous one met, `None` where none was left
+     /// inside the driver ([`Metrics::maker_memory_calls`]).
+@@ -2182,6 +2194,8 @@ impl Counters {
+             private_take_allocations: site(Site::PrivateTake),
+             private_arena_allocations: site(Site::PrivateArena),
+             maker_waits: a.maker_waits.load(Relaxed),
++            pool_events: a.pool_events.load(Relaxed),
++            maker_passes: a.maker_passes.load(Relaxed),
+             maker_wait_max_nanos: a.maker_wait_max_nanos.load(Relaxed),
+             maker_memory_calls: a.maker_memory_calls.load(Relaxed),
+             maker_yields: a.maker_yields.load(Relaxed),
+@@ -2943,6 +2957,13 @@ pub struct Metrics {
+     /// make runs: in the first moments of the device's life, or where the ring's writes outrun
+     /// its next block.
+     pub maker_waits: u64,
++    /// OneiOS (rt patch 0059): the pool's takes, give-backs and releases held for work in
++    /// flight, each of which woke the block-maker thread before that patch.
++    pub pool_events: u64,
++    /// OneiOS (rt patch 0059): the block-maker thread's passes over the pool, one for each wake
++    /// and each thing it made, freed or handed on. Beside [`pool_events`](Self::pool_events):
++    /// how many of the events it still runs for.
++    pub maker_passes: u64,
+     /// The longest of those waits, in nanoseconds of [`host_time`](crate::host_time); a maximum
+     /// since the device was made, so the difference of two reads does not apply to it.
+     pub maker_wait_max_nanos: u64,
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 6f5dff6..496f3fd 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -635,6 +635,13 @@ pub struct DeviceOptions {
+     /// switch's zoom, and each frame's took an allocation of its own (OneiOS zm55: 125-361 host
+     /// allocations made and freed a 10 s, 2.7-4.8 ms each, the preview at 1.5-6 fps).
+     pub long_steps: u64,
++    /// OneiOS (rt patch 0059): the pool wakes its block-maker thread at a take or a give-back
++    /// only where that leaves it something to do before its wait ends (`Pool::stir`): the class
++    /// without a wholly free unit where the reserve is kept, an idle allocation due now, or one
++    /// due before the thread's wait ends. False, the default: at every take and give-back, as
++    /// before the patch (OneiOS zm118, the Camera's preview: the render server made 600
++    /// `psynch_cvbroad`, 1700 `psynch_cvwait` and 540 `psynch_mutexwait` traps a second).
++    pub pool_wakes_where_due: bool,
+     /// For the device tests: what the block-maker thread does with the internals asked of it,
+     /// from its first work on.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1032,6 +1039,7 @@ impl Device {
+             granularity,
+             alignment,
+             options.long_steps,
++            options.pool_wakes_where_due,
+         );
+         let submit_calls = Arc::new(SubmitCalls::new(counters.clone()));
+         let live = instance.teardowns().live();
+@@ -2083,7 +2091,11 @@ fn quality_of_service(name: &str) {
+     unsafe extern "C" {
+         fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+     }
+-    let class = if matches!(name, "m2v-submit" | "m2v-complete" | "m2v-fence") { 0x21 } else { 0x19 };
++    let class = if matches!(name, "m2v-submit" | "m2v-complete" | "m2v-fence") {
++        0x21
++    } else {
++        0x19
++    };
+     // SAFETY: a call on this thread with a valid class; a refusal leaves the class as it was.
+     let _ = unsafe { pthread_set_qos_class_self_np(class, 0) };
+ }
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 0879917..073ee6a 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -138,8 +138,9 @@ impl Footprint {
+         idle_max_mib: Option<&str>,
+     ) -> Footprint {
+         let number = |value: Option<&str>| value.and_then(|value| value.trim().parse::<u64>().ok());
+-        let mib = number(block_mib)
+-            .map_or(DEFAULT_ALLOCATION_LEN >> 20, |mib| mib.clamp(*BLOCK_MIB.start(), *BLOCK_MIB.end()));
++        let mib = number(block_mib).map_or(DEFAULT_ALLOCATION_LEN >> 20, |mib| {
++            mib.clamp(*BLOCK_MIB.start(), *BLOCK_MIB.end())
++        });
+         let idle_age_nanos = match number(idle_ms) {
+             Some(ms) if ms > 0 => ms.clamp(*IDLE_MS.start(), *IDLE_MS.end()) * 1_000_000,
+             _ => IDLE_AGE_NANOS,
+@@ -150,7 +151,8 @@ impl Footprint {
+         };
+         Footprint {
+             block_len: mib << 20,
+-            free_reserve_nanos: number(free_reserve_ms).map_or(0, |ms| ms.saturating_mul(1_000_000)),
++            free_reserve_nanos: number(free_reserve_ms)
++                .map_or(0, |ms| ms.saturating_mul(1_000_000)),
+             idle_age_nanos,
+             idle_max_bytes,
+         }
+@@ -907,6 +909,11 @@ pub(crate) struct Pool {
+     /// between two powers of two ([`long_class`], [`DeviceOptions::long_steps`](crate::DeviceOptions::long_steps));
+     /// 0 keeps each long allocation at its take's length, as before.
+     long_steps: u64,
++    /// OneiOS (rt patch 0059): a take or a give-back wakes the block-maker thread only where it
++    /// leaves it something to do ([`stir`](Self::stir),
++    /// [`DeviceOptions::pool_wakes_where_due`](crate::DeviceOptions::pool_wakes_where_due));
++    /// false wakes it at each, as before.
++    quiet: bool,
+     /// For the device tests: each idle allocation the block-maker thread freed, as when it became
+     /// idle, when its free began and when it ended, in nanoseconds of
+     /// [`host_time`](crate::host_time).
+@@ -1049,6 +1056,14 @@ struct State {
+     unmapped: bool,
+     /// Per class, the idle allocations' bytes the class's gauge shows.
+     idle_bytes: [u64; 2],
++    /// OneiOS (rt patch 0059): while the block-maker thread waits, the host time its wait ends
++    /// (`u64::MAX` for a wait with no end); 0 while it runs. A take or a give-back wakes it only
++    /// for something due before then ([`Pool::stir`]).
++    sleep_until: u64,
++    /// OneiOS (rt patch 0059): something changed that the block-maker thread acts on, since it
++    /// last began a pass: set by every call that would wake it, read by it before it waits, so
++    /// a change made while it ran with the lock dropped is not slept through.
++    poke: bool,
+     /// The bytes of the consumer's blocks in the Private units, the pool's share of
+     /// [`Gauges::private_unit_used_bytes`](crate::Gauges::private_unit_used_bytes).
+     unit_take_bytes: u64,
+@@ -1162,6 +1177,7 @@ impl Pool {
+         granularity: u64,
+         alignment: u64,
+         long_steps: u64,
++        quiet: bool,
+     ) -> Pool {
+         Pool {
+             state: Mutex::new(State {
+@@ -1180,6 +1196,8 @@ impl Pool {
+                 mapped: HashSet::new(),
+                 unmapped: false,
+                 idle_bytes: [0, 0],
++                sleep_until: 0,
++                poke: false,
+                 unit_take_bytes: 0,
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 returned: HashSet::new(),
+@@ -1197,6 +1215,7 @@ impl Pool {
+             alignment,
+             footprint: Footprint::get(),
+             long_steps,
++            quiet,
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             frees: Mutex::new(Vec::new()),
+         }
+@@ -1260,9 +1279,47 @@ impl Pool {
+         let wait = self.noted();
+         state.held.push_back((object, wait));
+         self.counters.rise(Gauge::ReleasesWaiting);
++        self.counters.pool_event();
++        state.poke = true;
++        drop(state);
+         self.changed.notify_all();
+     }
+ 
++    /// OneiOS (rt patch 0059): whether a take or a give-back of `class` leaves the block-maker
++    /// thread something to do before its wait ends, noted for it ([`State::poke`]): the class
++    /// holds no wholly free unit where the pool keeps its reserve, an idle allocation is due to
++    /// be freed now (the idle age, the cap or a spilled one), or one is due before the thread's
++    /// wait ends. The thread was woken at every take and give-back before, most of them with
++    /// nothing for it: each a broadcast, a wake that met the pool's lock held, a pass over the
++    /// pool and a wait again (zm118, the Camera's preview: backboardd 600 `psynch_cvbroad`,
++    /// 1700 `psynch_cvwait` and 540 `psynch_mutexwait` traps a second). The caller notifies
++    /// after it drops the lock.
++    fn stir(&self, state: &mut State, class: MemoryClass) -> bool {
++        self.counters.pool_event();
++        if !self.quiet {
++            state.poke = true;
++            return true;
++        }
++        let index = class.index();
++        let reserve = self.footprint.keeps_reserve() && !state.failed[index] && !state.whole(class);
++        // Running, it has read the pool or will: any rule left to keep is one it may have read
++        // before this change.
++        let until = match state.sleep_until {
++            0 => u64::MAX,
++            until => until,
++        };
++        let due = match self.rule(state, class, crate::host_time()) {
++            // One not yet empty is freed at its last give-back, not now.
++            Rule::Free(memory) => (state.allocations[index].iter())
++                .any(|allocation| allocation.memory == memory && allocation.live == 0),
++            Rule::KeepUntil(at) => at < until,
++            Rule::Keep => false,
++        };
++        let wake = reserve || due;
++        state.poke |= wake;
++        wake
++    }
++
+     /// The completion thread ran a round of retirements: it wakes the block-maker thread where a
+     /// free waits for work to complete.
+     pub(crate) fn retired(&self) {
+@@ -1415,16 +1472,24 @@ impl Pool {
+             }
+             self.counters.carved();
+             self.settle(&mut state, class);
+-            // The block-maker thread runs the idle rule on this take, and makes an allocation
+-            // where it took the class's last wholly free unit.
+-            self.changed.notify_all();
++            // The block-maker thread makes an allocation where this took the class's last wholly
++            // free unit, and runs the idle rule where one is due before its wait ends (rt 0059).
++            let wake = self.stir(&mut state, class);
++            drop(state);
++            if wake {
++                self.changed.notify_all();
++            }
+             return Ok(took(carve.block(id, class, len), false));
+         }
+         drop(state);
+         let memory = self.own(core, class, len, align, id, site)?;
+         let mut state = self.lock();
+         self.settle(&mut state, class);
+-        self.changed.notify_all();
++        let wake = self.stir(&mut state, class);
++        drop(state);
++        if wake {
++            self.changed.notify_all();
++        }
+         Ok(took(memory, true))
+     }
+ 
+@@ -1633,7 +1698,13 @@ impl Pool {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         state.returned.insert(memory.id);
+         self.settle(&mut state, class);
+-        self.changed.notify_all();
++        // The block-maker thread frees an allocation this made idle once it is due: woken where
++        // that is before its wait ends (rt 0059).
++        let wake = self.stir(&mut state, class);
++        drop(state);
++        if wake {
++            self.changed.notify_all();
++        }
+     }
+ 
+     /// Takes back an imported or exported block, for the block-maker thread to free, and then to
+@@ -1643,6 +1714,7 @@ impl Pool {
+         let mut state = self.lock();
+         let wait = self.noted();
+         state.owned.push_back(((memory, release), wait));
++        state.poke = true;
+         drop(state);
+         self.changed.notify_all();
+     }
+@@ -1655,14 +1727,17 @@ impl Pool {
+     /// Nothing uses the memory or the buffer, and nothing will: no GPU work that used them is
+     /// pending, and what was bound to the memory but the buffer is destroyed.
+     pub(crate) unsafe fn give_back_loose(&self, loose: Loose) {
+-        self.lock().loose.push_back(loose);
++        let mut state = self.lock();
++        state.loose.push_back(loose);
++        state.poke = true;
++        drop(state);
+         self.changed.notify_all();
+     }
+ 
+     /// Wakes the block-maker thread to weigh what another part of the device made idle: a
+     /// preprocess region ([`crate::indirect`]).
+     pub(crate) fn nudge(&self) {
+-        drop(self.lock());
++        self.lock().poke = true;
+         self.changed.notify_all();
+     }
+ 
+@@ -1675,7 +1750,10 @@ impl Pool {
+ 
+     /// Stops the block-maker thread once it finishes what it is doing.
+     pub(crate) fn stop(&self) {
+-        self.lock().stop = true;
++        let mut state = self.lock();
++        state.stop = true;
++        state.poke = true;
++        drop(state);
+         self.changed.notify_all();
+     }
+ 
+@@ -1687,6 +1765,7 @@ impl Pool {
+             return false;
+         }
+         state.asked[internal.index()] = true;
++        state.poke = true;
+         self.changed.notify_all();
+         true
+     }
+@@ -2012,10 +2091,16 @@ pub(crate) fn run(core: Arc<Core>) {
+     }
+     let pool = &core.pool;
+     let mut state = pool.lock();
++    // How long it sleeps at most while a free holds: doubled at each such sleep, so a wait that
++    // is never over costs a wake every few seconds, not twenty a second (rt 0059).
++    let mut recheck = HELD_RECHECK;
+     loop {
+         // A free whose wait is not over holds; a retirement round since this read wakes it.
+         let round = pool.rounds.load(Ordering::SeqCst);
+         let mut held = false;
++        // What changes from here on is read by this pass, or noted again for the next (rt 0059).
++        state.poke = false;
++        pool.counters.maker_pass();
+         if state.stop {
+             let ring = state.asked[Internal::RingBlock.index()];
+             state.asked = [false; INTERNALS];
+@@ -2168,17 +2253,43 @@ pub(crate) fn run(core: Arc<Core>) {
+             state.freed_at[class.index()] = crate::host_time();
+             continue;
+         }
+-        if held && pool.rounds.load(Ordering::SeqCst) != round {
++        // Stored before the rounds are read again: a round that ends from here on reads it and
++        // wakes this thread, and one that ended before is seen here. (Read first and stored
++        // after, a round between the two woke nobody; the wake at each take and give-back hid
++        // it, rt 0059.)
++        pool.awaiting.store(held, Ordering::SeqCst);
++        if (held && pool.rounds.load(Ordering::SeqCst) != round) || state.poke {
+             continue;
+         }
+-        pool.awaiting.store(held, Ordering::SeqCst);
++        // A free that holds is looked at again after this long at most, whatever wakes or does
++        // not: a wait over with no round after it (a command buffer ended before its submission)
++        // had the next take's wake before rt 0059.
++        if held && pool.quiet {
++            wake = Some(wake.map_or(recheck, |wake| wake.min(recheck)));
++            recheck = (recheck * 2).min(HELD_RECHECK_MAX);
++        } else {
++            recheck = HELD_RECHECK;
++        }
++        state.sleep_until = match wake {
++            Some(timeout) => {
++                let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
++                crate::host_time().saturating_add(nanos).max(1)
++            }
++            None => u64::MAX,
++        };
+         state = match wake {
+             Some(timeout) => pool.wait_for(state, timeout),
+             None => pool.wait(state),
+         };
++        state.sleep_until = 0;
+     }
+ }
+ 
++/// OneiOS (rt patch 0059): the longest the block-maker thread first sleeps while a release or a
++/// free waits for work in flight ([`run`]), and the longest after it doubled.
++const HELD_RECHECK: Duration = Duration::from_millis(50);
++const HELD_RECHECK_MAX: Duration = Duration::from_millis(3200);
++
+ /// The oldest entry of a queue of memory given back, taken out where its [`Wait`] is over; where
+ /// it is not, it stays first, and `held` is set. The pool's lock is dropped for the check. The
+ /// waits are noted in order, and a later one waits for no less, so no entry behind one that holds
+diff --git a/crates/metal2vulkan-runtime/src/tests/memory.rs b/crates/metal2vulkan-runtime/src/tests/memory.rs
+index 9766e87..8d51aa3 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memory.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memory.rs
+@@ -1244,6 +1244,79 @@ mod on_device {
+         }
+     }
+ 
++    /// OneiOS (rt patch 0059): with `DeviceOptions::pool_wakes_where_due`, a take or a give-back
++    /// that leaves the block-maker thread nothing to do does not wake it. With one block held in
++    /// a unit, 400 more blocks are taken from the unit and given back, one after another: 800
++    /// pool events, and the thread, asleep with the class's reserve whole and no idle allocation
++    /// due, makes no more than a few passes. Without the option it is woken at each, as before
++    /// (its passes printed: several wakes may fall into one).
++    #[test]
++    fn every_device_leaves_the_block_maker_asleep_at_takes_with_nothing_for_it() {
++        const LEN: u64 = 64 << 10;
++        let instance = crate::tests::validation::instance(&[]);
++        let devices = devices_of_the_cfgs_kind(&instance);
++        assert!(!devices.is_empty(), "no device of this cfg's kind");
++        for ((name, physical), quiet) in
++            (devices.iter()).flat_map(|device| [(device, true), (device, false)])
++        {
++            let hook = Arc::new(Hook::default());
++            let options = DeviceOptions {
++                block_mappings: Some(Arc::clone(&hook) as Arc<dyn BlockMappings>),
++                pool_wakes_where_due: quiet,
++                ..DeviceOptions::default()
++            };
++            let device =
++                Device::new(physical, options).unwrap_or_else(|error| panic!("{name}: {error}"));
++            device.core().pool.await_internals();
++            let counters = device.counters();
++            let held = (device.take_block(MemoryClass::Shared, LEN))
++                .unwrap_or_else(|error| panic!("{name}: the held block: {error}"));
++            // The thread's first work (the internals, the class's reserve) is over once its
++            // passes stand still.
++            let deadline = std::time::Instant::now() + crate::tests::command::on_device::PATIENCE;
++            let mut passes = counters.metrics().maker_passes;
++            loop {
++                std::thread::sleep(std::time::Duration::from_millis(400));
++                let now = counters.metrics().maker_passes;
++                if now == passes {
++                    break;
++                }
++                passes = now;
++                assert!(
++                    std::time::Instant::now() < deadline,
++                    "{name}: the block-maker thread never came to rest"
++                );
++            }
++            let before = counters.metrics();
++            for round in 0..400 {
++                let block = (device.take_block(MemoryClass::Shared, LEN))
++                    .unwrap_or_else(|error| panic!("{name}: round {round}: {error}"));
++                device.release_block(block).expect("a release");
++            }
++            let after = counters.metrics();
++            let events = after.pool_events - before.pool_events;
++            let passes = after.maker_passes - before.maker_passes;
++            println!(
++                "{name}: where due {quiet}: {events} pool events, {passes} block-maker passes"
++            );
++            assert!(
++                events >= 800,
++                "{name}: {events} pool events of 400 takes and give-backs"
++            );
++            assert!(
++                !quiet || passes <= 8,
++                "{name}: the block-maker thread made {passes} passes for {events} events with nothing for it"
++            );
++            assert_eq!(
++                after.consumer_allocations, before.consumer_allocations,
++                "{name}: every take had a free range"
++            );
++            device.release_block(held).expect("a release");
++            drop(device);
++            assert_each_unmapped_once(name, &hook);
++        }
++    }
++
+     /// rt 0052: with the long classes on (`DeviceOptions::long_steps` 8), a long allocation given
+     /// back serves the next take of another length of its class: Shared takes of 17.5 MiB and then
+     /// 18 MiB (both 18 MiB, the class an eighth of 16 MiB above 16 MiB; the unit is 16 MiB) make

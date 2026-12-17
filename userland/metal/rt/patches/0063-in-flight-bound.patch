@@ -1,0 +1,486 @@
+# A bound on the device's submissions in flight, its places to the queues served least (OneiOS,
+# docs/gpu.md "The bound on the submissions in flight").
+# Each Metal queue keeps up to three submissions of its own not seen complete (`room`), whatever
+# the device's other queues hold, and all of them run in order on the device's one `VkQueue`.
+# zm157, the Camera at a photograph, with 0062 on: cameracaptured holds 12 Metal queues, one of
+# them lowered; in a 10 s 41 of 366 submissions went with four or more already in flight
+# ("GD 0:297 1:17 2:8 3:3 4:41 ah 4905 q 12/1 y 19/3 g 9/28"), and the preview's command buffers
+# waited behind all of them ("xnu:cameracaptured 31 (max 473 ms, behind its own queue's earlier
+# work at most 468 ms)", screen gaps 205-477 ms). The work is many short jobs of many queues,
+# not one long job, and none of those queues is one iOS lowered.
+#
+# With `DeviceOptions::in_flight_bound` (None, the default: as before) at most that many
+# submissions of the device's queues together are not yet seen complete. A queue goes only where
+# the bound leaves it a place (`Fifo::capped`, `capped`, `WorkState::yield_marks`); the places
+# go to the queues with work ready whose share of the `VkQueue` begins first, counted in the
+# expected GPU runs of what each sent (`QueueInner::served`, `WorkState::served`: start-time
+# fair queuing), the one committed first among equals. A queue that sends little, as a
+# preview's, so goes at the next completion, ahead of what the busy queues committed before it,
+# and waits behind the bound's submissions at most. A host wait and the teardown send a held
+# group at once, as before; work the bound holds with nothing in flight goes
+# (`WorkState::stalled`). `Metrics::held_to_bound`, `bound_lifted`.
+#
+# Tests (tests/command.rs): `the_bound_gives_its_places_to_the_queues_served_least` (no device),
+# `every_device_keeps_its_queues_to_the_bound_and_serves_the_one_served_least` (a device).
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index b16cb80..0d1f1f0 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -865,6 +865,8 @@ struct Atomics {
+     grouped_members: AtomicU64,
+     yield_submissions: AtomicU64,
+     held_to_yield: AtomicU64,
++    held_to_bound: AtomicU64,
++    bound_lifted: AtomicU64,
+     maker_wait_max_nanos: AtomicU64,
+     maker_memory_calls: AtomicU64,
+     maker_yields: AtomicU64,
+@@ -1654,6 +1656,18 @@ impl Counters {
+         self.atomics.held_to_yield.fetch_add(1, Relaxed);
+     }
+ 
++    /// OneiOS (rt patch 0063): a command buffer is scheduled while held by the device's bound
++    /// ([`Metrics::held_to_bound`]).
++    pub(crate) fn held_to_bound(&self) {
++        self.atomics.held_to_bound.fetch_add(1, Relaxed);
++    }
++
++    /// OneiOS (rt patch 0063): the bound was lifted for work it held with nothing in flight
++    /// ([`Metrics::bound_lifted`]).
++    pub(crate) fn bound_lifted(&self) {
++        self.atomics.bound_lifted.fetch_add(1, Relaxed);
++    }
++
+     /// A pass of the block-maker thread over the pool ([`Metrics::maker_passes`]).
+     pub(crate) fn maker_pass(&self) {
+         self.atomics.maker_passes.fetch_add(1, Relaxed);
+@@ -2231,6 +2245,8 @@ impl Counters {
+             grouped_members: a.grouped_members.load(Relaxed),
+             yield_submissions: a.yield_submissions.load(Relaxed),
+             held_to_yield: a.held_to_yield.load(Relaxed),
++            held_to_bound: a.held_to_bound.load(Relaxed),
++            bound_lifted: a.bound_lifted.load(Relaxed),
+             maker_wait_max_nanos: a.maker_wait_max_nanos.load(Relaxed),
+             maker_memory_calls: a.maker_memory_calls.load(Relaxed),
+             maker_yields: a.maker_yields.load(Relaxed),
+@@ -3020,6 +3036,14 @@ pub struct Metrics {
+     /// OneiOS (rt patch 0062): of [`held_for_room`](Self::held_for_room), the command buffers of
+     /// queues that yielded.
+     pub held_to_yield: u64,
++    /// OneiOS (rt patch 0063): of [`held_for_room`](Self::held_for_room), the command buffers
++    /// held while the device's bound on its submissions in flight
++    /// ([`DeviceOptions::in_flight_bound`](crate::DeviceOptions::in_flight_bound)) left their
++    /// queue no place.
++    pub held_to_bound: u64,
++    /// OneiOS (rt patch 0063): the times that bound was lifted for work it held with nothing
++    /// of the device in flight (the places had gone to queues that sent nothing).
++    pub bound_lifted: u64,
+     /// The longest of those waits, in nanoseconds of [`host_time`](crate::host_time); a maximum
+     /// since the device was made, so the difference of two reads does not apply to it.
+     pub maker_wait_max_nanos: u64,
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index ef6ce2c..3495e29 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -425,6 +425,8 @@ pub(crate) struct Core {
+     pub(crate) fence_waiter: bool,
+     /// [`DeviceOptions::queue_yield_run`] (rt patch 0062).
+     pub(crate) queue_yield_run: Option<u64>,
++    /// [`DeviceOptions::in_flight_bound`] (rt patch 0063).
++    pub(crate) in_flight_bound: Option<u32>,
+     /// [`DeviceOptions::observer_threads_cap`] (rt patch 0055).
+     pub(crate) observer_threads_cap: u32,
+     /// [`DeviceOptions::host_imports_in_place`] (rt patch 0057).
+@@ -661,6 +663,17 @@ pub struct DeviceOptions {
+     /// to 306 ms behind cameracaptured's photograph work at each photograph). None, the default:
+     /// every queue as before the patch.
+     pub queue_yield_run: Option<u64>,
++    /// OneiOS (rt patch 0063): at most this many submissions of the device's queues, all of them
++    /// together, are not yet seen complete at once (at least 1), and where several queues hold
++    /// work for a place that frees, the queue goes first whose share of the device's `VkQueue`
++    /// ended first, by the expected GPU runs of what each sent, not the one that committed
++    /// first. A queue that sends little (a preview's) then waits behind this many submissions
++    /// at most, where it waited behind every command buffer the busy queues committed before it:
++    /// each queue kept up to three of its own in flight, whatever the others held (OneiOS zm157:
++    /// cameracaptured's 12 queues, 41 submissions in a 10 s sent with four or more in flight,
++    /// the preview 468 ms behind them). A host wait and the teardown still send a held group at
++    /// once. None, the default: every queue by its own room alone, as before the patch.
++    pub in_flight_bound: Option<u32>,
+     /// For the device tests: what the block-maker thread does with the internals asked of it,
+     /// from its first work on.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1145,6 +1158,7 @@ impl Device {
+             surface_copies_kept: options.surface_copies_kept,
+             fence_waiter: options.fence_waiter,
+             queue_yield_run: options.queue_yield_run,
++            in_flight_bound: options.in_flight_bound.map(|bound| bound.max(1)),
+             observer_threads_cap: options.observer_threads_cap,
+             host_imports_in_place: options.host_imports_in_place,
+             host_render_targets_in_place: options.host_render_targets_in_place,
+diff --git a/crates/metal2vulkan-runtime/src/queue.rs b/crates/metal2vulkan-runtime/src/queue.rs
+index d13e937..359a4ad 100644
+--- a/crates/metal2vulkan-runtime/src/queue.rs
++++ b/crates/metal2vulkan-runtime/src/queue.rs
+@@ -43,6 +43,13 @@ pub(crate) struct QueueInner {
+     /// OneiOS (rt patch 0062): [`DeviceOptions::queue_yield_run`](crate::DeviceOptions::queue_yield_run)
+     /// of its device.
+     yield_run: Option<u64>,
++    /// OneiOS (rt patch 0063): [`DeviceOptions::in_flight_bound`](crate::DeviceOptions::in_flight_bound)
++    /// of its device.
++    pub(crate) in_flight_bound: Option<u32>,
++    /// OneiOS (rt patch 0063): where its last submission's share of the device's `VkQueue` ends,
++    /// in the nanoseconds of expected GPU run the device's bound counts
++    /// (`WorkState::served`): the queue whose share ended first goes first.
++    pub(crate) served: AtomicU64,
+     pub(crate) counters: Counters,
+     /// The device, without keeping it: a command buffer handle that outlives the device's
+     /// handles holds its queue, and neither keeps the device from its teardown.
+@@ -85,6 +92,8 @@ impl Device {
+                 retired: AtomicU64::new(0),
+                 lowered: AtomicBool::new(false),
+                 yield_run: core.queue_yield_run,
++                in_flight_bound: core.in_flight_bound,
++                served: AtomicU64::new(0),
+                 counters: core.counters.clone(),
+                 core: Arc::downgrade(core),
+             }),
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 21b49c6..6d05355 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -168,6 +168,28 @@ pub(crate) fn blocked_by(fronts: &[u64], index: usize) -> u64 {
+         .unwrap_or(0)
+ }
+ 
++/// OneiOS (rt patch 0063): which of the device's queues its bound leaves no place now
++/// (`DeviceOptions::in_flight_bound`), `depth` of their submissions being not yet seen complete.
++/// `ready` has, for each queue with work that would go by its own room, where its share of the
++/// `VkQueue` begins (the later of its last submission's end and the last submission's start,
++/// in expected GPU run) and its first command buffer's place in the commit order; None for a
++/// queue with none. The `bound - depth` places go to the queues whose share begins first, the
++/// one committed first among equals; a queue with nothing ready has a place only if one is left
++/// over, so what it commits next goes within the bound.
++pub(crate) fn capped(ready: &[Option<(u64, u64)>], depth: usize, bound: usize) -> Vec<bool> {
++    let places = bound.saturating_sub(depth);
++    let mut order: Vec<(u64, u64, usize)> = (ready.iter().enumerate())
++        .filter_map(|(index, ready)| ready.map(|(share, first)| (share, first, index)))
++        .collect();
++    order.sort_unstable();
++    let left = places.saturating_sub(order.len()) == 0;
++    let mut capped: Vec<bool> = ready.iter().map(|_| left).collect();
++    for (at, &(_, _, index)) in order.iter().enumerate() {
++        capped[index] = at >= places;
++    }
++    capped
++}
++
+ /// The calls the uploads not yet submitted record at most: a call past them waits for them to
+ /// complete.
+ pub(crate) const UPLOAD_ENTRIES: usize = 4096;
+@@ -246,6 +268,10 @@ pub(crate) struct WorkState {
+     next_place: u64,
+     /// The progress value of the last submission.
+     progress: u64,
++    /// OneiOS (rt patch 0063): where the last submission's share of the device's `VkQueue`
++    /// began, in the nanoseconds of expected GPU run its queues' shares are counted in
++    /// (`QueueInner::served`, [`capped`]).
++    served: u64,
+     /// The command buffers whose last segment a submission not seen complete when the submit
+     /// thread last looked carried, in the order submitted: each one's place in the commit order
+     /// and that submission's progress value ([`Work::settled`]). At most the command buffers
+@@ -311,6 +337,10 @@ struct Fifo {
+     /// its next waits for ([`Fifo::room`]); 0 with none, and for a queue that does not yield.
+     /// As [`WorkState::yield_marks`] last left it: at a pass's start and after each submission.
+     blocked: u64,
++    /// OneiOS (rt patch 0063): the device's bound on its submissions in flight
++    /// (`DeviceOptions::in_flight_bound`) leaves it no place now ([`capped`]). As
++    /// [`WorkState::yield_marks`] last left it; false without the bound.
++    capped: bool,
+     /// A host wait is to come for the command buffer at this place: a group from it or before
+     /// goes at once.
+     send_through: u64,
+@@ -684,6 +714,7 @@ impl Work {
+                 next_seq: 0,
+                 next_place: 0,
+                 progress: 0,
++                served: 0,
+                 carried: VecDeque::new(),
+                 uploaded: 0,
+                 upload: None,
+@@ -1696,6 +1727,7 @@ impl WorkState {
+                     group: None,
+                     in_flight: VecDeque::new(),
+                     blocked: 0,
++                    capped: false,
+                     send_through: 0,
+                     behind: 0,
+                     held_since: None,
+@@ -1868,6 +1900,9 @@ impl WorkState {
+         if fifo.queue.yields() {
+             counters.held_to_yield();
+         }
++        if fifo.capped {
++            counters.held_to_bound();
++        }
+     }
+ 
+     /// The FIFO, other than the one at `index`, holding a command buffer that updates a fence the
+@@ -1907,18 +1942,56 @@ impl WorkState {
+                 false => 0,
+             })
+             .collect();
+-        if fronts.iter().all(|&front| front == 0) {
+-            for fifo in &mut self.fifos {
+-                fifo.blocked = 0;
+-            }
+-            return;
+-        }
+         for (index, fifo) in self.fifos.iter_mut().enumerate() {
+             fifo.blocked = match fifo.queue.yields() {
+                 true => blocked_by(&fronts, index),
+                 false => 0,
+             };
+         }
++        // OneiOS (rt patch 0063): the places the device's bound leaves, to the queues with work
++        // ready whose share of the `VkQueue` ended first.
++        let Some(bound) = (self.fifos.first()).and_then(|fifo| fifo.queue.in_flight_bound) else {
++            return;
++        };
++        let depth: usize = self.fifos.iter().map(|fifo| fifo.in_flight.len()).sum();
++        let served = self.served;
++        let ready: Vec<Option<(u64, u64)>> = (self.fifos.iter())
++            .map(|fifo| {
++                let run = match &fifo.group {
++                    Some(group) => group.run,
++                    None => fifo.queue.expected_run().unwrap_or(u64::MAX),
++                };
++                let first = match &fifo.group {
++                    Some(_) => fifo.first_committed(),
++                    None => fifo.head()?.seq,
++                };
++                let share = fifo.queue.served.load(Ordering::Relaxed).max(served);
++                fifo.own_room(run).then_some((share, first))
++            })
++            .collect();
++        for (fifo, capped) in (self.fifos.iter_mut()).zip(capped(&ready, depth, bound as usize)) {
++            fifo.capped = capped;
++        }
++    }
++
++    /// OneiOS (rt patch 0063): nothing of the device is in flight, and a queue holds work the
++    /// bound left no place: the places went to queues that then sent nothing. No completion
++    /// comes to send it, so it goes now ([`uncap`](Self::uncap)).
++    fn stalled(&self) -> bool {
++        self.fifos.iter().all(|fifo| fifo.in_flight.is_empty())
++            && (self.fifos.iter()).any(|fifo| {
++                fifo.capped
++                    && (fifo.group.is_some()
++                        || (fifo.entries.front()).is_some_and(|entry| entry.held.is_some()))
++            })
++    }
++
++    /// OneiOS (rt patch 0063): every queue has a place ([`stalled`](Self::stalled)).
++    fn uncap(&mut self, counters: &Counters) {
++        for fifo in &mut self.fifos {
++            fifo.capped = false;
++        }
++        counters.bound_lifted();
+     }
+ 
+     /// OneiOS (rt patch 0062): the device's submissions not yet seen complete, every queue's,
+@@ -2195,6 +2268,18 @@ impl WorkState {
+         let fifo = &mut self.fifos[index];
+         let mut batch = fifo.group.take()?;
+         core.counters.submitted_behind(depth, ahead, batch.count as u64, fifo.queue.yields());
++        // OneiOS (rt patch 0063): the queue's share of the `VkQueue` begins where the last
++        // submission's began, or where its own last one ended, and ends its expected run later
++        // (a run not known counts 4 ms, one known at least 1 ms).
++        if fifo.queue.in_flight_bound.is_some() {
++            let cost = match batch.run {
++                0 | u64::MAX => 4_000_000,
++                run => run.max(1_000_000),
++            };
++            let began = fifo.queue.served.load(Ordering::Relaxed).max(self.served);
++            self.served = began;
++            (fifo.queue.served).store(began.saturating_add(cost), Ordering::Relaxed);
++        }
+         // The bound again, with the expected run as it now stands: a completion since a join may
+         // have raised it.
+         batch.apart = apart(batch.starts.len() as u64, fifo.queue.expected_run());
+@@ -2352,7 +2437,15 @@ impl Fifo {
+     /// queue's ([`Fifo::blocked`]), not yet seen complete, so the device's one `VkQueue` holds
+     /// one submission of the yielding queues at a time and a command buffer another queue
+     /// commits meanwhile waits behind that one at most.
++    ///
++    /// OneiOS (rt patch 0063): and only where the device's bound leaves it a place
++    /// ([`Fifo::capped`]).
+     fn room(&self, run: u64) -> bool {
++        !self.capped && self.own_room(run)
++    }
++
++    /// Its room by its own submissions and the yielding queues', the device's bound apart.
++    fn own_room(&self, run: u64) -> bool {
+         match self.queue.yields() {
+             true => self.in_flight.is_empty() && self.blocked == 0,
+             false => room(&self.in_flight, run),
+@@ -2599,6 +2692,11 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+             Step::Idle => match state.unheld() {
+                 Some(index) => index,
+                 None => {
++                    // OneiOS (rt patch 0063): work the bound holds with nothing in flight goes.
++                    if state.stalled() {
++                        state.uncap(&core.counters);
++                        continue;
++                    }
+                     state.mark_holds(now);
+                     // Each group open now waits for its queue's submissions in flight (`unheld`).
+                     for group in (state.fifos.iter_mut()).filter_map(|fifo| fifo.group.as_mut()) {
+@@ -2660,13 +2758,22 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+     // What a queue holds goes once its first submission in flight completes, so completions
+     // short of that one, as a group's members before its last, wake nothing. One during the pass
+     // saw the mark of 0 and wakes the thread again.
++    let oldest = (state.fifos.iter())
++        .filter_map(|fifo| fifo.in_flight.front().map(|&(value, _)| value))
++        .min()
++        .unwrap_or(0);
+     let wake_at = (state.fifos.iter())
+         .filter(|fifo| fifo.group.is_some() || holds(fifo))
+         .map(|fifo| {
+             // OneiOS (rt patch 0062): a yielding queue held behind another's submission goes
+             // once that one completes.
+             let own = (fifo.in_flight.front()).map_or(0, |&(value, _)| value);
+-            match (own, fifo.blocked) {
++            // OneiOS (rt patch 0063): one the bound holds goes at the device's next completion.
++            let other = match fifo.capped {
++                true => oldest,
++                false => fifo.blocked,
++            };
++            match (own, other) {
+                 (0, other) => other,
+                 (own, 0) => own,
+                 (own, other) => own.min(other),
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index 0f0a9cb..221fb60 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -17,7 +17,7 @@ use crate::command::Pushed;
+ use crate::complete::Round;
+ use crate::counters::{stage_bucket, STAGE_BUCKETS};
+ use crate::queue::{next_run, yields};
+-use crate::submit::{apart, blocked_by, joins, GROUP_RUN, UNSEEN_JOINS};
++use crate::submit::{apart, blocked_by, capped, joins, GROUP_RUN, UNSEEN_JOINS};
+ use crate::times::{Spans, SPANS_KEPT};
+ 
+ /// OneiOS (rt patch 0062). A queue yields only on a device with a bound
+@@ -45,6 +45,26 @@ fn a_queue_yields_where_lowered_or_long_and_waits_for_the_other_yielding_queues(
+     assert_eq!(blocked_by(&[], 0), 0);
+ }
+ 
++/// OneiOS (rt patch 0063). The device's bound leaves `bound - depth` places, to the queues with
++/// work ready whose share of the `VkQueue` begins first, the one committed first among equals:
++/// a queue that sent little goes before one that committed earlier and sent much. A queue with
++/// nothing ready has a place only where one is left over.
++#[test]
++fn the_bound_gives_its_places_to_the_queues_served_least() {
++    let ms = 1_000_000;
++    assert_eq!(capped(&[], 0, 2), Vec::<bool>::new());
++    assert_eq!(capped(&[None, None], 0, 2), [false, false], "places left");
++    assert_eq!(capped(&[None, None], 2, 2), [true, true], "none left");
++    assert_eq!(capped(&[None, None], 5, 2), [true, true], "past the bound");
++    // Three ready and one place: the busy queue committed first (place 1), the quiet one last.
++    let ready = [Some((40 * ms, 1)), Some((10 * ms, 9)), None, Some((10 * ms, 12))];
++    assert_eq!(capped(&ready, 1, 2), [true, false, true, true], "served least");
++    assert_eq!(capped(&ready, 0, 2), [true, false, true, false], "then first");
++    assert_eq!(capped(&ready, 0, 4), [false, false, false, false], "one over");
++    assert_eq!(capped(&ready, 0, 3), [false, false, true, false], "none over");
++    assert_eq!(capped(&ready, 2, 2), [true, true, true, true]);
++}
++
+ /// A span from a scheduling to a GPU start lies under the GPU spans kept as their union clipped
+ /// to it: overlapping spans count once, one outside it not at all, one of no length is not kept,
+ /// and past `SPANS_KEPT` the oldest are no longer kept.
+@@ -2535,6 +2555,84 @@ pub(crate) mod on_device {
+         });
+     }
+ 
++    /// OneiOS (rt patch 0063). With `DeviceOptions::in_flight_bound` of 2 the device's queues
++    /// keep two submissions in flight between them: with a completed handler parked (no
++    /// completion is seen), A1 and A2 of queue A go, A3 and A4 are held, and so is B1 of queue
++    /// B, committed after them, which alone would have gone at once. Once the round ends each
++    /// goes as a place frees (which of two that go in one pass goes first stays the commit
++    /// order, `WorkState::goes_before`; a single place is the queue's served least, `capped`).
++    /// Every one completes with its writes.
++    #[test]
++    fn every_device_keeps_its_queues_to_the_bound_and_serves_the_one_served_least() {
++        let options = || DeviceOptions {
++            in_flight_bound: Some(2),
++            ..DeviceOptions::default()
++        };
++        each_device_with("command_bound", options, |name, _, device| {
++            let mut arena = Arena::new(&device);
++            let (buffer, b_buffer) = (arena.buffer(), arena.buffer());
++            let (a, b, parked_queue, other) =
++                (queue(&device), queue(&device), queue(&device), queue(&device));
++            let park = Arc::new(std::sync::Barrier::new(2));
++            let round = parked_queue.command_buffer().expect("a command buffer");
++            (round.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
++            let parked = Arc::clone(&park);
++            (round.add_completed_handler(move |_| {
++                parked.wait();
++                parked.wait();
++            }))
++            .expect("a handler");
++            round.commit().expect("a commit");
++            park.wait();
++            let mut release = Release::of(&park);
++            let before = device.counters().metrics();
++            let work = &device.core().work;
++            let mut held: Vec<CommandBuffer> =
++                (1..=2).map(|word| queue_fill(&a, &buffer, word)).collect();
++            within(name, || work.in_flight(held[0].queue()).0 == 2);
++            held.extend((3..=4).map(|word| queue_fill(&a, &buffer, word)));
++            let behind = queue_fill(&b, &b_buffer, 9);
++            let looked = other.command_buffer().expect("a command buffer");
++            looked.commit().expect("a commit");
++            within(name, || looked.status() != CommandBufferStatus::Committed);
++            let now = device.counters().metrics();
++            assert_eq!(
++                (
++                    work.in_flight(held[0].queue()),
++                    work.in_flight(behind.queue()),
++                    now.submissions - before.submissions,
++                ),
++                ((2, true), (0, true), 2),
++                "{name}: A3, A4 and B1 held while the round runs"
++            );
++            assert!(
++                now.held_to_bound > before.held_to_bound,
++                "{name}: held by the bound"
++            );
++            release.now();
++            for command_buffer in held.iter().chain([&behind, &round]) {
++                finished(name, command_buffer);
++            }
++            assert_eq!((word(&buffer), word(&b_buffer)), (4, 9), "{name}");
++            let after = device.counters().metrics();
++            assert_eq!(after.bound_lifted, before.bound_lifted, "{name}: no stall");
++            drop((
++                behind,
++                looked,
++                held,
++                round,
++                buffer,
++                b_buffer,
++                arena,
++                a,
++                b,
++                parked_queue,
++                other,
++                device,
++            ));
++        });
++    }
++
+     /// So does one whose signal is in a later segment: each of A1 to A5 waits after its work for
+     /// a value another event already holds, which ends its first segment (`encodeWaitForEvent`
+     /// splits a segment with commands), then signals; A3 to A5 wait for room whole.

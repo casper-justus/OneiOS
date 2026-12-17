@@ -54,7 +54,7 @@ jobs:
             ${{ github.workspace }}/wd/mesa
             ${{ github.workspace }}/wd/clc-build
             ${{ github.workspace }}/wd/build-ios
-          key: mesa-tree-v4-${{ runner.os }}-${{ hashFiles('userland/metal-amd/patches/mesa/*.patch', 'userland/metal-amd/air/*.c', 'userland/metal-amd/air/*.h', 'userland/metal-amd/air/meson.build', '.github/workflows/metal-amd.yml', 'userland/metal-amd/air/build.sh') }}
+          key: mesa-tree-v5-${{ runner.os }}-${{ hashFiles('userland/metal-amd/patches/mesa/*.patch', 'userland/metal-amd/air/*.c', 'userland/metal-amd/air/*.h', 'userland/metal-amd/air/meson.build', '.github/workflows/metal-amd.yml', 'userland/metal-amd/air/build.sh') }}
       - name: Host tools
         run: |
           sudo apt-get update -qq
@@ -138,11 +138,11 @@ jobs:
             done
             mkdir -p wd/mesa/src/compiler/air
             cp userland/metal-amd/air/*.c userland/metal-amd/air/*.h userland/metal-amd/air/meson.build wd/mesa/src/compiler/air/
-            # 5010's Mesa-side hunks: its AIR sources are the canonical copy above, but meson.options,
-            # the air-metal target's meson.build and the oneios-panfrost screen target are not
-            awk '/^diff --git /{keep = $3 !~ /^a\/src\/compiler\/air\//} keep' \
-              userland/metal-amd/patches/mesa/5010-air-panfrost-screen.patch > wd/5010.patch
-            git -C wd/mesa apply "$PWD/wd/5010.patch"
+            # 5010's AIR sources are the canonical copy above. Its Mesa-side Panfrost target
+            # duplicates 0009, so apply only its meson.options hunk; 0009 owns the target.
+            awk '/^diff --git a\/meson.options/,/^diff --git a\/src\/compiler\/air\/air_to_nir.c/' \
+              userland/metal-amd/patches/mesa/5010-air-panfrost-screen.patch | sed '$d' > wd/options.patch
+            git -C wd/mesa apply "$PWD/wd/options.patch"
             grep -c "panfrost" wd/mesa/meson.options
           fi
       - name: libdrm headers (the Mesa wrap's pin)

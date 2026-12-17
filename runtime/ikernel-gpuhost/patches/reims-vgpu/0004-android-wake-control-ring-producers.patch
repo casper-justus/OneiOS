@@ -1,0 +1,36 @@
+From: OneiOS maintainers <oneios@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Android: wake native host producers directly when control-ring space opens
+
+The Android in-process host uses producer_waiting >= 2 for a futex wait on the low
+word of consumer. Wake directly after advancing the count, so an unrelated
+present completion or a full completion ring cannot delay the wake. Other
+producers keep the standard wire value 1 and SUBMIT_ROOM notification.
+
+---
+diff --git a/crates/reims-vgpu-graphics/src/ring.rs b/crates/reims-vgpu-graphics/src/ring.rs
+--- a/crates/reims-vgpu-graphics/src/ring.rs
++++ b/crates/reims-vgpu-graphics/src/ring.rs
+@@ -423,9 +423,19 @@
+     /// again.
+     fn consume(&mut self, region: &Region, size: u64) {
+         self.count = self.count.wrapping_add(size);
+-        region
+-            .atomic_u64(self.at.header + CONSUMER)
+-            .store(self.count, Ordering::Release);
++        let consumer = region.atomic_u64(self.at.header + CONSUMER);
++        consumer.store(self.count, Ordering::Release);
++        #[cfg(all(target_os = "android", target_endian = "little"))]
++        if self.at.header == crate::wire::RGFX_CONTROL_SUBMIT_OFFSET {
++            fence(Ordering::SeqCst);
++            let waiting = region.atomic_u32(self.at.header + PRODUCER_WAITING);
++            if waiting.load(Ordering::SeqCst) >= 2 {
++                // SAFETY: consumer is an aligned shared ring word and remains mapped for this call.
++                unsafe {
++                    libc::syscall(libc::SYS_futex, consumer.as_ptr().cast::<u32>(), libc::FUTEX_WAKE, i32::MAX);
++                }
++            }
++        }
+     }
+ 
+     /// Before the host sleeps: sets `consumer_idle`, issues a full fence, and answers whether the

@@ -1,0 +1,317 @@
+# The releases held for work in flight: no wake for each, handed on in one pass (OneiOS,
+# docs/gpu.md 5.11).
+# A texture's or a sampler state's index, views, image or sampler released while work is in
+# flight waits in the pool's queue until the command buffers committed before it retired
+# (`Pool::release`, `Wait`). Each such release set the block-maker thread's flag and broadcast
+# on the pool's condition variable, 0059's rule for takes and give-backs not covering it; the
+# thread, woken, found the wait not over and slept again, and once the work retired it took
+# one entry a pass (`ripe`: the pool's lock twice and the work's lock once for each) and woke
+# the reaper for each object. The render server releases several thousand objects a second
+# under work in flight (the textures Core Animation makes and drops each frame, an index, the
+# views and an image each). zm122 and zm123, the Camera's preview, with 0059 on: backboardd
+# `GP ev 61182 mk 68538` a 10 s (more passes than pool events), `psynch_cvbroad` 650-820,
+# `psynch_cvwait` 1600-2300, `psynch_cvsignal` 950-1500 and `psynch_mutexwait` 350-600 traps a
+# second, unchanged from zm120 without it.
+#
+# With `DeviceOptions::pool_wakes_where_due` (0059's option; false, the default: as before):
+# - a release wakes the thread only as the queue's first entry, or where it waits for nothing
+#   (the work retired since the queue began). Behind an entry that already waits the thread
+#   knows of the queue: it sleeps with `awaiting` set, so the next retirement round wakes it,
+#   and looks again after `HELD_RECHECK` at most; this entry's wait is over no sooner than the
+#   ones before it.
+# - the thread hands on every release whose wait is over in one pass (`hand_on`): the queue is
+#   taken out and the pool's lock dropped once (`State::handing`: a release made meanwhile
+#   queues behind and none goes past to the reaper), a commit mark is asked of the work once
+#   for the entries that share it, the indices are vacated on the thread in their order, then
+#   the objects go to the reaper in theirs with one wake (`Reaper::give_all`). What is not
+#   over goes back to the head of the queue.
+#
+# Test: `tests/argument_tier.rs`
+# `every_device_hands_on_the_releases_held_for_work_in_flight_in_one_pass` (300 textures at
+# indices released under a command buffer that waits on an event: with the option the thread
+# makes a few passes at the releases and a few once the work retired, and nothing is left
+# waiting; without it, as before, its passes printed). lavapipe: 600 releases held, 4 passes
+# and 1 with the option, 236 and 601 without.
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 073ee6a..fc520cc 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1064,6 +1064,10 @@ struct State {
+     /// last began a pass: set by every call that would wake it, read by it before it waits, so
+     /// a change made while it ran with the lock dropped is not slept through.
+     poke: bool,
++    /// OneiOS (rt patch 0061): the block-maker thread has the entries of `held` out of the queue
++    /// while it checks their waits with the lock dropped ([`hand_on`]): a release made meanwhile
++    /// queues behind them, and none goes past them to the reaper.
++    handing: bool,
+     /// The bytes of the consumer's blocks in the Private units, the pool's share of
+     /// [`Gauges::private_unit_used_bytes`](crate::Gauges::private_unit_used_bytes).
+     unit_take_bytes: u64,
+@@ -1198,6 +1202,7 @@ impl Pool {
+                 idle_bytes: [0, 0],
+                 sleep_until: 0,
+                 poke: false,
++                handing: false,
+                 unit_take_bytes: 0,
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 returned: HashSet::new(),
+@@ -1269,7 +1274,10 @@ impl Pool {
+             return crate::reaper::free(core, object);
+         }
+         let mut state = self.lock();
+-        if now && state.held.is_empty() {
++        // The queue's first entry: none waits before it, in the queue or in the block-maker
++        // thread's hands.
++        let first = state.held.is_empty() && !state.handing;
++        if now && first {
+             drop(state);
+             return core.reaper.give(Job::Free(object));
+         }
+@@ -1280,6 +1288,19 @@ impl Pool {
+         state.held.push_back((object, wait));
+         self.counters.rise(Gauge::ReleasesWaiting);
+         self.counters.pool_event();
++        // OneiOS (rt patch 0061): where the pool wakes the thread only for something to do
++        // (`DeviceOptions::pool_wakes_where_due`), a release behind one that already waits
++        // does not wake it: the thread knows of the queue (it sleeps with `awaiting` set and
++        // looks again after the next retirement round, and after `HELD_RECHECK` at most), and
++        // this entry's wait is over no sooner than the ones before it. The first entry wakes
++        // it, and one that waits for nothing (the work retired since the queue began). Before,
++        // every release broadcast: backboardd under the Camera's preview releases several
++        // thousand objects a second under work in flight (zm122, zm123: `psynch_cvbroad`
++        // 650-820, `psynch_cvwait` 1600-2300 and `psynch_cvsignal` 950-1500 traps a second
++        // with rt 0059 on, `GP ev 61182 mk 68538` a 10 s).
++        if self.quiet && !first && !matches!(wait, Wait::Progress(0)) {
++            return;
++        }
+         state.poke = true;
+         drop(state);
+         self.changed.notify_all();
+@@ -2161,8 +2182,19 @@ pub(crate) fn run(core: Arc<Core>) {
+             state = pool.lock();
+             continue;
+         }
++        // OneiOS (rt patch 0061): every release whose wait is over, in one pass.
++        if pool.quiet {
++            let again;
++            (state, again) = hand_on(&core, state, &mut held);
++            if again {
++                continue;
++            }
++        }
+         let object;
+-        (state, object) = ripe(&core, state, |state| &mut state.held, &mut held);
++        (state, object) = match pool.quiet {
++            true => (state, None),
++            false => ripe(&core, state, |state| &mut state.held, &mut held),
++        };
+         if let Some(object) = object {
+             drop(state);
+             // An index goes here, before the gauge falls, so every released index is vacated once
+@@ -2315,6 +2347,83 @@ fn ripe<'a, T>(
+     (state, None)
+ }
+ 
++/// OneiOS (rt patch 0061): on the block-maker thread, every release at the head of the queue
++/// whose [`Wait`] is over, handed on in one pass: the indices vacated here, in their order, then
++/// the objects given to the reaper in theirs, with one wake of it. The queue is taken out and
++/// the pool's lock dropped for the checks (`State::handing`: a release made meanwhile queues
++/// behind); a commit mark is asked of the work once for the entries that share it (the releases
++/// of one frame's textures do). What is not over goes back to the head, and `held` is set.
++/// True where releases arrived meanwhile and none waits before them: the caller's next pass
++/// looks at them.
++///
++/// Before, the thread took one entry a pass ([`ripe`]): the pool's lock twice and the work's
++/// once for each, and a wake of the reaper for each object.
++fn hand_on<'a>(
++    core: &'a Core,
++    mut state: MutexGuard<'a, State>,
++    held: &mut bool,
++) -> (MutexGuard<'a, State>, bool) {
++    if state.held.is_empty() {
++        return (state, false);
++    }
++    let mut queue = std::mem::take(&mut state.held);
++    state.handing = true;
++    core.pool.awaiting.store(true, Ordering::SeqCst);
++    drop(state);
++    // The last commit mark asked of the work, and its answer.
++    let mut settled: Option<(u64, Option<u64>)> = None;
++    let mut objects = Vec::new();
++    let mut handed = 0u64;
++    while let Some((object, mut wait)) = queue.pop_front() {
++        if let Wait::Commits(commits) = wait {
++            let progress = match settled {
++                Some((of, progress)) if of == commits => progress,
++                _ => {
++                    let progress = core.work.settled(commits);
++                    settled = Some((commits, progress));
++                    progress
++                }
++            };
++            match progress {
++                Some(progress) => wait = Wait::Progress(progress),
++                // One of its command buffers is not submitted yet.
++                None => {
++                    queue.push_front((object, wait));
++                    break;
++                }
++            }
++        }
++        if !wait.over(core) {
++            queue.push_front((object, wait));
++            break;
++        }
++        handed += 1;
++        // An index goes here, before the gauge falls, so every released index is vacated once
++        // nothing waits, and before the views and images of its texture go; an object goes to
++        // the reaper.
++        match object {
++            Free::TextureIndex(..)
++            | Free::TexelIndex(..)
++            | Free::SamplerIndex(..)
++            | Free::LevelElements(_) => crate::reaper::free(core, object),
++            object => objects.push(Job::Free(object)),
++        }
++    }
++    core.reaper.give_all(objects);
++    for _ in 0..handed {
++        core.counters.fall(Gauge::ReleasesWaiting);
++    }
++    let mut state = core.pool.lock();
++    state.handing = false;
++    let arrived = !state.held.is_empty();
++    let rest = !queue.is_empty();
++    while let Some(entry) = queue.pop_back() {
++        state.held.push_front(entry);
++    }
++    *held |= rest;
++    (state, arrived && !rest)
++}
++
+ /// On the block-maker thread: makes `internal` with the function a call that needs it makes it
+ /// with, into the part of the device that holds it. A make that fails leaves it unmade: the call
+ /// that needs it makes it on its own thread, where the allocation may succeed then.
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index b4e2455..c800060 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -123,6 +123,16 @@ impl Reaper {
+         self.changed.notify_one();
+     }
+ 
++    /// OneiOS (rt patch 0061): queues `jobs` in their order with one wake of the reaper. Nothing
++    /// where there is none.
++    pub(crate) fn give_all(&self, jobs: Vec<Job>) {
++        if jobs.is_empty() {
++            return;
++        }
++        lock(&self.state).jobs.extend(jobs);
++        self.changed.notify_one();
++    }
++
+     /// Wakes the reaper: to see when to look at the pipeline cache, after the first creation since
+     /// its last look, or to write a lowering handed to it (`cache::keep_translation`).
+     pub(crate) fn poke(&self) {
+diff --git a/crates/metal2vulkan-runtime/src/tests/argument_tier.rs b/crates/metal2vulkan-runtime/src/tests/argument_tier.rs
+index 52bd039..ce9c24f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/argument_tier.rs
++++ b/crates/metal2vulkan-runtime/src/tests/argument_tier.rs
+@@ -598,6 +598,97 @@ mod on_device {
+         });
+     }
+ 
++    /// rt 0061: with `DeviceOptions::pool_wakes_where_due`, the releases held for work in flight
++    /// wake the block-maker thread once, not each, and it hands on those whose work retired in
++    /// one pass. A command buffer that waits on an event is committed, and 300 textures at
++    /// indices are released under it, each queueing its index, views and image: the thread, at
++    /// rest before, makes
++    /// no more than a few passes for them. Once the event is set and the command buffer
++    /// retires, nothing waits, every texture is gone, and the thread made a few passes more.
++    /// Without the option it is woken at each release and hands on one entry a pass, as before
++    /// (its passes printed).
++    #[test]
++    fn every_device_hands_on_the_releases_held_for_work_in_flight_in_one_pass() {
++        use crate::tests::command::on_device::{each_device_with, shared_event, within, PATIENCE};
++        const TEXTURES: u64 = 300;
++        for quiet in [true, false] {
++            let options = || crate::DeviceOptions {
++                pool_wakes_where_due: quiet,
++                ..crate::DeviceOptions::default()
++            };
++            each_device_with("argument_tier_held_batch", options, |name, _, device| {
++                let counters = device.counters();
++                let mut d =
++                    TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 2, 2);
++                d.usage = TextureUsage::SHADER_READ;
++                let _grant = (device.grant_indices(IndexClass::Texture, 1, TEXTURES as u32))
++                    .unwrap_or_else(|error| panic!("{name}: {error}"));
++                let textures: Vec<Texture> = (1..=TEXTURES as u32)
++                    .map(|index| {
++                        (device.new_texture(&d, Some(index)))
++                            .unwrap_or_else(|error| panic!("{name}: {error}"))
++                    })
++                    .collect();
++                let event = shared_event(&device);
++                let queue = device.new_command_queue(1).expect("a queue");
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                (command_buffer.encode_wait_for_event(event.as_event(), 1)).expect("a wait");
++                command_buffer.commit().expect("a commit");
++                // The thread's work so far is over once its passes stand still.
++                let deadline = std::time::Instant::now() + PATIENCE;
++                let mut passes = counters.metrics().maker_passes;
++                loop {
++                    std::thread::sleep(std::time::Duration::from_millis(400));
++                    let now = counters.metrics().maker_passes;
++                    if now == passes {
++                        break;
++                    }
++                    passes = now;
++                    assert!(
++                        std::time::Instant::now() < deadline,
++                        "{name}: the block-maker thread never came to rest"
++                    );
++                }
++                let live = counters.gauges().textures;
++                let before = counters.metrics();
++                drop(textures);
++                let waiting = counters.gauges().releases_waiting;
++                std::thread::sleep(std::time::Duration::from_millis(400));
++                let released = counters.metrics();
++                let still = counters.gauges().releases_waiting;
++                event.set_signaled_value(1);
++                finished(name, &command_buffer);
++                within("the held releases once the work retired", || {
++                    let gauges = counters.gauges();
++                    gauges.releases_waiting == 0 && gauges.textures + TEXTURES <= live
++                });
++                let after = counters.metrics();
++                let events = released.pool_events - before.pool_events;
++                let at_release = released.maker_passes - before.maker_passes;
++                let at_retire = after.maker_passes - released.maker_passes;
++                println!(
++                    "{name}: where due {quiet}: {waiting} releases held ({events} pool events), \
++                     {at_release} block-maker passes at the releases, {at_retire} once the work \
++                     retired"
++                );
++                assert!(
++                    waiting >= TEXTURES && still >= waiting,
++                    "{name}: {waiting} releases held, {still} after 400 ms under the work"
++                );
++                assert!(
++                    !quiet || at_release <= 8,
++                    "{name}: {at_release} passes of the block-maker thread for {waiting} releases \
++                     that wait for work in flight"
++                );
++                assert!(
++                    !quiet || at_retire <= 32,
++                    "{name}: {at_retire} passes of the block-maker thread to hand on {waiting} \
++                     releases"
++                );
++            });
++        }
++    }
++
+     /// A release waits for no command buffer committed after it (`crate::memory::Wait`): a
+     /// texture at an index is released under a command buffer that waits on an event, which is
+     /// then set, and that command buffer completes. A second command buffer, committed after,

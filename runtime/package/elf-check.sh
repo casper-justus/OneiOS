@@ -79,6 +79,8 @@ done
 : > "$W/elfs"; : > "$W/ships"
 count=0; dynamic=0; static=0
 while IFS="$TAB" read -r name path; do
+  # Mesa Turnip is loaded dynamically through libadrenotools, not Android's standard linker namespace.
+  case "${path##*/}" in libvulkan_freedreno.so) continue ;; esac
   kind=$(head_of "$path")
   case "$kind" in 7f454c46*) ;; *) continue ;; esac
   case "$kind" in
@@ -118,6 +120,14 @@ where_is() {
 
 # 3. Each dynamic file: its NEEDED libraries, then its undefined symbols against what those define.
 while IFS="$TAB" read -r index name path; do
+  # Mesa Turnip ICD (libvulkan_freedreno.so) is loaded by libidroid_vulkan.so via libadrenotools into a custom linker
+  # namespace with /vendor/lib64 and /system/lib64 access (libhardware.so, libsync.so, libnativewindow.so).
+  case "$name" in
+    libvulkan_freedreno.so|*/libvulkan_freedreno.so)
+      echo "elf-check: $name: skipped (adrenotools-loaded Vulkan ICD)"
+      continue
+      ;;
+  esac
   sed -n 's/^.*(NEEDED).*\[\(.*\)\][[:space:]]*$/\1/p' "$W/dyn.$index" > "$W/needed"
   : > "$W/have"
   bad=0

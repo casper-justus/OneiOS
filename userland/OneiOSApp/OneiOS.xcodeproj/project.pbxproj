@@ -1,0 +1,373 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		200100000000000000000001 /* OneiOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100100000000000000000001 /* OneiOSApp.swift */; };
+		200100000000000000000002 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100100000000000000000002 /* ContentView.swift */; };
+		200100000000000000000003 /* TelemetryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100100000000000000000003 /* TelemetryModel.swift */; };
+		200100000000000000000004 /* IslandSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100100000000000000000004 /* IslandSettings.swift */; };
+		200100000000000000000005 /* ControlProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100100000000000000000005 /* ControlProtocol.swift */; };
+		200100000000000000000006 /* LocalDeviceSampler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100100000000000000000006 /* LocalDeviceSampler.swift */; };
+		200100000000000000000007 /* TelemetryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100100000000000000000007 /* TelemetryStore.swift */; };
+		200100000000000000000008 /* LiquidGlassKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100100000000000000000008 /* LiquidGlassKit.swift */; };
+		200100000000000000000009 /* OverviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 100100000000000000000009 /* OverviewView.swift */; };
+		20010000000000000000000A /* ThermalsChartsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10010000000000000000000A /* ThermalsChartsView.swift */; };
+		20010000000000000000000B /* DynamicIslandView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10010000000000000000000B /* DynamicIslandView.swift */; };
+		20010000000000000000000C /* LogsDebugView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10010000000000000000000C /* LogsDebugView.swift */; };
+		20010000000000000000000D /* TrackerReportService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10010000000000000000000D /* TrackerReportService.swift */; };
+		20010000000000000000000E /* ReportSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10010000000000000000000E /* ReportSheetView.swift */; };
+		200200000000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 100200000000000000000001 /* Assets.xcassets */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		100100000000000000000001 /* OneiOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OneiOSApp.swift; sourceTree = "<group>"; };
+		100100000000000000000002 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		100100000000000000000003 /* TelemetryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelemetryModel.swift; sourceTree = "<group>"; };
+		100100000000000000000004 /* IslandSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IslandSettings.swift; sourceTree = "<group>"; };
+		100100000000000000000005 /* ControlProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlProtocol.swift; sourceTree = "<group>"; };
+		100100000000000000000006 /* LocalDeviceSampler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalDeviceSampler.swift; sourceTree = "<group>"; };
+		100100000000000000000007 /* TelemetryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelemetryStore.swift; sourceTree = "<group>"; };
+		100100000000000000000008 /* LiquidGlassKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassKit.swift; sourceTree = "<group>"; };
+		100100000000000000000009 /* OverviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverviewView.swift; sourceTree = "<group>"; };
+		10010000000000000000000A /* ThermalsChartsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThermalsChartsView.swift; sourceTree = "<group>"; };
+		10010000000000000000000B /* DynamicIslandView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DynamicIslandView.swift; sourceTree = "<group>"; };
+		10010000000000000000000C /* LogsDebugView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogsDebugView.swift; sourceTree = "<group>"; };
+		10010000000000000000000D /* TrackerReportService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackerReportService.swift; sourceTree = "<group>"; };
+		10010000000000000000000E /* ReportSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReportSheetView.swift; sourceTree = "<group>"; };
+		100200000000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		100300000000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		100300000000000000000002 /* entitlements.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = entitlements.plist; sourceTree = "<group>"; };
+		100400000000000000000001 /* OneiOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OneiOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		400100000000000000000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		300100000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				300100000000000000000002 /* OneiOS */,
+				300100000000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		300100000000000000000002 /* OneiOS */ = {
+			isa = PBXGroup;
+			children = (
+				300100000000000000000004 /* App */,
+				300100000000000000000005 /* Models */,
+				300100000000000000000006 /* Services */,
+				300100000000000000000007 /* Theme */,
+				300100000000000000000008 /* Views */,
+				100200000000000000000001 /* Assets.xcassets */,
+				100300000000000000000001 /* Info.plist */,
+				100300000000000000000002 /* entitlements.plist */,
+			);
+			path = OneiOS;
+			sourceTree = "<group>";
+		};
+		300100000000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				100400000000000000000001 /* OneiOS.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		300100000000000000000004 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				100100000000000000000001 /* OneiOSApp.swift */,
+				100100000000000000000002 /* ContentView.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		300100000000000000000005 /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				100100000000000000000003 /* TelemetryModel.swift */,
+				100100000000000000000004 /* IslandSettings.swift */,
+				100100000000000000000005 /* ControlProtocol.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+		300100000000000000000006 /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				100100000000000000000006 /* LocalDeviceSampler.swift */,
+				100100000000000000000007 /* TelemetryStore.swift */,
+				10010000000000000000000D /* TrackerReportService.swift */,
+			);
+			path = Services;
+			sourceTree = "<group>";
+		};
+		300100000000000000000007 /* Theme */ = {
+			isa = PBXGroup;
+			children = (
+				100100000000000000000008 /* LiquidGlassKit.swift */,
+			);
+			path = Theme;
+			sourceTree = "<group>";
+		};
+		300100000000000000000008 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				100100000000000000000009 /* OverviewView.swift */,
+				10010000000000000000000A /* ThermalsChartsView.swift */,
+				10010000000000000000000B /* DynamicIslandView.swift */,
+				10010000000000000000000C /* LogsDebugView.swift */,
+				10010000000000000000000E /* ReportSheetView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		500100000000000000000001 /* OneiOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 700100000000000000000002 /* Build configuration list for PBXNativeTarget "OneiOS" */;
+			buildPhases = (
+				400100000000000000000001 /* Sources */,
+				400100000000000000000002 /* Frameworks */,
+				400100000000000000000003 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = OneiOS;
+			productName = OneiOS;
+			productReference = 100400000000000000000001 /* OneiOS.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		600100000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2600;
+				LastUpgradeCheck = 2600;
+				TargetAttributes = {
+					500100000000000000000001 = {
+						CreatedOnToolsVersion = 26.0;
+					};
+				};
+			};
+			buildConfigurationList = 700100000000000000000001 /* Build configuration list for PBXProject "OneiOS" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 300100000000000000000001;
+			productRefGroup = 300100000000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				500100000000000000000001 /* OneiOS */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		400100000000000000000003 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				200200000000000000000001 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		400100000000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				200100000000000000000001 /* OneiOSApp.swift in Sources */,
+				200100000000000000000002 /* ContentView.swift in Sources */,
+				200100000000000000000003 /* TelemetryModel.swift in Sources */,
+				200100000000000000000004 /* IslandSettings.swift in Sources */,
+				200100000000000000000005 /* ControlProtocol.swift in Sources */,
+				200100000000000000000006 /* LocalDeviceSampler.swift in Sources */,
+				200100000000000000000007 /* TelemetryStore.swift in Sources */,
+				200100000000000000000008 /* LiquidGlassKit.swift in Sources */,
+				200100000000000000000009 /* OverviewView.swift in Sources */,
+				20010000000000000000000A /* ThermalsChartsView.swift in Sources */,
+				20010000000000000000000B /* DynamicIslandView.swift in Sources */,
+				20010000000000000000000C /* LogsDebugView.swift in Sources */,
+				20010000000000000000000D /* TrackerReportService.swift in Sources */,
+				20010000000000000000000E /* ReportSheetView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		700200000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64e;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGN_IDENTITY = "";
+				AD_HOC_CODE_SIGNING_ALLOWED = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = NO;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		700200000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64e;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGN_IDENTITY = "";
+				AD_HOC_CODE_SIGNING_ALLOWED = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				ONLY_ACTIVE_ARCH = NO;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+				VALIDATE_PRODUCT = NO;
+			};
+			name = Release;
+		};
+		700200000000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				AD_HOC_CODE_SIGNING_ALLOWED = YES;
+				ARCHS = arm64e;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGN_ENTITLEMENTS = OneiOS/entitlements.plist;
+				CODE_SIGN_IDENTITY = "";
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = OneiOS/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.oneios.ControlCenter;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		700200000000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				AD_HOC_CODE_SIGNING_ALLOWED = YES;
+				ARCHS = arm64e;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGN_ENTITLEMENTS = OneiOS/entitlements.plist;
+				CODE_SIGN_IDENTITY = "";
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_PREVIEWS = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = OneiOS/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.oneios.ControlCenter;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		700100000000000000000001 /* Build configuration list for PBXProject "OneiOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				700200000000000000000001 /* Debug */,
+				700200000000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		700100000000000000000002 /* Build configuration list for PBXNativeTarget "OneiOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				700200000000000000000003 /* Debug */,
+				700200000000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 600100000000000000000001 /* Project object */;
+}

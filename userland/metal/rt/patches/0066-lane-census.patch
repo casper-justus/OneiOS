@@ -1,0 +1,653 @@
+# Where each submission would go with a second, lower VkQueue, counted; nothing moved or held
+# (OneiOS, docs/gpu.md "zm161" and "The lane census").
+# zm158, the Camera: in a still preview cameracaptured commits 30 command buffers a second of
+# 0.3 ms of GPU each and waits for each; a photograph is 450 ms of GPU work queued four and
+# more deep on the process's one GPU queue, and the preview waits behind it. zm159 and zm161:
+# holding the photograph's work back in the runtime (0063 to 0065) stalled the Camera. What is
+# left is a second queue the host runs behind the first, with the long work on it and nothing
+# held. Before that is built, this counts what it would move.
+#
+# `crate::lane` (new): as a submission goes (`WorkState::close`) it is placed on the low lane
+# where its queue is bulk (a command buffer expected to run 1 ms or longer, or none retired
+# yet), it is plain (no event, no copy between a buffer and a texture over it, no copy-in, no
+# present, no fence, heap block or aliased placement: `Batch::lane_use`), and none of the
+# textures' images and buffers its command buffers keep was last used by a first-lane
+# submission the GPU has not ended (`Lanes::place`, stamps by `TextureInner::lane_keys` and
+# `BufferInner::lane_key`). A first-lane submission that uses an object of a low-lane one in
+# flight is counted as a wait for the low lane. `Metrics::lane_census`, 16 words.
+#
+# Every submission still goes to the device's one `VkQueue`, in the order it went before.
+# Cost: one pass over the objects a submission keeps and a hash map entry each, under the work
+# lock the submission already holds.
+#
+# Tests: `lane::tests` (4), and on a device
+# `every_device_counts_where_a_submission_would_go_with_a_low_lane` (tests/command.rs).
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index 5d0f41b..6c5dd24 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -126,6 +126,12 @@ impl Drop for DeviceCopy {
+ }
+ 
+ impl BufferInner {
++    /// OneiOS (rt patch 0066): the buffer, as the lanes stamp what a submission uses
++    /// (`crate::lane`).
++    pub(crate) fn lane_key(&self) -> u64 {
++        u64::from(self.id) | 2 << 32
++    }
++
+     /// Whether the consumer named it a surface's import ([`Buffer::surface_import`], rt 0054).
+     pub(crate) fn surface_import(&self) -> bool {
+         self.surface_import.load(std::sync::atomic::Ordering::Relaxed)
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 32feedb..dbe692d 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -868,6 +868,7 @@ struct Atomics {
+     held_to_bound: AtomicU64,
+     bound_lifted: AtomicU64,
+     sent_past_bound: AtomicU64,
++    lane_census: [AtomicU64; crate::lane::Census::WORDS],
+     maker_wait_max_nanos: AtomicU64,
+     maker_memory_calls: AtomicU64,
+     maker_yields: AtomicU64,
+@@ -1675,6 +1676,16 @@ impl Counters {
+         self.atomics.sent_past_bound.fetch_add(1, Relaxed);
+     }
+ 
++    /// OneiOS (rt patch 0066): a submission goes; `words` is what it adds to
++    /// [`Metrics::lane_census`] (`crate::lane::Lanes::counts`).
++    pub(crate) fn lane_census(&self, words: &[u64; crate::lane::Census::WORDS]) {
++        for (total, &word) in self.atomics.lane_census.iter().zip(words) {
++            if word != 0 {
++                total.fetch_add(word, Relaxed);
++            }
++        }
++    }
++
+     /// A pass of the block-maker thread over the pool ([`Metrics::maker_passes`]).
+     pub(crate) fn maker_pass(&self) {
+         self.atomics.maker_passes.fetch_add(1, Relaxed);
+@@ -2255,6 +2266,7 @@ impl Counters {
+             held_to_bound: a.held_to_bound.load(Relaxed),
+             bound_lifted: a.bound_lifted.load(Relaxed),
+             sent_past_bound: a.sent_past_bound.load(Relaxed),
++            lane_census: (a.lane_census.each_ref()).map(|n| n.load(Relaxed)),
+             maker_wait_max_nanos: a.maker_wait_max_nanos.load(Relaxed),
+             maker_memory_calls: a.maker_memory_calls.load(Relaxed),
+             maker_yields: a.maker_yields.load(Relaxed),
+@@ -3056,6 +3068,18 @@ pub struct Metrics {
+     /// queue no place: at the teardown, for a host wait made on the completion thread, and
+     /// where a group must lead another's (a fence's updater, a copy that leans on it).
+     pub sent_past_bound: u64,
++    /// OneiOS (rt patch 0066): where the queues' submissions would go with a second, lower
++    /// `VkQueue` (`crate::lane`); every one goes to the device's one queue as before. In order:
++    /// [0] the submissions and [1] their expected GPU runs summed, in nanoseconds (a run not
++    /// known counts 0); [2], [3] those of bulk queues (a command buffer expected to run 1 ms or
++    /// longer, or none retired yet); [4], [5] those that would go to the low lane (bulk, plain,
++    /// no object in use by a first-lane submission in flight); [6] the bulk, plain ones such an
++    /// object keeps on the first lane; [7] the bulk ones not plain, and of them those with [8]
++    /// an event wait or signal, [9] a copy between a buffer and a texture over it, a copy-in or
++    /// a leading upload, [10] a present or an imported plane, [11] a fence, a heap's block or
++    /// aliased placements (one may count in several); [12] the first-lane submissions that
++    /// would wait for a low-lane one in flight, and [13] those of them of queues not bulk.
++    pub lane_census: [u64; crate::lane::Census::WORDS],
+     /// The longest of those waits, in nanoseconds of [`host_time`](crate::host_time); a maximum
+     /// since the device was made, so the difference of two reads does not apply to it.
+     pub maker_wait_max_nanos: u64,
+diff --git a/crates/metal2vulkan-runtime/src/fence.rs b/crates/metal2vulkan-runtime/src/fence.rs
+index 59cacd6..dcce45b 100644
+--- a/crates/metal2vulkan-runtime/src/fence.rs
++++ b/crates/metal2vulkan-runtime/src/fence.rs
+@@ -78,6 +78,11 @@ pub(crate) struct Fences {
+ }
+ 
+ impl Fences {
++    /// OneiOS (rt patch 0066): no encoder waited on or updated a fence (`crate::lane`).
++    pub(crate) fn is_empty(&self) -> bool {
++        self.waited.is_empty() && self.updated.is_empty()
++    }
++
+     /// An encoder waits on `fence`.
+     pub(crate) fn wait(&mut self, fence: &Fence) {
+         if !self.waited.iter().any(|kept| kept.is(fence)) {
+diff --git a/crates/metal2vulkan-runtime/src/lane.rs b/crates/metal2vulkan-runtime/src/lane.rs
+new file mode 100644
+index 0000000..b0ef5da
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/lane.rs
+@@ -0,0 +1,295 @@
++//! OneiOS (rt patch 0066): which of a device's submissions could run on a second, lower
++//! `VkQueue` (a lane), counted and not yet acted on.
++//!
++//! Every submission goes to the device's one `VkQueue` today, so a short job of one Metal queue
++//! waits behind every longer job of the others already there (zm158, the Camera: the preview's
++//! 0.3 ms command buffers behind 450 ms of a photograph's work). With a second lane the long
++//! work would go there and the host would run the first lane ahead of it. Nothing is held for
++//! that: a submission goes to a lane at once, and what orders two lanes is only where each goes.
++//! This module answers, for each submission as it goes, where it would go:
++//!
++//! - its queue is *bulk* ([`bulk`]): a command buffer of it is expected to run [`BULK_RUN`] or
++//!   longer on the GPU, or none of its command buffers retired yet;
++//! - it is *plain*: it carries nothing whose order the device's one queue gives today other
++//!   than through the objects it keeps ([`Kind`] names what makes one not plain);
++//! - the objects it keeps (its textures' images and its buffers) were last used by submissions
++//!   that have ended, or by ones of the low lane ([`Lanes::place`]).
++//!
++//! A bulk, plain submission with no object in use on the first lane would go to the low lane.
++//! Any other stays on the first lane; one that stays there and uses an object a low-lane
++//! submission still in flight used would have to wait for the low lane (a *cross*), which is
++//! the case that would put the first lane's work behind the long work again. The counts are
++//! [`Metrics::lane_census`](crate::Metrics::lane_census).
++//!
++//! What it does not see, so the counts are an upper bound on the low lane's share: two objects
++//! whose bytes alias in a heap (`crate::alias`) are two objects here, and a submission that
++//! uses a heap's block (`useHeap:`) is counted not plain.
++
++use std::collections::HashMap;
++
++/// The expected GPU run of a command buffer, in nanoseconds, at or past which its queue is bulk.
++pub(crate) const BULK_RUN: u64 = 1_000_000;
++
++/// The stamps kept before those of ended submissions are dropped.
++const STAMPS: usize = 4096;
++
++/// Whether a queue is bulk: `run`, the expected GPU run of its next command buffer, is not known
++/// or is [`BULK_RUN`] or longer.
++pub(crate) fn bulk(run: Option<u64>) -> bool {
++    run.is_none_or(|run| run >= BULK_RUN)
++}
++
++/// What makes a submission not plain, as bits.
++pub(crate) struct Kind;
++
++impl Kind {
++    /// It waits for or signals an event.
++    pub(crate) const EVENT: u8 = 1;
++    /// It takes or owes a copy between a buffer and a texture over it, a copy-in, or an upload
++    /// that leads it.
++    pub(crate) const COPY: u8 = 2;
++    /// It presents, or uses an imported plane.
++    pub(crate) const PRESENT: u8 = 4;
++    /// It waits on or updates a fence, uses a heap's block, or checks aliased placements.
++    pub(crate) const ORDER: u8 = 8;
++}
++
++/// Where a submission would go ([`Lanes::place`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Placed {
++    /// The low lane.
++    Low,
++    /// The first lane: its queue is not bulk.
++    First,
++    /// The first lane: bulk, not plain.
++    NotPlain,
++    /// The first lane: bulk and plain, with an object a first-lane submission in flight used.
++    Kept,
++}
++
++/// The index of [`Metrics::lane_census`](crate::Metrics::lane_census).
++pub(crate) struct Census;
++
++impl Census {
++    pub(crate) const ALL: usize = 0;
++    pub(crate) const ALL_RUN: usize = 1;
++    pub(crate) const BULK: usize = 2;
++    pub(crate) const BULK_RUN: usize = 3;
++    pub(crate) const LOW: usize = 4;
++    pub(crate) const LOW_RUN: usize = 5;
++    pub(crate) const KEPT: usize = 6;
++    pub(crate) const NOT_PLAIN: usize = 7;
++    pub(crate) const EVENT: usize = 8;
++    pub(crate) const COPY: usize = 9;
++    pub(crate) const PRESENT: usize = 10;
++    pub(crate) const ORDER: usize = 11;
++    pub(crate) const CROSS: usize = 12;
++    pub(crate) const CROSS_FIRST: usize = 13;
++    pub(crate) const LOW_LED: usize = 14;
++    pub(crate) const LOW_LED_RUN: usize = 15;
++    pub(crate) const WORDS: usize = 16;
++}
++
++/// The last use of each object: the lane and the progress value of the submission.
++#[derive(Default)]
++pub(crate) struct Lanes {
++    stamps: HashMap<u64, (bool, u64)>,
++}
++
++impl Lanes {
++    /// A submission of progress value `value` goes, of a queue that is `bulk` or not, not plain
++    /// by `kinds` (0: plain), keeping the objects of `keys`; the device's GPU has reached
++    /// `reached`. Where it would go, and whether it would wait there for the other lane (a first
++    /// lane's submission with an object a low one in flight used). Its objects are stamped with
++    /// its lane and value.
++    pub(crate) fn place(
++        &mut self,
++        bulk: bool,
++        kinds: u8,
++        keys: &[u64],
++        value: u64,
++        reached: u64,
++    ) -> (Placed, bool) {
++        let (mut first, mut low) = (false, false);
++        for key in keys {
++            if let Some(&(lane, at)) = self.stamps.get(key) {
++                if at > reached {
++                    match lane {
++                        true => low = true,
++                        false => first = true,
++                    }
++                }
++            }
++        }
++        let placed = match (bulk, kinds, first) {
++            (false, _, _) => Placed::First,
++            (true, 0, false) => Placed::Low,
++            (true, 0, true) => Placed::Kept,
++            (true, _, _) => Placed::NotPlain,
++        };
++        let on_low = placed == Placed::Low;
++        if self.stamps.len() + keys.len() > STAMPS {
++            self.stamps.retain(|_, &mut (_, at)| at > reached);
++        }
++        for &key in keys {
++            self.stamps.insert(key, (on_low, value));
++        }
++        (placed, !on_low && low)
++    }
++
++    /// The census words `placed` and `cross` add to, for a submission of expected run `run`
++    /// nanoseconds (0 where not known), of a `bulk` queue or not, not plain by `kinds`, `led`
++    /// by uploads the device owed (which the lanes do not look into: with two lanes they would
++    /// go to the first, and what reads them after).
++    pub(crate) fn counts(
++        placed: Placed,
++        cross: bool,
++        bulk: bool,
++        kinds: u8,
++        run: u64,
++        led: bool,
++    ) -> [u64; Census::WORDS] {
++        let mut words = [0; Census::WORDS];
++        words[Census::ALL] = 1;
++        words[Census::ALL_RUN] = run;
++        if bulk {
++            words[Census::BULK] = 1;
++            words[Census::BULK_RUN] = run;
++        }
++        match placed {
++            Placed::Low => {
++                words[Census::LOW] = 1;
++                words[Census::LOW_RUN] = run;
++                if led {
++                    words[Census::LOW_LED] = 1;
++                    words[Census::LOW_LED_RUN] = run;
++                }
++            }
++            Placed::Kept => words[Census::KEPT] = 1,
++            Placed::NotPlain => {
++                words[Census::NOT_PLAIN] = 1;
++                words[Census::EVENT] = u64::from(kinds & Kind::EVENT != 0);
++                words[Census::COPY] = u64::from(kinds & Kind::COPY != 0);
++                words[Census::PRESENT] = u64::from(kinds & Kind::PRESENT != 0);
++                words[Census::ORDER] = u64::from(kinds & Kind::ORDER != 0);
++            }
++            Placed::First => {}
++        }
++        if cross {
++            words[Census::CROSS] = 1;
++            words[Census::CROSS_FIRST] = u64::from(!bulk);
++        }
++        words
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_queue_is_bulk_with_no_run_known_or_a_long_one() {
++        assert!(bulk(None));
++        assert!(bulk(Some(BULK_RUN)));
++        assert!(!bulk(Some(BULK_RUN - 1)));
++    }
++
++    /// The preview and a photograph: the photograph's plain work goes low, the preview stays
++    /// first and waits for nothing; a first-lane submission that reads what low work in flight
++    /// wrote is a cross; bulk work that uses what the first lane has in flight is kept there,
++    /// and goes low once that has ended.
++    #[test]
++    fn a_submission_goes_low_only_where_bulk_plain_and_free_of_the_first_lane() {
++        let mut lanes = Lanes::default();
++        let (preview, still, shared) = (1, 2, 3);
++        assert_eq!(
++            lanes.place(false, 0, &[preview], 1, 0),
++            (Placed::First, false)
++        );
++        assert_eq!(lanes.place(true, 0, &[still], 2, 0), (Placed::Low, false));
++        assert_eq!(
++            lanes.place(false, 0, &[preview], 3, 1),
++            (Placed::First, false)
++        );
++        // Not plain: it stays first, and waits for the low work that wrote `still`.
++        assert_eq!(
++            lanes.place(true, Kind::EVENT, &[still, shared], 4, 1),
++            (Placed::NotPlain, true)
++        );
++        // `shared` is in use on the first lane (value 4): bulk plain work with it stays there.
++        assert_eq!(lanes.place(true, 0, &[shared], 5, 3), (Placed::Kept, false));
++        // Once 5 has ended it goes low again.
++        assert_eq!(lanes.place(true, 0, &[shared], 6, 5), (Placed::Low, false));
++        // The preview reading it now would wait for the low lane.
++        assert_eq!(
++            lanes.place(false, 0, &[preview, shared], 7, 5),
++            (Placed::First, true)
++        );
++        // And not once the low work has ended.
++        assert_eq!(
++            lanes.place(false, 0, &[preview, shared], 8, 7),
++            (Placed::First, false)
++        );
++    }
++
++    #[test]
++    fn the_census_counts_each_submission_once_by_where_it_goes() {
++        let low = Lanes::counts(Placed::Low, false, true, 0, 4_000_000, false);
++        assert_eq!(
++            (
++                low[Census::ALL],
++                low[Census::BULK],
++                low[Census::LOW],
++                low[Census::LOW_RUN]
++            ),
++            (1, 1, 1, 4_000_000)
++        );
++        assert_eq!(low[Census::LOW_LED], 0);
++        let led = Lanes::counts(Placed::Low, false, true, 0, 4_000_000, true);
++        assert_eq!(
++            (led[Census::LOW_LED], led[Census::LOW_LED_RUN]),
++            (1, 4_000_000)
++        );
++        let kinds = Kind::EVENT | Kind::ORDER;
++        let not = Lanes::counts(Placed::NotPlain, true, true, kinds, 0, true);
++        assert_eq!(
++            [
++                Census::NOT_PLAIN,
++                Census::EVENT,
++                Census::COPY,
++                Census::PRESENT,
++                Census::ORDER
++            ]
++            .map(|word| not[word]),
++            [1, 1, 0, 0, 1]
++        );
++        assert_eq!(
++            (
++                not[Census::CROSS],
++                not[Census::CROSS_FIRST],
++                not[Census::LOW]
++            ),
++            (1, 0, 0)
++        );
++        let first = Lanes::counts(Placed::First, true, false, 0, 300_000, false);
++        assert_eq!(
++            (
++                first[Census::CROSS],
++                first[Census::CROSS_FIRST],
++                first[Census::BULK]
++            ),
++            (1, 1, 0)
++        );
++    }
++
++    #[test]
++    fn the_stamps_of_ended_submissions_are_dropped_past_the_bound() {
++        let mut lanes = Lanes::default();
++        for key in 0..STAMPS as u64 {
++            lanes.place(true, 0, &[key], key + 1, 0);
++        }
++        assert_eq!(lanes.stamps.len(), STAMPS);
++        lanes.place(true, 0, &[u64::MAX], STAMPS as u64 + 1, STAMPS as u64 - 1);
++        assert_eq!(lanes.stamps.len(), 2);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 0a28a62..2091b2f 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -44,6 +44,7 @@ mod indirect;
+ mod instance;
+ mod kept;
+ mod kernel_map;
++mod lane;
+ mod memory;
+ mod over;
+ mod own;
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index 8fce5df..29afa9a 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -227,6 +227,12 @@ impl Copies {
+ }
+ 
+ impl Overs {
++    /// OneiOS (rt patch 0066): the segment used no texture over a buffer in an image of its
++    /// own (`crate::lane`).
++    pub(crate) fn uses_none(&self) -> bool {
++        self.used.is_empty()
++    }
++
+     /// The copies a command that reaches `reached` needs first, in order: each texture over a
+     /// buffer in an image of its own taking its image in where a command of the segment wrote
+     /// memory its texels lie in since, and each buffer reached (a texture in place over one
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 3bf453a..2b21944 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -280,6 +280,10 @@ pub(crate) struct WorkState {
+     /// OneiOS (rt patch 0065): the fence-waiter thread runs (`Done::fenced`), so `reached`
+     /// moves as the GPU's work ends, whatever the completion thread is in.
+     fenced: bool,
++    /// OneiOS (rt patch 0066): the last use of each object, by the lane its submission would
++    /// take (`crate::lane`), and the list a submission's objects are gathered into.
++    lanes: crate::lane::Lanes,
++    lane_keys: Vec<u64>,
+     /// OneiOS (rt patch 0063): where the last submission's share of the device's `VkQueue`
+     /// began, in the nanoseconds of expected GPU run its queues' shares are counted in
+     /// (`QueueInner::served`, [`capped`]).
+@@ -731,6 +735,8 @@ impl Work {
+                 progress: 0,
+                 reached: 0,
+                 fenced: false,
++                lanes: crate::lane::Lanes::default(),
++                lane_keys: Vec::new(),
+                 served: 0,
+                 carried: VecDeque::new(),
+                 uploaded: 0,
+@@ -2451,6 +2457,27 @@ impl WorkState {
+             .extend((batch.finished.iter()).map(|(_, pending, _)| (pending.seq, pending.value)));
+         self.yield_marks();
+         let uploads = self.take_uploads(core, released, value, through);
++        // OneiOS (rt patch 0066): where it would go with a second, lower `VkQueue`, counted
++        // (`crate::lane`). It goes to the device's one queue as before.
++        let fifo = &self.fifos[index];
++        let head =
++            (fifo.entries.front().filter(|_| partial)).and_then(|entry| entry.pending.as_ref());
++        let kinds = batch.lane_use(head, &mut self.lane_keys);
++        let bulk = crate::lane::bulk(fifo.queue.expected_run());
++        let (placed, cross) =
++            (self.lanes).place(bulk, kinds, &self.lane_keys, value, self.reached.max(core.done.reached()));
++        let run = match batch.run {
++            u64::MAX => 0,
++            run => run,
++        };
++        (core.counters).lane_census(&crate::lane::Lanes::counts(
++            placed,
++            cross,
++            bulk,
++            kinds,
++            run,
++            !uploads.is_empty(),
++        ));
+         Some((value, uploads, batch))
+     }
+ 
+@@ -2481,6 +2508,66 @@ impl WorkState {
+ }
+ 
+ impl Batch {
++    /// OneiOS (rt patch 0066): what the lanes ask of a submission (`crate::lane`): what makes
++    /// it not plain (`crate::lane::Kind`, 0 where plain), and into `keys`, emptied first, the
++    /// objects its command buffers keep, `head` being its queue's head where it holds segments
++    /// of it. A command buffer with segments in several submissions counts whole in each.
++    fn lane_use(&self, head: Option<&Pending>, keys: &mut Vec<u64>) -> u8 {
++        use crate::lane::Kind;
++        keys.clear();
++        let mut kinds = 0;
++        let copies = !(self.copy_ins.is_empty()
++            && self.overs.is_empty()
++            && self.backs.is_empty()
++            && self.written.is_empty()
++            && self.wrote.is_empty()
++            && self.reached.is_empty());
++        if copies {
++            kinds |= Kind::COPY;
++        }
++        if !self.planes.is_empty() {
++            kinds |= Kind::PRESENT;
++        }
++        let pendings = (self.finished.iter())
++            .filter(|(_, _, error)| error.is_none())
++            .map(|(_, pending, _)| pending)
++            .chain(head);
++        for pending in pendings {
++            let gpu = &pending.gpu;
++            if gpu.managed || !gpu.images.is_empty() {
++                kinds |= Kind::COPY;
++            }
++            if !gpu.fences.is_empty() || !gpu.blocks.is_empty() {
++                kinds |= Kind::ORDER;
++            }
++            for segment in &gpu.segments {
++                if !(segment.waits.is_empty() && segment.signals.is_empty()) {
++                    kinds |= Kind::EVENT;
++                }
++                if !(segment.binary.is_empty() && segment.planes.is_empty()) {
++                    kinds |= Kind::PRESENT;
++                }
++                let copies = !(segment.overs.uses_none()
++                    && segment.managed_written.is_empty()
++                    && segment.managed_wrote.is_empty()
++                    && segment.managed_reached.is_empty());
++                if copies {
++                    kinds |= Kind::COPY;
++                }
++                if segment.aliased.is_some() {
++                    kinds |= Kind::ORDER;
++                }
++            }
++            for texture in gpu.kept.textures.iter() {
++                let (image, buffer) = texture.lane_keys();
++                keys.push(image);
++                keys.extend(buffer);
++            }
++            keys.extend(gpu.kept.buffers.iter().map(|buffer| buffer.lane_key()));
++        }
++        kinds
++    }
++
+     /// Whether a command buffer of its queue that leads joins it, the queue's expected run being
+     /// `run` and `retired` of its command buffers retired: while it holds fewer than [`GROUP`],
+     /// as [`joins`] answers.
+diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+index 644b722..5ca6dd8 100644
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs
+@@ -2707,6 +2707,64 @@ pub(crate) mod on_device {
+         });
+     }
+ 
++    /// OneiOS (rt patch 0066). The lane census counts each submission by where it would go with
++    /// a second, lower `VkQueue`, and sends it to the device's one queue as before: a plain
++    /// fill of a queue none of whose command buffers retired (bulk) would go low; one of a
++    /// queue whose expected run is under 1 ms stays first, and where it uses the buffer the low
++    /// one still in flight filled, it would wait for the low lane (a cross). The completion
++    /// thread is parked in a handler, so the first fill is in flight as the second goes.
++    #[test]
++    fn every_device_counts_where_a_submission_would_go_with_a_low_lane() {
++        each_device("command_lane_census", |name, _, device| {
++            let mut arena = Arena::new(&device);
++            let buffer = arena.buffer();
++            let (bulk, short, parked_queue) = (queue(&device), queue(&device), queue(&device));
++
++            let park = Arc::new(std::sync::Barrier::new(2));
++            let round = parked_queue.command_buffer().expect("a command buffer");
++            (round.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
++            let parked = Arc::clone(&park);
++            (round.add_completed_handler(move |_| {
++                parked.wait();
++                parked.wait();
++            }))
++            .expect("a handler");
++            round.commit().expect("a commit");
++            park.wait();
++            let mut release = Release::of(&park);
++            let before = device.counters().metrics().lane_census;
++            let first = queue_fill(&bulk, &buffer, 1);
++            within(name, || first.status() != CommandBufferStatus::Committed);
++            let second = short.command_buffer().expect("a command buffer");
++            second.queue().set_run_for_test(300_000);
++            fill(&second, &buffer, 2);
++            second.commit().expect("a commit");
++            within(name, || second.status() != CommandBufferStatus::Committed);
++            let now = device.counters().metrics().lane_census;
++            let added: Vec<u64> = now.iter().zip(&before).map(|(now, before)| now - before).collect();
++            use crate::lane::Census;
++            assert_eq!(
++                [Census::ALL, Census::BULK, Census::LOW, Census::NOT_PLAIN, Census::KEPT]
++                    .map(|word| added[word]),
++                [2, 1, 1, 0, 0],
++                "{name}: the bulk queue's fill would go low, the short queue's stays first"
++            );
++            let crossed = (added[Census::CROSS], added[Census::CROSS_FIRST]);
++            let fenced = device.core().done.fenced();
++            assert!(
++                crossed == (1, 1) || (fenced && crossed == (0, 0)),
++                "{name}: the short queue's fill uses the buffer of the low one in flight \
++                 (or the GPU had ended it): {crossed:?}"
++            );
++            release.now();
++            for command_buffer in [&first, &second, &round] {
++                finished(name, command_buffer);
++            }
++            assert_eq!(word(&buffer), 2, "{name}");
++            drop((first, second, round, buffer, arena, bulk, short, parked_queue, device));
++        });
++    }
++
+     #[test]
+     fn every_device_sends_a_host_wait_as_the_gpu_frees_a_place_of_the_bound() {
+         a_host_wait_under_the_bound("command_bound_wait_fenced", true);
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 3a0779e..ee35be0 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4179,6 +4179,17 @@ impl Transfer {
+     }
+ }
+ 
++impl TextureInner {
++    /// OneiOS (rt patch 0066): what a submission that keeps it uses, as the lanes stamp it
++    /// (`crate::lane`): its image, a view's being its parent's, and the buffer its bytes lie
++    /// in, where it is a texture over one.
++    pub(crate) fn lane_keys(&self) -> (u64, Option<u64>) {
++        let image = (self.view.as_ref()).map_or(self.id, |view| view.parent.id);
++        let buffer = self.named.as_ref().map(|named| named.buffer.lane_key());
++        (u64::from(image) | 1 << 32, buffer)
++    }
++}
++
+ impl TextureInner {
+     /// Checks a copy of `region` of `level` and `slice` with `len` bytes, rows `bytes_per_row`
+     /// and images `bytes_per_image` apart. `None` for an empty region, which copies nothing.

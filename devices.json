@@ -322,6 +322,156 @@
       ],
       "takeover": false,
       "tested": false
+    },
+    {
+      "devices": [
+        "a35x"
+      ],
+      "images": [
+        "20F66"
+      ],
+      "label": "Galaxy A35 5G (SM-A356B, Exynos 1380)",
+      "models": [
+        "SM-A356B"
+      ],
+      "name": "galaxy-a35",
+      "note": "Experimental hosted-only Galaxy A35 5G (SM-A356B, Exynos 1380): iOS 16.5 (20F66), 2D display. A contributor reached the lock screen; touch and return to One UI still need verification.",
+      "platforms": [
+        "s5e8835",
+        "erd8835"
+      ],
+      "socs": [
+        "s5e8835"
+      ],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "dm2q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy S23+ (SM-S916, SM8550)",
+      "models": [
+        "SM-S916"
+      ],
+      "name": "galaxy-s23-plus",
+      "platforms": [],
+      "socs": [],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "dm3q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy S23 Ultra (SM-S918, SM8550)",
+      "models": [
+        "SM-S918"
+      ],
+      "name": "galaxy-s23-ultra",
+      "platforms": [],
+      "socs": [],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "b5q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy Z Flip5 (SM-F731, SM8550)",
+      "models": [
+        "SM-F731"
+      ],
+      "name": "galaxy-flip5",
+      "platforms": [],
+      "socs": [],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "b7r",
+        "b7q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy Z Flip7 (SM-F766)",
+      "models": [
+        "SM-F766"
+      ],
+      "name": "galaxy-flip7",
+      "platforms": [],
+      "socs": [],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "q5q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy Z Fold5 (SM-F946, SM8550)",
+      "models": [
+        "SM-F946"
+      ],
+      "name": "galaxy-fold5",
+      "platforms": [],
+      "socs": [],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "q6q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy Z Fold6 (SM-F956, SM8650)",
+      "models": [
+        "SM-F956"
+      ],
+      "name": "galaxy-fold6",
+      "platforms": [],
+      "socs": [],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "q7q"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy Z Fold7 (SM-F966, SM8750)",
+      "models": [
+        "SM-F966"
+      ],
+      "name": "galaxy-fold7",
+      "platforms": [],
+      "socs": [],
+      "takeover": false,
+      "tested": false
     }
   ],
   "images": [

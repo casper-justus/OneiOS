@@ -1,7 +1,7 @@
 use super::*;
 
 /// A minimal signed arm64e Mach-O for addon validation and CDHash tests.
-fn signed_manager() -> Vec<u8> {
+pub(super) fn signed_manager() -> Vec<u8> {
     let payload = b"oneios-init test code";
     let ident = b"org.oneios.test.oneios-init\0";
     let hash_offset = 44 + ident.len() as u32;

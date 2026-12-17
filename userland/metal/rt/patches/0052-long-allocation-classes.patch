@@ -1,0 +1,260 @@
+# A long allocation serves every take of its size class (OneiOS zm55). A take longer than the
+# pool's unit makes an allocation of its own length, which serves only later takes of exactly that
+# length (Allocation::serves). iOS 27's camera stitches the two lenses' previews through Core Image
+# during a lens switch's zoom, and the intermediate images' size changes every frame: each frame's
+# took an allocation of its own (cameracaptured's unit is 4 MiB, so a 1920x1440 RGBA8 image is a
+# long allocation), and with the client's 16 MiB idle cap a freed one went at once. zm55: 125-361
+# host allocations made and freed a 10 s at 2.7-4.8 ms each (the virtio GPU's blob, then the
+# guest's zeroed pages), and the preview fell to 1.5-6 fps for 4-6 s after each switch. Now:
+# - DeviceOptions::long_steps (0 by default: off, as before): a take longer than the unit rounds
+#   its length up to the next of that many classes between two powers of two
+#   (memory::long_class: the next multiple of p / steps, p the largest power of two not past the
+#   length), so an idle long allocation serves every take of its class. 8 makes each long
+#   allocation at most 12.5% longer than its take. Unit takes are unchanged.
+# Tests: tests/memory.rs a_long_take_rounds_up_to_its_class (the classes, their bound, a class is
+# its own class, no overflow) and, on a device, every_device_takes_a_long_block_of_its_class_again
+# _with_long_steps (Shared takes of 17.5 and 18 MiB: one allocation and a long reuse with 8 steps,
+# two allocations with 0). README.md: the long allocations line.
+# (OneiOS userland/metal/rt/README.md, its 0052 row; docs/gpu.md, "A lens switch's allocations".)
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 3172882..5262f89 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -261,10 +261,14 @@ in its memory.
+   16 MiB made for itself, serves only later takes of exactly its length:
+   `Metrics::shared_long_reuses` and `private_long_reuses` count them, and
+   `Gauges::shared_long_reused_bytes` and `private_long_reused_bytes` the bytes of long allocations
+-  that hold such a block. Where no free range fits, a take is the start of an allocation made in
+-  the call, of `MemoryClass::block_len` (16 MiB of either class) or the block's length where that
+-  is longer, up to the device's `maxMemoryAllocationSize` and `maxBufferSize` (`Limit::BlockLen`
+-  past them). Its rest serves later takes.
++  that hold such a block. With `DeviceOptions::long_steps` (0 by default: off) a take longer
++  than the unit rounds up to the next of that many classes between two powers of two (8: an eighth
++  of a power of two apart, at most 12.5% longer), so a long allocation serves every later take of
++  its class: a camera's intermediate images change size every frame of a zoom. Where no free
++  range fits, a take is the start of an allocation made in the call, of `MemoryClass::block_len`
++  (16 MiB of either class) or the block's length where that is longer, up to the device's
++  `maxMemoryAllocationSize` and `maxBufferSize` (`Limit::BlockLen` past them). Its rest serves
++  later takes.
+ - `Device::new` makes one allocation of each class before it returns. After that the block-maker
+   thread makes a class's next allocation of 16 MiB, off every caller's path, while the class holds
+   no wholly free unit (an allocation of 16 MiB that no block holds), and at no other time. So a
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 6d31765..f4d0e55 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -550,6 +550,15 @@ pub struct DeviceOptions {
+     /// as before the patch. False, the default: it lies in the heap's Shared block where the
+     /// image takes that memory type (`Device::new_heap_texture`). The off switch of the patch.
+     pub shared_heap_textures_refused: bool,
++    /// OneiOS (rt patch 0052): the steps between two powers of two that a take longer than the
++    /// pool's unit rounds its length up to ([`memory::long_class`]), so a long allocation, which
++    /// serves only takes of its own length, serves every take of its class once idle: 8 makes the
++    /// classes an eighth of a power of two apart (each long allocation at most 12.5% longer than
++    /// its take). 0, the default: each long allocation is its take's length, as before the patch.
++    /// A camera's preview stitcher and Core Image intermediates change size every frame of a lens
++    /// switch's zoom, and each frame's took an allocation of its own (OneiOS zm55: 125-361 host
++    /// allocations made and freed a 10 s, 2.7-4.8 ms each, the preview at 1.5-6 fps).
++    pub long_steps: u64,
+     /// For the device tests: what the block-maker thread does with the internals asked of it,
+     /// from its first work on.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -946,6 +955,7 @@ impl Device {
+             counters.clone(),
+             granularity,
+             alignment,
++            options.long_steps,
+         );
+         let submit_calls = Arc::new(SubmitCalls::new(counters.clone()));
+         let live = instance.teardowns().live();
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index aac887c..27ac489 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -901,6 +901,10 @@ pub(crate) struct Pool {
+     alignment: u64,
+     /// The process's footprint ([`Footprint::get`]): whether the idle rule frees the reserve too.
+     footprint: Footprint,
++    /// OneiOS (rt patch 0052): the steps a take longer than the unit rounds its length up to
++    /// between two powers of two ([`long_class`], [`DeviceOptions::long_steps`](crate::DeviceOptions::long_steps));
++    /// 0 keeps each long allocation at its take's length, as before.
++    long_steps: u64,
+     /// For the device tests: each idle allocation the block-maker thread freed, as when it became
+     /// idle, when its free began and when it ended, in nanoseconds of
+     /// [`host_time`](crate::host_time).
+@@ -1155,6 +1159,7 @@ impl Pool {
+         counters: Counters,
+         granularity: u64,
+         alignment: u64,
++        long_steps: u64,
+     ) -> Pool {
+         Pool {
+             state: Mutex::new(State {
+@@ -1189,6 +1194,7 @@ impl Pool {
+             granule: GRANULE.max(granularity.next_power_of_two()),
+             alignment,
+             footprint: Footprint::get(),
++            long_steps,
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             frees: Mutex::new(Vec::new()),
+         }
+@@ -1370,6 +1376,12 @@ impl Pool {
+         site: Site,
+     ) -> Result<Memory, Error> {
+         let started = crate::host_time();
++        // A take longer than the unit rounds up to its class (rt 0052), so an idle long allocation
++        // of the class serves it: a camera's intermediate images change size every frame of a zoom.
++        let len = match long_class(len, allocation_len(), self.long_steps) {
++            class if class <= max => class,
++            _ => len,
++        };
+         let (len, align) = self.shape(len, max)?;
+         let index = class.index();
+         let mut state = self.lock();
+@@ -1875,6 +1887,22 @@ impl Allocation {
+     }
+ }
+ 
++/// OneiOS (rt patch 0052): the length a take of `len` bytes asks of the pool where `steps` is not
++/// 0 and `len` is longer than `unit`: `len` rounded up to the next multiple of `p / steps`, `p` the
++/// largest power of two not past `len`, so the lengths between two powers of two fall in `steps`
++/// classes and a take's length grows by less than `1 / steps` of itself. A long allocation serves
++/// only a take of its own length ([`Allocation::serves`]): with classes, the takes whose lengths
++/// round to its own. `len` itself where `steps` is 0, where `len` is not longer than `unit` (a unit
++/// allocation serves any take that fits), and where the rounding would overflow.
++pub(crate) fn long_class(len: u64, unit: u64, steps: u64) -> u64 {
++    if steps == 0 || len <= unit {
++        return len;
++    }
++    let power = 1u64 << (63 - len.leading_zeros());
++    len.checked_next_multiple_of((power / steps).max(1))
++        .unwrap_or(len)
++}
++
+ /// A block's length for `len` bytes: `len` (at least 1) rounded up to `granule`, a power of two.
+ ///
+ /// Err: [`Limit::BlockLen`] past `max`, the device's longest allocation and buffer.
+diff --git a/crates/metal2vulkan-runtime/src/tests/memory.rs b/crates/metal2vulkan-runtime/src/tests/memory.rs
+index 95a9ac9..9766e87 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memory.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memory.rs
+@@ -13,7 +13,7 @@
+ //! teardown frees everything with the gauges at zero.
+ 
+ use crate::fill::{plan, Plan};
+-use crate::memory::{base_align, idle_due, round, IDLE_AGE_NANOS};
++use crate::memory::{base_align, idle_due, long_class, round, IDLE_AGE_NANOS};
+ use crate::{Error, Limit};
+ 
+ #[test]
+@@ -109,6 +109,60 @@ fn the_idle_clock_is_due_at_the_idle_age() {
+     assert_eq!(idle_due(u64::MAX, 0), Some(u64::MAX), "no overflow");
+ }
+ 
++/// rt 0052: a take longer than the unit rounds up to the next of `steps` classes between two
++/// powers of two, less than `1 / steps` of itself; one not longer than the unit, or with no steps,
++/// keeps its length.
++#[test]
++fn a_long_take_rounds_up_to_its_class() {
++    const MIB: u64 = 1 << 20;
++    let unit = 4 * MIB;
++    assert_eq!(
++        long_class(10 * MIB + 1, unit, 0),
++        10 * MIB + 1,
++        "no steps: as before"
++    );
++    assert_eq!(long_class(3 * MIB, unit, 8), 3 * MIB, "within the unit");
++    assert_eq!(long_class(unit, unit, 8), unit, "the unit itself");
++    // 8 steps between 8 and 16 MiB are 1 MiB apart; between 16 and 32 MiB, 2 MiB.
++    assert_eq!(
++        long_class(8 * MIB, unit, 8),
++        8 * MIB,
++        "a power of two is its own class"
++    );
++    assert_eq!(long_class(8 * MIB + 1, unit, 8), 9 * MIB);
++    assert_eq!(
++        long_class(1920 * 1382 * 4, unit, 8),
++        11 * MIB,
++        "an RGBA8 image of 1920 x 1382"
++    );
++    assert_eq!(long_class(35 * MIB / 2, unit, 8), 18 * MIB);
++    assert_eq!(long_class(18 * MIB, unit, 8), 18 * MIB);
++    assert_eq!(
++        long_class(1920 * 1382 * 8, unit, 8),
++        22 * MIB,
++        "an RGBA16Float one"
++    );
++    assert_eq!(
++        long_class(17 * MIB, unit, 4),
++        20 * MIB,
++        "4 steps between 16 and 32 MiB"
++    );
++    assert_eq!(
++        long_class(u64::MAX - 1, unit, 8),
++        u64::MAX - 1,
++        "no overflow"
++    );
++    for len in (unit + 1..64 * MIB).step_by(77_777) {
++        let class = long_class(len, unit, 8);
++        assert!(class >= len && (class - len) * 8 < len, "{len}: {class}");
++        assert_eq!(
++            long_class(class, unit, 8),
++            class,
++            "{len}: a class is its own class"
++        );
++    }
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod on_device {
+     use crate::device::lock;
+@@ -1190,6 +1244,49 @@ mod on_device {
+         }
+     }
+ 
++    /// rt 0052: with the long classes on (`DeviceOptions::long_steps` 8), a long allocation given
++    /// back serves the next take of another length of its class: Shared takes of 17.5 MiB and then
++    /// 18 MiB (both 18 MiB, the class an eighth of 16 MiB above 16 MiB; the unit is 16 MiB) make
++    /// one allocation, and the second is a long reuse. With them off (0, the default), the second
++    /// makes an allocation of its own, as before.
++    #[test]
++    fn every_device_takes_a_long_block_of_its_class_again_with_long_steps() {
++        const MIB: u64 = 1 << 20;
++        let instance = crate::tests::validation::instance(&[]);
++        let devices = devices_of_the_cfgs_kind(&instance);
++        assert!(!devices.is_empty(), "no device of this cfg's kind");
++        for (name, physical) in &devices {
++            for (steps, second) in [(8, (0, 1)), (0, (1, 0))] {
++                let hook = Arc::new(Hook::default());
++                let options = DeviceOptions {
++                    block_mappings: Some(Arc::clone(&hook) as Arc<dyn BlockMappings>),
++                    long_steps: steps,
++                    ..DeviceOptions::default()
++                };
++                let device = (Device::new(physical, options))
++                    .unwrap_or_else(|error| panic!("{name}: {error}"));
++                device.core().pool.await_internals();
++                let counters = device.counters();
++                let reuses = counters.metrics().shared_long_reuses;
++                let mut made = Vec::new();
++                for len in [35 * MIB / 2, 18 * MIB] {
++                    let allocations = counters.metrics().consumer_allocations;
++                    let block = (device.take_block(MemoryClass::Shared, len))
++                        .unwrap_or_else(|error| panic!("{name}: steps {steps}: {len}: {error}"));
++                    device.release_block(block).expect("a release");
++                    made.push(counters.metrics().consumer_allocations - allocations);
++                }
++                assert_eq!(
++                    (made, counters.metrics().shared_long_reuses - reuses),
++                    (vec![1, second.0], second.1),
++                    "{name}: steps {steps}: allocations each take made, and long reuses"
++                );
++                drop(device);
++                assert_each_unmapped_once(name, &hook);
++            }
++        }
++    }
++
+     /// Checks each free of `frees` (when its allocation became idle, when its free began and
+     /// ended) began at its idle age or after, and after the free before it ended: one at a time.
+     /// How long past its idle age a free begins is a time, which this suite does not judge: the

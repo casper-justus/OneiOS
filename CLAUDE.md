@@ -34,10 +34,8 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > with a background task and wait for its completion notice; follow a live log with `oneios-tool phone log --follow`
 > under a filter. Never a polling loop, in the foreground or the background.
 
-> **Wait with the Monitor tool, never `tmux wait-for` (2026-11-25).** A long job (release, build, tests) runs in tmux
-> with its output in a log file; follow it with the Monitor tool on `tail -n 0 -F LOG | grep --line-buffered -E
-> "<progress>|<the end line>|error|FAILED"` (every end, the failures too, not only success), and read the log when
-> its end line arrives. No `tmux wait-for` in the foreground or in a background task, no `sleep`.
+> **Follow long jobs via logs, not polling (2026-11-25).** Use the environment's job monitor when available.
+> Read the result and exit status before reporting success or failure.
 
 > **Always skip the tests lane in releases (2026-12-11).** Build releases with
 > `scripts/release/release.sh VERSION --skip-tests`: host tests are run and fixed separately before the release,
@@ -100,6 +98,13 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
   chains concisely—avoid large verbatim disassembly dumps and EL2/RKP bypass framing so automated safety classifiers do
   not interrupt the session.
 
+- **Never commit or push combined patches (2026-12-15).** Keep each logical change in a separate, reviewable
+  patch. Never squash a patch series into one diff, including during dependency updates, rebases or conflict
+  resolution. The `oneios-tool` build workflow must fetch or reuse the pinned upstream series and apply the
+  patches individually in a deterministic order. Keep local adaptations separate, record which upstream patches
+  they replace, and skip patches already included in the pinned source. If the workflow cannot apply the series,
+  fix the workflow or the affected individual patches. Verify the series applies cleanly from the pinned base
+  before committing or pushing. Any temporary combined diff must stay in ignored build output.
 - **One Rust build interface (2026-12-04).** Every new build step and its orchestration belongs in the Rust
   `tools/oneios-tool` crates. Do not add a Bash, Python, or second-language build entry point, and do not leave two
   competing ways to build the same component. Each component must work both as a standalone
@@ -116,7 +121,12 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
   and anything built from them stay in `out/` and `inputs/` (git-ignored). `oneios-tool build package` refuses them.
 - **The way back to One UI must always work.** xnuhost and its helpers never grab the side keys (event0, event2,
   event4), run realtime threads, leave their namespace or cgroup, lower their OOM score, write under `/sys/power`, or
-  reboot (`oneos/interface.md`). Phone tools run as root beside One UI and restore what they change.
+  reboot (`oneos/interface.md`). Phone tools run as root beside One UI and restore what they change. The one
+  exception (owner decision 2026-12-12): realtime only in `--mode ikernel`, only for the threads iOS itself marks
+  realtime (Mach time-constraint, realtime USER_INTERACTIVE), SCHED_FIFO in the bounded band 1..40 (`RLIMIT_RTPRIO`,
+  `CAP_SYS_NICE` dropped), `RLIMIT_RTTIME` 200 ms, the kernel's RT throttling kept (`sched_rt_runtime_us` read, never
+  written), and xnuhost's return guard alone above the band (FIFO 50); `ikernel-realtime=0` turns it off
+  (`runtime/xnuhost/src/ikernel_host/realtime.rs`).
 - Do not send the owner's email address to any service.
 
 ## Keep the docs up to date (same commit)
@@ -184,7 +194,7 @@ not; mark guesses as guesses.
 
 ## The phone
 
-Drive the phone directly on this Linux build laptop via local `adb` (USB or wireless ADB; check `adb devices -l` and
+Use an authorized test phone connected to your chosen host via `adb` (USB or wireless; check `adb devices -l` and
 `adb mdns services`) and `oneios-tool phone` (`status`, `switch --version-code N`, `return`, `stage
 runtime|runtime-asis|image`, `manifest DIR --stage`, `conf show|push|set|unset|clear`, `sums`, `log [--follow] [--grep] [--pen]`, `pull-log`,
 `display-restart`, `touch`, `pen`, `backlight`, `cpu`, `hw`, `procs`), `oneios-tool app` and `cycle`. Use adb only where the CLI has

@@ -1,0 +1,783 @@
+# A two-plane texture over a named surface decodes once per change of its bytes, not once a
+# submission (OneiOS zm59/zm60). rt copies a texture over a buffer that has an image of its own
+# into that image in the leading upload of every submission that uses it ("in, once a
+# submission"), so iOS 27's camera, whose preview samples each picture from several command
+# buffers, decoded 1860-3970 two-plane surfaces in 10 s for 9-30 pictures a second (GT cp), and
+# its preview ran at 3-6.5 fps. With DeviceOptions::surface_copies_kept (off by default) such a
+# texture keeps the exported block's rule (crate::over::ExportedOvers): it copies in at its first
+# use and again only after a submitted write of its bytes, a view of another conversion used the
+# shared image (rt 0049), or Buffer::host_writes_done, which the consumer calls after the host
+# wrote the bytes (OneiOS's frontend: when the surface's IOSurface seed moved). ExportedOvers::takes
+# now weighs every live texture over the image, and imported blocks carry the addressed flag, so
+# an unbound write owes their copies only once an address of them went out. A use that needs no
+# decode counts in Metrics::over_copies_kept. The work lock's contended takes count in
+# Metrics::work_lock_waits and work_lock_wait_nanos (try_lock first: an uncontended take costs
+# nothing more), for the GL row.
+# zm61 (the first version on the phone) showed the wide camera's preview with the ultra-wide's
+# pictures: one copy settled every texture over a shared image, including those over another
+# import of the surface, and the image's last decode stood for any texture of the same conversion.
+# A copy is now kept only where the image's last copy in made the same conversion of the same
+# bytes (OverCopy::same_source: buffer, span, range, region, planes' addresses and rows): when in
+# doubt, it decodes. The submit thread's time is split for the GS row: closing each submission
+# under the work lock, running the scheduled handlers before it, the submission itself, and the
+# copies in recorded in it (Metrics::submission_close_nanos, submission_handler_nanos,
+# submission_work_nanos, copy_in_record_nanos). Tests: lavapipe
+# every_device_copies_a_surface_texture_in_only_after_its_bytes_change (both settings),
+# every_device_copies_a_shared_surface_image_in_again_after_another_import_decoded (fails without
+# same_source: the second import's first use kept the first's picture), rt unit tests 245/245.
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 5262f89..14ff89e 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -1342,6 +1342,20 @@ no handle of its own, and each import holds the Direct3D 11 texture's payload un
+   7096fa7de3, which copied a texture over any import), all 13,613 such copies (228.6 MiB) were of
+   textures over imported memory, 1.05 copies and 16 KB a frame on average over 13,005 frames and
+   78 copies in the worst one; no texture over a block of the runtime's own was copied.
++- With `DeviceOptions::surface_copies_kept` (off by default; OneiOS's camera daemon on the Galaxy
++  S25 Ultra sets it), a two-plane texture over a named surface (`YcbcrSpec::surface` not 0) keeps
++  the exported block's rule wherever its buffer is: one decode into its image after each change of
++  its bytes, not one a submission. The changes are its making, a submitted write of the bytes (a
++  GPU write the runtime tracked, or an unbound write once a device address of an imported block
++  went out), a view of another conversion that used the image, and `Buffer::host_writes_done`,
++  which the consumer calls after the host wrote the bytes and before it commits the command buffers
++  that read them (OneiOS calls it when the surface's IOSurface seed moved). A use that needs no
++  decode counts in `Metrics::over_copies_kept`. An image is kept only where its last decode made the same conversion of the same bytes
++  (`OverCopy::same_source`): the textures over two imports of one surface share an image (0049),
++  and each decodes its own again after the other did. Without the option every submission decodes, as
++  above. The camera's preview sampled each picture about ten times (zm59: 2,749 decodes in 10 s
++  for 9-30 pictures a second). Contended takes of the work lock count in
++  `Metrics::work_lock_waits` and `work_lock_wait_nanos`.
+ - On the NVIDIA cards we measured in Thunderbolt enclosures, freeing host-visible memory takes
+   about 1.1 ms per MiB and holds any submit of the same process for its length; on an internal
+   NVIDIA card the same free takes about 0.5 ms per 16 MiB. rt frees one idle allocation at a time,
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index c75edca..f69eebc 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -572,6 +572,23 @@ impl Buffer {
+         BufferObject::contents(self)
+     }
+ 
++    /// No Metal counterpart (OneiOS, rt patch 0053): the host wrote the buffer's bytes (a
++    /// surface's, through its own mapping), so each two-plane texture over them in an image of its
++    /// own takes its copy in at the next submission that leans on the leading copy for it
++    /// ([`DeviceOptions::surface_copies_kept`](crate::DeviceOptions::surface_copies_kept)). The
++    /// consumer calls it after the write and before it commits the command buffers that read the
++    /// bytes. Without the option it does nothing.
++    pub fn host_writes_done(&self) {
++        let core = self.device.core();
++        if !core.surface_copies_kept {
++            return;
++        }
++        let start = self.inner.offset;
++        let end = start + BufferObject::length(self);
++        core.work
++            .exported_changed(self.inner.block.memory.id, (start, end));
++    }
++
+     /// No Metal counterpart: the block the buffer is in.
+     pub fn block(&self) -> BlockId {
+         self.inner.block.memory.id
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 8c48fc5..b8ba66b 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -365,10 +365,12 @@ pub(crate) enum Metric {
+     RenderPassBarrierSplits,
+     /// [`Metrics::converted_images_freed`] (rt patch 0050).
+     ConvertedImagesFreed,
++    /// [`Metrics::over_copies_kept`] (rt patch 0053).
++    OverCopiesKept,
+ }
+ 
+ /// The number of [`Metric`]s.
+-const METRICS: usize = Metric::ConvertedImagesFreed as usize + 1;
++const METRICS: usize = Metric::OverCopiesKept as usize + 1;
+ 
+ /// Every [`Metric`], in its order: each at its own index.
+ const METRIC_ORDER: [Metric; METRICS] = [
+@@ -449,6 +451,7 @@ const METRIC_ORDER: [Metric; METRICS] = [
+     Metric::RenderPassSplits,
+     Metric::RenderPassBarrierSplits,
+     Metric::ConvertedImagesFreed,
++    Metric::OverCopiesKept,
+ ];
+ 
+ // Each metric of the order is at its own index.
+@@ -768,6 +771,12 @@ struct Atomics {
+     translation_nanos: AtomicU64,
+     submit_calls_over_100_ms: AtomicU64,
+     queue_lock_wait_nanos: AtomicU64,
++    work_lock_waits: AtomicU64,
++    work_lock_wait_nanos: AtomicU64,
++    submission_close_nanos: AtomicU64,
++    submission_handler_nanos: AtomicU64,
++    submission_work_nanos: AtomicU64,
++    copy_in_record_nanos: AtomicU64,
+     queue_lock_wait_max_nanos: AtomicU64,
+     /// Each [`Stage`]'s histogram, at its index, and its spans summed.
+     stages: [[AtomicU64; STAGE_BUCKETS]; 4],
+@@ -937,6 +946,7 @@ struct Atomics {
+     render_pass_splits: AtomicU64,
+     render_pass_barrier_splits: AtomicU64,
+     converted_images_freed: AtomicU64,
++    over_copies_kept: AtomicU64,
+     /// Each [`Part`]'s calls, at its index: their count, bytes, total and longest nanoseconds,
+     /// and those over each of [`OVER_NANOS`].
+     parts: [[AtomicU64; 7]; PARTS],
+@@ -1153,6 +1163,7 @@ impl Counters {
+             Metric::RenderPassSplits => &a.render_pass_splits,
+             Metric::RenderPassBarrierSplits => &a.render_pass_barrier_splits,
+             Metric::ConvertedImagesFreed => &a.converted_images_freed,
++            Metric::OverCopiesKept => &a.over_copies_kept,
+         }
+     }
+ 
+@@ -1337,6 +1348,30 @@ impl Counters {
+         a.queue_lock_wait_max_nanos.fetch_max(nanos, Relaxed);
+     }
+ 
++    /// A take of the work lock another thread held (rt patch 0053): `nanos` nanoseconds waited
++    /// ([`Metrics::work_lock_waits`]).
++    pub(crate) fn work_lock_wait(&self, nanos: u64) {
++        let a = &self.atomics;
++        a.work_lock_waits.fetch_add(1, Relaxed);
++        a.work_lock_wait_nanos.fetch_add(nanos, Relaxed);
++    }
++
++    /// The submit thread's work of one submission (rt patch 0053), in nanoseconds: its close
++    /// under the work lock, the scheduled handlers and endings run before it, and its submit
++    /// ([`Metrics::submission_work_nanos`] and the two before it).
++    pub(crate) fn submission(&self, close: u64, handlers: u64, work: u64) {
++        let a = &self.atomics;
++        a.submission_close_nanos.fetch_add(close, Relaxed);
++        a.submission_handler_nanos.fetch_add(handlers, Relaxed);
++        a.submission_work_nanos.fetch_add(work, Relaxed);
++    }
++
++    /// The recording of a submission's copies in and back of textures over a buffer in an image
++    /// of their own (rt patch 0053): `nanos` nanoseconds ([`Metrics::copy_in_record_nanos`]).
++    pub(crate) fn copy_in_record(&self, nanos: u64) {
++        self.atomics.copy_in_record_nanos.fetch_add(nanos, Relaxed);
++    }
++
+     /// A command buffer's span of `nanos` nanoseconds at `stage`, in its histogram and its sum
+     /// ([`Metrics::commit_to_scheduled`] and the three after it, and their `_nanos` sums).
+     pub(crate) fn stage(&self, stage: Stage, nanos: u64) {
+@@ -2029,6 +2064,12 @@ impl Counters {
+             translation_nanos: a.translation_nanos.load(Relaxed),
+             submit_calls_over_100_ms: a.submit_calls_over_100_ms.load(Relaxed),
+             queue_lock_wait_nanos: a.queue_lock_wait_nanos.load(Relaxed),
++            work_lock_waits: a.work_lock_waits.load(Relaxed),
++            work_lock_wait_nanos: a.work_lock_wait_nanos.load(Relaxed),
++            submission_close_nanos: a.submission_close_nanos.load(Relaxed),
++            submission_handler_nanos: a.submission_handler_nanos.load(Relaxed),
++            submission_work_nanos: a.submission_work_nanos.load(Relaxed),
++            copy_in_record_nanos: a.copy_in_record_nanos.load(Relaxed),
+             queue_lock_wait_max_nanos: a.queue_lock_wait_max_nanos.load(Relaxed),
+             commit_to_scheduled: stage(Stage::CommitToScheduled),
+             commit_to_scheduled_nanos: stage_nanos(Stage::CommitToScheduled),
+@@ -2243,6 +2284,7 @@ impl Counters {
+             render_pass_splits: a.render_pass_splits.load(Relaxed),
+             render_pass_barrier_splits: a.render_pass_barrier_splits.load(Relaxed),
+             converted_images_freed: a.converted_images_freed.load(Relaxed),
++            over_copies_kept: a.over_copies_kept.load(Relaxed),
+             takes: part(Part::Take),
+             take_lock_waits: part(Part::TakeLock),
+             take_makes: part(Part::TakeMake),
+@@ -2454,6 +2496,28 @@ pub struct Metrics {
+     /// [`Device::with_present_queue`](crate::Device::with_present_queue)'s, so a wait here is
+     /// also the submit thread's wait behind the consumer's presents.
+     pub queue_lock_wait_nanos: u64,
++    /// Takes of the submit side's work lock (`WorkState`: commits, the uploads' staging, the
++    /// submit thread's recording of each submission, its leading copies in among them) that found
++    /// another thread holding it (rt patch 0053); an uncontended take costs nothing more.
++    pub work_lock_waits: u64,
++    /// Their nanoseconds of [`host_time`](crate::host_time), in total.
++    pub work_lock_wait_nanos: u64,
++    /// The submit thread's nanoseconds of [`host_time`](crate::host_time) closing its
++    /// submissions under the work lock (rt patch 0053), in total: the command buffers' segments
++    /// gathered, the copies in each takes chosen.
++    pub submission_close_nanos: u64,
++    /// Its nanoseconds running, before each submission, the scheduled handlers of the command
++    /// buffers in it (the consumer's code: Metal's `addScheduledHandler:` blocks) and the endings
++    /// of those that ended unsubmitted (rt patch 0053), in total. No later submission goes
++    /// while they run.
++    pub submission_handler_nanos: u64,
++    /// Its nanoseconds in the submissions themselves (rt patch 0053): the uploads ended, the copies
++    /// in recorded, the flushes, the queue's lock taken and each `vkQueueSubmit2` made
++    /// ([`Metrics::submit_call_nanos`] the calls' own share), in total.
++    pub submission_work_nanos: u64,
++    /// Of those, the nanoseconds recording the copies in and back of textures over a buffer in
++    /// an image of their own (the two-plane decodes among them), in total (rt patch 0053).
++    pub copy_in_record_nanos: u64,
+     /// The longest such wait, in nanoseconds; a maximum since the device was made, so the
+     /// difference of two reads does not apply to it.
+     pub queue_lock_wait_max_nanos: u64,
+@@ -3444,6 +3508,11 @@ pub struct Metrics {
+     /// texture gone): against [`Gauges::converted_images`], whether the images come and go with
+     /// their textures or stay.
+     pub converted_images_freed: u64,
++    /// OneiOS (rt patch 0053): copies into a texture's image over a two-plane surface the leading
++    /// upload of a submission did not make, the image holding the bytes already
++    /// ([`DeviceOptions::surface_copies_kept`](crate::DeviceOptions::surface_copies_kept)): against
++    /// [`over_copies`](Self::over_copies), the decodes saved.
++    pub over_copies_kept: u64,
+     /// Takes from the pool on the consumer's threads, each whole: a block of
+     /// [`Device::take_block`](crate::Device::take_block) and a texture block, carved from a free
+     /// range or from an allocation the take made ([`take_makes`](Self::take_makes)); their bytes
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index f4d0e55..5c0aa0f 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -417,6 +417,8 @@ pub(crate) struct Core {
+     pub(crate) ycbcr_narrow: bool,
+     /// [`DeviceOptions::shared_heap_textures_refused`] (rt patch 0051).
+     pub(crate) shared_heap_textures_refused: bool,
++    /// [`DeviceOptions::surface_copies_kept`] (rt patch 0053).
++    pub(crate) surface_copies_kept: bool,
+     /// The compiled kernels by content, which every compute pipeline state of a content shares.
+     pub(crate) kernels: KernelMap,
+     /// The runtime's own kernels made so far (`crate::own`).
+@@ -546,6 +548,17 @@ pub struct DeviceOptions {
+     /// `RGB10A2Unorm`, half the bytes, every code exact ([`crate::ycbcr::held_format`]). False,
+     /// the default: in `RGBA16Float`, as before the patch.
+     pub ycbcr_narrow: bool,
++    /// OneiOS (rt patch 0053): a two-plane texture over a surface (`YcbcrSpec::surface` not 0)
++    /// takes its copy in only where an event changed its bytes, as one over an exported block does
++    /// (`crate::over::ExportedOvers`): its making, a submitted command's write of them, and the
++    /// consumer's [`Buffer::host_writes_done`](crate::Buffer::host_writes_done), which it calls
++    /// once the host wrote the surface's bytes and before it commits a command buffer that reads
++    /// them. Each copy not made counts in
++    /// [`Metrics::over_copies_kept`](crate::Metrics::over_copies_kept). False, the default: each
++    /// submission that uses the texture copies the planes in, as before the patch (Metal's Shared
++    /// rules, `crate::over`). OneiOS: cameracaptured's preview decoded each camera picture about
++    /// ten times (zm59: 2749 copies in 10 s for 9-30 pictures a second).
++    pub surface_copies_kept: bool,
+     /// OneiOS (rt patch 0051): a texture placed in a Shared heap is refused (`Gap::HeapTexture`),
+     /// as before the patch. False, the default: it lies in the heap's Shared block where the
+     /// image takes that memory type (`Device::new_heap_texture`). The off switch of the patch.
+@@ -948,7 +961,7 @@ impl Device {
+             })
+             .fold(0, |bits, (index, _)| bits | 1 << index);
+ 
+-        let work = Work::new();
++        let work = Work::new(counters.clone());
+         let alignment = memory::buffer_alignment(&device);
+         let pool = Pool::new(
+             options.block_mappings,
+@@ -1035,6 +1048,7 @@ impl Device {
+             ycbcr_share: options.ycbcr_share,
+             ycbcr_narrow: options.ycbcr_narrow,
+             shared_heap_textures_refused: options.shared_heap_textures_refused,
++            surface_copies_kept: options.surface_copies_kept,
+             kernels: KernelMap::new(),
+             own: crate::own::OwnKernels::default(),
+             ycbcr: crate::ycbcr::YcbcrPipeline::default(),
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 27ac489..0879917 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -710,9 +710,9 @@ pub(crate) struct Block {
+     /// after this one, so the block-maker thread destroys the sparse buffer before it frees any
+     /// of their memory, the last of them holding the release.
+     _chunks: Vec<Block>,
+-    /// Of an exported block: set once a public call hands out a device address of its memory
+-    /// ([`address_out`](Self::address_out)), which the textures over it read at each submission
+-    /// (`crate::over::ExportedOvers`).
++    /// Of an exported or imported block: set once a public call hands out a device address of its
++    /// memory ([`address_out`](Self::address_out)), which the textures over it read at each
++    /// submission (`crate::over::ExportedOvers`; an import's since rt 0053).
+     pub(crate) addressed: Option<Arc<AtomicBool>>,
+ }
+ 
+@@ -735,7 +735,7 @@ impl Block {
+     pub(crate) fn address_out(&self) {
+         let marked =
+             (self.addressed.as_ref()).is_some_and(|flag| !flag.swap(true, Ordering::Relaxed));
+-        if marked {
++        if marked && self.memory.exported() {
+             self.core.counters.count(Metric::ExportedBlocksAddressed);
+         }
+     }
+@@ -749,7 +749,9 @@ impl Block {
+             release: Mutex::new(release),
+             _under: None,
+             _chunks: Vec::new(),
+-            addressed: None,
++            // rt 0053: an import's flag too, for the textures over a surface it holds
++            // (`DeviceOptions::surface_copies_kept`).
++            addressed: Some(Arc::default()),
+         }
+     }
+ 
+@@ -2715,7 +2717,7 @@ pub(crate) fn sparse_block(
+         release: Mutex::new(None),
+         _under: None,
+         _chunks: chunks,
+-        addressed: None,
++        addressed: Some(Arc::default()),
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index b87a673..b72eeef 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -788,6 +788,10 @@ struct Exported {
+ #[derive(Default)]
+ pub(crate) struct ExportedOvers {
+     entries: Vec<Exported>,
++    /// rt 0053: each image's conversion its last copy in made (`OverCopy::same_conversion`): a
++    /// view of another conversion over the same image (an `_sRGB` view of a two-plane texture)
++    /// copies in again whatever its bytes, so the image never holds one view's decode for another.
++    converted: HashMap<vk::Image, OverCopy>,
+ }
+ 
+ impl ExportedOvers {
+@@ -830,18 +834,28 @@ impl ExportedOvers {
+     /// where an event owes it, settled where every such event runs ahead of that command buffer.
+     /// A texture over another block's buffer takes its copy, as the Shared rules have it.
+     pub(crate) fn takes(&mut self, copy: &OverCopy, through: u64) -> bool {
+-        let found = (self.entries.iter_mut())
+-            .find(|entry| entry.image == copy.image && entry.texture.strong_count() > 0);
+-        let Some(entry) = found else {
++        // rt 0053: textures over one surface share an image (rt 0049), each with its entry: the
++        // image owes its copy where any of them does, and all are settled by the one copy.
++        let mut found = false;
++        let mut owed = false;
++        for entry in (self.entries.iter_mut())
++            .filter(|entry| entry.image == copy.image && entry.texture.strong_count() > 0)
++        {
++            found = true;
++            if let Some(at) = entry.owed {
++                owed = true;
++                if at <= through {
++                    entry.owed = None;
++                }
++            }
++        }
++        if !found {
+             return true;
+-        };
+-        let Some(owed) = entry.owed else {
+-            return false;
+-        };
+-        if owed <= through {
+-            entry.owed = None;
+         }
+-        true
++        let converted = self.converted.insert(copy.image, *copy);
++        // Kept only where the image's last copy in made the same conversion of the same bytes:
++        // when in doubt, it decodes.
++        owed || !converted.is_some_and(|last| last.same_conversion(copy) && last.same_source(copy))
+     }
+ 
+     /// A submission went whose segments wrote `leans`: each texture whose bytes they changed owes
+@@ -852,12 +866,16 @@ impl ExportedOvers {
+     pub(crate) fn wrote(&mut self, leans: &Leans) {
+         self.entries
+             .retain(|entry| entry.texture.strong_count() > 0);
++        let entries = &self.entries;
++        (self.converted).retain(|image, _| entries.iter().any(|entry| entry.image == *image));
+         for entry in &mut self.entries {
+             let memory = entry.memory;
+             let changed = leans.untracked
+                 || (leans.unbound && entry.addressed.load(Relaxed))
+                 || leans.wrote.meets(memory)
+-                || (leans.backed.iter()).any(|&(span, by)| span.meets(memory) && by != entry.id);
++                || (leans.backed.iter()).any(|&(span, by)| span.meets(memory) && by != entry.id)
++                // rt 0053: a view of another conversion used the image within a segment
++                || leans.switched.contains(&entry.id);
+             if changed {
+                 entry.owed = Some(entry.owed.unwrap_or(0));
+             }
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 5b7dc40..52f3681 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -206,6 +206,8 @@ pub(crate) struct Work {
+     /// submission that left no upload unsent: they count against [`UPLOAD_BYTES`]. A texture's
+     /// release adds without the work lock, which its drop may run under.
+     released: AtomicU64,
++    /// The device's counters, for the work lock's contended takes (rt patch 0053).
++    counters: crate::counters::Counters,
+     /// For the device tests: a commit began its count of the wait for the work lock.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) counting: AtomicBool,
+@@ -657,8 +659,9 @@ enum Step {
+ }
+ 
+ impl Work {
+-    pub(crate) fn new() -> Work {
++    pub(crate) fn new(counters: crate::counters::Counters) -> Work {
+         Work {
++            counters,
+             state: Mutex::new(WorkState {
+                 fifos: Vec::new(),
+                 next_seq: 0,
+@@ -723,7 +726,18 @@ impl Work {
+     pub(crate) fn lock(&self) -> MutexGuard<'_, WorkState> {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         let began = crate::times::host_time();
+-        let state = lock(&self.state);
++        // rt 0053: a contended take is timed (`Metrics::work_lock_waits`), an uncontended one not.
++        let state = match self.state.try_lock() {
++            Ok(state) => state,
++            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
++            Err(std::sync::TryLockError::WouldBlock) => {
++                let asked = crate::times::host_time();
++                let state = lock(&self.state);
++                let waited = crate::times::host_time().saturating_sub(asked);
++                self.counters.work_lock_wait(waited);
++                state
++            }
++        };
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         waits::add(crate::times::host_time().saturating_sub(began));
+         state
+@@ -2157,7 +2171,15 @@ impl WorkState {
+         // bytes, and the batch's writes change those they meet (`crate::over::ExportedOvers`).
+         let through = batch.leads.last().copied().unwrap_or(0);
+         let exported = &mut self.exported;
+-        (batch.overs).retain(|copy| !copy.exported || exported.takes(copy, through));
++        let mut kept = 0;
++        (batch.overs).retain(|copy| {
++            let takes = !copy.exported || exported.takes(copy, through);
++            kept += u32::from(!takes);
++            takes
++        });
++        for _ in 0..kept {
++            core.counters.count(Metric::OverCopiesKept);
++        }
+         self.exported.wrote(&batch.leans);
+         // The copy-ins captured at or before the number of a command buffer that goes first in
+         // it, each ahead of the first such one, and the copies back owed to the textures over
+@@ -2521,14 +2543,25 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+             }
+             None => index,
+         };
++        // rt 0053: each phase of the submission timed (`Metrics::submission_work_nanos`).
++        let began = times::host_time();
+         let Some((value, uploads, batch)) = state.close(index, core, &work.released) else {
+             continue;
+         };
+         drop(state);
++        let closed = times::host_time();
+         // Scheduled handlers run here, with no lock held, before the submission they are in.
+         scheduled(&mut joined);
+         core.done.end_all(core, std::mem::take(&mut ended));
++        let handled = times::host_time();
+         submit(core, value, uploads, batch);
++        let submitted = times::host_time();
++        let since = |from: u64, to: u64| to.saturating_sub(from);
++        (core.counters).submission(
++            since(began, closed),
++            since(closed, handled),
++            since(handled, submitted),
++        );
+         sent = true;
+         state = work.lock();
+     }
+@@ -2814,12 +2847,14 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+         // SAFETY: the upload's command buffer is recording, and only this thread has it; the
+         // command buffers of the submission hold each texture, which holds its buffer, until it
+         // retires, and each image is in its home layout, any move there recorded before.
++        let recording = times::host_time();
+         unsafe {
+             let copies: Vec<OverCopy> = backs.iter().map(|(_, copy, _)| *copy).collect();
+             let cause = Metric::UploadBarriers;
+             over::record_side(core, last.command, &copies, false, cause);
+             over::record_side(core, last.command, &overs, true, cause);
+         }
++        (core.counters).copy_in_record(times::host_time().saturating_sub(recording));
+         (last.held).extend(backs.into_iter().map(|(_, _, image)| Held::Texture(image)));
+         record::barrier(device, last.command, Reach::Host);
+         core.counters.count(Metric::UploadBarriers);
+diff --git a/crates/metal2vulkan-runtime/src/tests/copy_over.rs b/crates/metal2vulkan-runtime/src/tests/copy_over.rs
+index 2247206..9f329f4 100644
+--- a/crates/metal2vulkan-runtime/src/tests/copy_over.rs
++++ b/crates/metal2vulkan-runtime/src/tests/copy_over.rs
+@@ -1319,4 +1319,219 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
+             (device.release_block(cpu)).unwrap_or_else(|e| panic!("{name}: {e}"));
+         });
+     }
++
++    /// rt 0053 (`DeviceOptions::surface_copies_kept`): a two-plane texture over a surface (one
++    /// named, `YcbcrSpec::surface` not 0) takes its copy in only where its bytes changed: its first
++    /// use, a use after `Buffer::host_writes_done`, a use after a submitted write of its bytes;
++    /// every other use keeps the image (`Metrics::over_copies_kept`). Without the option each
++    /// submission copies, as before.
++    #[test]
++    fn every_device_copies_a_surface_texture_in_only_after_its_bytes_change() {
++        for kept in [true, false] {
++            let options = move || crate::DeviceOptions {
++                surface_copies_kept: kept,
++                ..crate::DeviceOptions::default()
++            };
++            crate::tests::command::on_device::each_device_with(
++                "kept surface copies",
++                options,
++                |name, _, device| {
++                    let block = (device.take_block(MemoryClass::Shared, LEN))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    let buffer = (device.new_buffer(block.id, 0, LEN, None))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    write(
++                        &buffer,
++                        &(0..LEN).map(|i| (i % 251) as u8).collect::<Vec<_>>(),
++                    );
++                    let out_block = (device.take_block(MemoryClass::Shared, LEN))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    let out = (device.new_buffer(out_block.id, 0, LEN, None))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    (device.grant_indices(IndexClass::Texture, 4096, 1)).expect("a grant");
++                    let mut d = TextureDescriptor::new(
++                        TextureType::Type2D,
++                        PixelFormat::YCBCR84202P,
++                        WIDTH,
++                        HEIGHT,
++                    );
++                    d.usage = TextureUsage::SHADER_READ;
++                    let spec = crate::YcbcrSpec {
++                        luma_offset: 0,
++                        luma_bytes_per_row: 64,
++                        chroma_offset: 4096,
++                        chroma_bytes_per_row: 64,
++                        fourcc: 0x3432_3076,
++                        surface: 7,
++                    };
++                    let texture = (buffer.new_ycbcr_texture(&d, Some(4096), spec))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    let queue = device.new_command_queue(4).expect("a queue");
++                    let read = |cb: &CommandBuffer| {
++                        let mut encoder = cb.blit_command_encoder().expect("an encoder");
++                        let layout = BufferLayout {
++                            offset: 0,
++                            bytes_per_row: ROW * 2,
++                            bytes_per_image: 0,
++                        };
++                        (encoder.copy_from_texture_to_buffer(
++                            &texture,
++                            TexturePlace::default(),
++                            [WIDTH, HEIGHT, 1],
++                            &out,
++                            layout,
++                        ))
++                        .unwrap_or_else(|e| panic!("{name}: a read of the texture: {e}"));
++                        encoder.end_encoding();
++                    };
++                    let step = |what: &str, copied: bool| {
++                        let before = device.counters().metrics();
++                        run(name, &queue, read);
++                        let after = device.counters().metrics();
++                        let expected = if kept {
++                            (u64::from(copied), u64::from(!copied))
++                        } else {
++                            (1, 0)
++                        };
++                        assert_eq!(
++                            (
++                                after.over_copies - before.over_copies,
++                                after.over_copies_kept - before.over_copies_kept
++                            ),
++                            expected,
++                            "{name}: kept {kept}: {what}: copies in, and copies kept"
++                        );
++                    };
++                    step("the first use", true);
++                    step("a use with the bytes unchanged", false);
++                    step("once more", false);
++                    write(&buffer, &[9; 64]);
++                    buffer.host_writes_done();
++                    step("a use after a host write announced", true);
++                    step("a use after that", false);
++                    run(name, &queue, |cb| {
++                        let mut encoder = cb.blit_command_encoder().expect("an encoder");
++                        (encoder.fill_buffer(&buffer, 0..64, 3)).expect("a fill");
++                        encoder.end_encoding();
++                    });
++                    step("a use after a submitted write of its bytes", true);
++                    step("a use after that, again", false);
++                    drop(texture);
++                    (device.release_block(out_block)).unwrap_or_else(|e| panic!("{name}: {e}"));
++                    (device.release_block(block)).unwrap_or_else(|e| panic!("{name}: {e}"));
++                },
++            );
++        }
++    }
++
++    /// rt 0053 with rt 0049's shared images: two textures over one surface's two imports (a
++    /// camera pool's surface imported again, as the frontend does once the first import went)
++    /// share an image. Once the second decoded its bytes into it, the first copies its own in again
++    /// at its next use, unchanged bytes or not: a kept copy is only ever the image's last decode
++    /// of the same bytes (zm61: the wide camera's preview showed the ultra-wide's pictures).
++    #[test]
++    fn every_device_copies_a_shared_surface_image_in_again_after_another_import_decoded() {
++        let options = || crate::DeviceOptions {
++            surface_copies_kept: true,
++            ycbcr_share: true,
++            ..crate::DeviceOptions::default()
++        };
++        crate::tests::command::on_device::each_device_with(
++            "a shared surface image",
++            options,
++            |name, _, device| {
++                let made = |seed: u64| {
++                    let block = (device.take_block(MemoryClass::Shared, LEN))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    let buffer = (device.new_buffer(block.id, 0, LEN, None))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    write(
++                        &buffer,
++                        &(0..LEN)
++                            .map(|i| ((i * seed) % 251) as u8)
++                            .collect::<Vec<_>>(),
++                    );
++                    (block, buffer)
++                };
++                let (first_block, first) = made(1);
++                let (second_block, second) = made(7);
++                let out_block = (device.take_block(MemoryClass::Shared, LEN))
++                    .unwrap_or_else(|e| panic!("{name}: {e}"));
++                let out = (device.new_buffer(out_block.id, 0, LEN, None))
++                    .unwrap_or_else(|e| panic!("{name}: {e}"));
++                (device.grant_indices(IndexClass::Texture, 4096, 1)).expect("a grant");
++                let mut d = TextureDescriptor::new(
++                    TextureType::Type2D,
++                    PixelFormat::YCBCR84202P,
++                    WIDTH,
++                    HEIGHT,
++                );
++                d.usage = TextureUsage::SHADER_READ;
++                let spec = crate::YcbcrSpec {
++                    luma_offset: 0,
++                    luma_bytes_per_row: 64,
++                    chroma_offset: 4096,
++                    chroma_bytes_per_row: 64,
++                    fourcc: 0x3432_3076,
++                    surface: 7,
++                };
++                let over = |buffer: &Buffer| {
++                    (buffer.new_ycbcr_texture(&d, Some(4096), spec))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"))
++                };
++                let (a, b) = (over(&first), over(&second));
++                let queue = device.new_command_queue(4).expect("a queue");
++                let read = |texture: &Texture, what: &str, copied: bool| {
++                    let before = device.counters().metrics();
++                    run(name, &queue, |cb| {
++                        let mut encoder = cb.blit_command_encoder().expect("an encoder");
++                        let layout = BufferLayout {
++                            offset: 0,
++                            bytes_per_row: ROW * 2,
++                            bytes_per_image: 0,
++                        };
++                        (encoder.copy_from_texture_to_buffer(
++                            texture,
++                            TexturePlace::default(),
++                            [WIDTH, HEIGHT, 1],
++                            &out,
++                            layout,
++                        ))
++                        .unwrap_or_else(|e| panic!("{name}: a read of the texture: {e}"));
++                        encoder.end_encoding();
++                    });
++                    let after = device.counters().metrics();
++                    assert_eq!(
++                        (
++                            after.over_copies - before.over_copies,
++                            after.over_copies_kept - before.over_copies_kept
++                        ),
++                        (u64::from(copied), u64::from(!copied)),
++                        "{name}: {what}: copies in, and copies kept"
++                    );
++                    held(&out)
++                };
++                let first_picture = read(&a, "the first import's first use", true);
++                assert_eq!(
++                    read(&a, "its use with the bytes unchanged", false),
++                    first_picture,
++                    "{name}: a kept copy shows the same picture"
++                );
++                let second_picture = read(&b, "the second import's first use", true);
++                assert_ne!(
++                    second_picture, first_picture,
++                    "{name}: the two imports' pictures differ"
++                );
++                assert_eq!(
++                    read(&a, "the first import's use after the second decoded", true),
++                    first_picture,
++                    "{name}: the first import's texture shows its own picture again"
++                );
++                drop((a, b));
++                for block in [out_block, first_block, second_block] {
++                    (device.release_block(block)).unwrap_or_else(|e| panic!("{name}: {e}"));
++                }
++            },
++        );
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 0feb42a..a696650 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -6256,7 +6256,11 @@ pub(crate) trait TextureObject {
+                 shared: named.buffer.is_shared(),
+                 class: device_copy.is_none().then_some(block.memory.class),
+                 imported: device_copy.is_none() && block.memory.imported(),
+-                exported: device_copy.is_none() && block.memory.exported(),
++                // rt 0053: over a surface, as over an exported block where the consumer announces
++                // the host's writes (`DeviceOptions::surface_copies_kept`).
++                exported: device_copy.is_none()
++                    && (block.memory.exported()
++                        || (inner.core.surface_copies_kept && spec.surface != 0)),
+                 kind: OverCopyKind {
+                     cause,
+                     pixel_format: d.pixel_format,
+@@ -6790,11 +6794,12 @@ impl Buffer {
+             let image = Arc::clone(texture.inner.imaged());
+             (buffer.over_entries()).add(texture.inner.id, image, copy, copy.range);
+         }
++        // rt 0053: a texture over a surface's Shared bytes has no flag of its block's; a write through
++        // an address reaches it whenever one is made (`crate::over::ExportedOvers::wrote`).
+         if let Some((buffer, copy)) = texture.copied_over().filter(|(_, copy)| copy.exported) {
+-            if let Some(addressed) = &buffer.held().0.addressed {
+-                core.work
+-                    .exported_over(&texture.inner, &copy, Arc::clone(addressed));
+-            }
++            let addressed = (buffer.held().0.addressed.clone())
++                .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(true)));
++            core.work.exported_over(&texture.inner, &copy, addressed);
+         }
+         Ok(texture)
+     }
+@@ -7264,6 +7269,28 @@ impl OverCopy {
+         self.ycbcr.map(|y| y.flags) == other.ycbcr.map(|y| y.flags)
+             && self.xr.map(|x| x.encoding) == other.xr.map(|x| x.encoding)
+     }
++
++    /// rt 0053: whether two copies in read the same bytes into the image: the same buffer, span,
++    /// range and region, and for a two-plane texture the same planes' addresses and rows. The
++    /// textures over one surface share an image (rt 0049), each over its own import of it: a
++    /// texture over another import, or over another place in it, never keeps the image another
++    /// decoded (zm61: the wide camera's preview showed the ultra-wide's pictures).
++    pub(crate) fn same_source(&self, other: &Self) -> bool {
++        let (a, b) = (&self.region, &other.region);
++        let planes = |copy: &Self| {
++            let y = copy.ycbcr?;
++            let rows = [y.luma_row, y.chroma_row, y.width, y.height];
++            Some(([y.luma_addr, y.chroma_addr], rows))
++        };
++        self.buffer == other.buffer
++            && self.memory == other.memory
++            && self.range == other.range
++            && a.buffer_offset == b.buffer_offset
++            && a.buffer_row_length == b.buffer_row_length
++            && a.buffer_image_height == b.buffer_image_height
++            && a.image_extent == b.image_extent
++            && planes(self) == planes(other)
++    }
+ }
+ 
+ impl crate::kept::Handle for Texture {

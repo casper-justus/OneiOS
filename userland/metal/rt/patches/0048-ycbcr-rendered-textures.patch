@@ -1,0 +1,1253 @@
+# Rendering into two-plane YCbCr textures over a surface, and a count of the converted images.
+# rt patch 0011 holds a texture over an IOSurface's two YCbCr planes in an RGBA16Float image of
+# its own that a compute pass decodes the planes into, and dropped every copy back, so a pass
+# could not render into one: the bridge's pipeline asked the translator's R32G32B32A32_SFLOAT
+# attachment (FormatEmulation::YCbCrRendered) beside the pass's RGBA16Float image, and every
+# draw was refused `a draw with AttachmentFormats is not built` (OneiOS zm42-zm45:
+# VideoStabilizationV2 drawing its output 'x420' 1920x1080 surface as RGB10_420_2P, each frame a
+# -12782 drop and the movie solid green). Now:
+# - Buffer::new_ycbcr_texture gives the image the attachment usage where a pass renders the
+#   format (metal2vulkan::metal::format::ycbcr_renders: unpacked 8- and 10-bit codes read
+#   converted or as codes, the 4:4:4 _sRGB twins) and the planes' offsets and rows are whole
+#   words; any other two-plane texture loses the render target usage, so a pass refuses it
+#   (Refusal::AttachmentUsage) instead of rendering into an image without the attachment usage.
+#   The encode pipeline is made there.
+# - Its copy back (over::record_side, into == false) encodes the image into the planes by a
+#   second compute shader (ycbcr_encode.comp, ycbcr_encode_spv.rs; YcbcrCopy::renders): each
+#   texel's Y'PbPr by the surface's matrix (BT.709, as the decode), the chroma pair the mean of
+#   the texels it covers, video or full range codes, a code format's texel its codes; 10-bit
+#   codes in the high bits of their 16-bit words. Not Metal's measured store (none is written):
+#   the inverse of the decode's rules, within a code of them (ycbcr::tests). Other two-plane
+#   copies back stay dropped, as Metal drops a function's writes to one; a copy back that
+#   encodes counts as a host write of a Shared buffer.
+# - RenderCommandEncoder::attachment_formats: the state's attachment formats beside the pass's
+#   (a colour over a two-plane surface named with its 4CC and codes), for the message of a draw
+#   DrawKind::AttachmentFormats refuses.
+# - Gauges::converted_images and converted_image_bytes: the images of the YCbCr (0011) and
+#   extended-range (0012) textures over buffers, counted at the texture's making and drop.
+# (OneiOS userland/metal/rt/README.md, "Two-plane YCbCr textures"; docs/gpu.md.)
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 5dea5e3..db312d7 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -553,6 +553,10 @@ pub(crate) enum Gauge {
+     ResolveImageBytes,
+     /// [`Gauges::textures_copied_over`].
+     TexturesCopiedOver,
++    /// [`Gauges::converted_images`].
++    ConvertedImages,
++    /// [`Gauges::converted_image_bytes`].
++    ConvertedImageBytes,
+     /// [`Gauges::timestamp_pools`].
+     TimestampPools,
+     /// [`Gauges::occlusion_pools`].
+@@ -978,6 +982,8 @@ struct Atomics {
+     resolve_images: AtomicU64,
+     resolve_image_bytes: AtomicU64,
+     textures_copied_over: AtomicU64,
++    converted_images: AtomicU64,
++    converted_image_bytes: AtomicU64,
+     timestamp_pools: AtomicU64,
+     occlusion_pools: AtomicU64,
+     buffer_set_pools: AtomicU64,
+@@ -1884,6 +1890,8 @@ impl Counters {
+             Gauge::ResolveImages => &a.resolve_images,
+             Gauge::ResolveImageBytes => &a.resolve_image_bytes,
+             Gauge::TexturesCopiedOver => &a.textures_copied_over,
++            Gauge::ConvertedImages => &a.converted_images,
++            Gauge::ConvertedImageBytes => &a.converted_image_bytes,
+             Gauge::TimestampPools => &a.timestamp_pools,
+             Gauge::OcclusionPools => &a.occlusion_pools,
+             Gauge::BufferSetPools => &a.buffer_set_pools,
+@@ -2306,6 +2314,8 @@ impl Counters {
+             resolve_images: a.resolve_images.load(Relaxed),
+             resolve_image_bytes: a.resolve_image_bytes.load(Relaxed),
+             textures_copied_over: a.textures_copied_over.load(Relaxed),
++            converted_images: a.converted_images.load(Relaxed),
++            converted_image_bytes: a.converted_image_bytes.load(Relaxed),
+             timestamp_pools: a.timestamp_pools.load(Relaxed),
+             occlusion_pools: a.occlusion_pools.load(Relaxed),
+             buffer_set_pools: a.buffer_set_pools.load(Relaxed),
+@@ -3741,6 +3751,14 @@ pub struct Gauges {
+     /// buffers are [`Metrics::over_copies`]. A view is its texture's. The rest of the textures over
+     /// buffers are in place.
+     pub textures_copied_over: u64,
++    /// Images of textures over a buffer whose bytes no Vulkan format holds, which the submissions
++    /// convert into and back by a compute pass: the two-plane YCbCr textures (`crate::ycbcr`, an
++    /// `RGBA16Float` image of the surface's whole size whatever its planes hold) and the
++    /// extended-range ones (`crate::xr`). A view is its texture's. Counted in
++    /// [`textures_copied_over`](Self::textures_copied_over) too.
++    pub converted_images: u64,
++    /// The bytes of the converted images' memory.
++    pub converted_image_bytes: u64,
+     /// The device's timestamp query pools, each of 4096 queries, a pair for each command buffer
+     /// from its first record until its times are read at its completion: made as command buffers
+     /// need them, and kept until the device drops.
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index c47d5b3..4883bc6 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -73,6 +73,7 @@ mod visibility;
+ mod xr;
+ mod xr_spv;
+ mod ycbcr;
++mod ycbcr_encode_spv;
+ mod ycbcr_spv;
+ 
+ pub use arrays::{IndexClass, IndexGrant, ResourceId};
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index 2878048..b87a673 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -484,8 +484,9 @@ impl Overs {
+ /// Records `copies` into `command`, a command buffer's, after every earlier command and before
+ /// every later one: first each buffer's bytes back from its image, then each image's bytes in from
+ /// its buffer, each set between a pair of barriers; counted, the barriers in
+-/// `Metrics::other_barriers`. Returns `(host_written, ycbcr_dispatched)`: whether a copy back
+-/// wrote a Shared buffer, and whether a YCbCr compute conversion bound a compute pipeline.
++/// `Metrics::other_barriers`. Returns `(host_written, dispatched)`: whether a copy back
++/// wrote a Shared buffer (a YCbCr texture's only where its encode runs, `YcbcrCopy::renders`),
++/// and whether a compute conversion bound a compute pipeline.
+ ///
+ /// # Safety
+ ///
+@@ -503,7 +504,11 @@ pub(crate) unsafe fn record(
+         let back = record_side(core, command, &copies.back, false, cause);
+         record_side(core, command, &copies.into, true, cause) | back
+     };
+-    (copies.back.iter().any(|copy| copy.shared && copy.ycbcr.is_none()), ran)
++    let writes = |copy: &OverCopy| copy.ycbcr.is_none_or(|y| y.renders);
++    (
++        copies.back.iter().any(|copy| copy.shared && writes(copy)),
++        ran,
++    )
+ }
+ 
+ /// Whether `copy` is a plain one, a `vkCmdCopyBufferToImage` or `vkCmdCopyImageToBuffer` region:
+@@ -517,11 +522,13 @@ fn plain(copy: &OverCopy) -> bool {
+ /// it from the undefined layout, discarding what it held: its one region writes the image's whole
+ /// level and slice, of its only aspect, the colour one (`texture::over_texel` refuses any other
+ /// texture over a buffer). A copy back moves it from home, which keeps its texels. Two-plane
+-/// YCbCr/RGB textures run their compute conversion on `into` and are read-only (ignored on
+-/// `into == false`); extended-range textures (`crate::xr`) decode their buffer's bytes into the
+-/// image on `into` and encode the image back into them otherwise, each by a compute dispatch
+-/// between a pair of barriers. Returns `true` if any compute dispatch ran, which leaves the
+-/// compute pipeline and push constants the caller bound replaced.
++/// YCbCr/RGB textures decode their planes into the image on `into`, and otherwise a texture a
++/// pass renders into encodes the image back into them (`YcbcrCopy::renders`; the others' copies
++/// back are dropped, as Metal drops a function's writes to one); extended-range textures
++/// (`crate::xr`) decode their buffer's bytes into the image on `into` and encode the image back
++/// into them otherwise, each by a compute dispatch between a pair of barriers. Returns `true` if
++/// any compute dispatch ran, which leaves the compute pipeline and push constants the caller
++/// bound replaced.
+ ///
+ /// # Safety
+ ///
+@@ -541,11 +548,10 @@ pub(crate) unsafe fn record_side(
+     let device = &core.device;
+     let counters = &core.counters;
+     let plain: Vec<&OverCopy> = copies.iter().filter(|c| self::plain(c)).collect();
+-    let ycbcr: Vec<&OverCopy> = if into {
+-        copies.iter().filter(|c| c.ycbcr.is_some()).collect()
+-    } else {
+-        Vec::new()
+-    };
++    let ycbcr: Vec<&OverCopy> = copies
++        .iter()
++        .filter(|c| c.ycbcr.is_some_and(|y| into || y.renders))
++        .collect();
+     if !plain.is_empty() {
+         let (layout, access) = match into {
+             true => (vk::ImageLayout::TRANSFER_DST_OPTIMAL, A::TRANSFER_WRITE),
+@@ -648,16 +654,16 @@ pub(crate) unsafe fn record_side(
+     // storage element's home) and their buffers live until the command buffer retires. The plain
+     // copies' end barrier orders every command before it, but not the transfer reads of a copy
+     // back before an encode's writes of the same buffer: so the earlier barrier is recorded
+-    // whatever the plain copies recorded.
++    // whatever the plain copies recorded, for an extended-range copy or a YCbCr encode.
+     unsafe {
+-        if plain.is_empty() || !xr.is_empty() {
++        if plain.is_empty() || !xr.is_empty() || (!into && !ycbcr.is_empty()) {
+             device.cmd_pipeline_barrier2(
+                 command,
+                 &vk::DependencyInfo::default().memory_barriers(&earlier),
+             );
+             counters.count(cause);
+         }
+-        let mut dispatched = core.ycbcr.dispatch(core, command, &ycbcr_copies);
++        let mut dispatched = core.ycbcr.dispatch(core, command, &ycbcr_copies, !into);
+         dispatched |= core.xr.dispatch(core, command, &xr_copies, !into);
+         for copy in ycbcr.iter().chain(&xr) {
+             counters.over_copied(copy.bytes, copy.imported, copy.class, copy.kind);
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index f18ee59..31111fe 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1742,6 +1742,58 @@ impl RenderCompiled {
+             && fixed.samples == pass.samples
+     }
+ 
++    /// The content's attachment formats beside `pass`'s, for the message of a draw
++    /// [`DrawKind::AttachmentFormats`](crate::DrawKind::AttachmentFormats) refuses: each colour by
++    /// index (`-` for none), a pass's colour over a two-plane YCbCr surface with the surface's
++    /// 4CC and codes (`crate::ycbcr::describe`), the depth and stencil formats and the sample
++    /// counts: `pipeline colors [RGBA32_SFLOAT] depth - stencil - samples 1; pass colors
++    /// [RGBA16_SFLOAT over 'x420' (...)] depth - stencil - samples 1`.
++    pub(crate) fn formats_beside(&self, pass: &Pass) -> String {
++        let fixed = &self.fixed;
++        // `ash` here formats no `vk::Format`: the common colour formats by name, others by number.
++        let name = |f: vk::Format| {
++            let known = match f {
++                vk::Format::UNDEFINED => "-",
++                vk::Format::R8G8B8A8_UNORM => "RGBA8_UNORM",
++                vk::Format::B8G8R8A8_UNORM => "BGRA8_UNORM",
++                vk::Format::A2B10G10R10_UNORM_PACK32 => "A2B10G10R10_UNORM",
++                vk::Format::R16G16B16A16_SFLOAT => "RGBA16_SFLOAT",
++                vk::Format::R32G32B32A32_SFLOAT => "RGBA32_SFLOAT",
++                vk::Format::R8_UNORM => "R8_UNORM",
++                vk::Format::R8G8_UNORM => "RG8_UNORM",
++                vk::Format::R16_UNORM => "R16_UNORM",
++                vk::Format::R16G16_UNORM => "RG16_UNORM",
++                vk::Format::D32_SFLOAT => "D32_SFLOAT",
++                vk::Format::S8_UINT => "S8_UINT",
++                _ => "",
++            };
++            match known {
++                "" => format!("VkFormat {}", f.as_raw()),
++                known => known.to_string(),
++            }
++        };
++        let target = |t: Option<&crate::pass::Target>| match t {
++            None => "-".to_string(),
++            Some(t) => match t.texture.ycbcr_note() {
++                Some(note) => format!("{} over {note}", name(t.attachment.format)),
++                None => name(t.attachment.format),
++            },
++        };
++        let ours: Vec<String> = fixed.colors.iter().map(|&f| name(f)).collect();
++        let theirs: Vec<String> = pass.colors.iter().map(|t| target(t.as_ref())).collect();
++        format!(
++            "pipeline colors [{}] depth {} stencil {} samples {}; pass colors [{}] depth {} stencil {} samples {}",
++            ours.join(", "),
++            name(fixed.depth),
++            name(fixed.stencil),
++            fixed.samples.as_raw(),
++            theirs.join(", "),
++            target(pass.depth.as_ref()),
++            target(pass.stencil.as_ref()),
++            pass.samples.as_raw(),
++        )
++    }
++
+     /// The colours of the content `pass` has no attachment for, one bit an index, where the
+     /// content renders into the pass but for them and each lies past the pass's last colour
+     /// attachment: its colour formats up to the pass's last colour attachment are the pass's, its
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 054ebf8..f5f252a 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1145,6 +1145,15 @@ impl RenderCommandEncoder {
+         failed.map_or(Ok(()), Err)
+     }
+ 
++    /// No Metal counterpart: where the state set does not render into the pass's attachments,
++    /// whose draws [`DrawKind::AttachmentFormats`] refuses, its attachment formats beside the
++    /// pass's (the pass's colour over a two-plane YCbCr surface named with the surface's 4CC), for
++    /// the refusal's message; `None` where it renders into them or no state is set.
++    pub fn attachment_formats(&self) -> Option<String> {
++        let state = self.pipeline.as_ref().filter(|_| !self.renders_into)?;
++        Some(state.inner.compiled.formats_beside(&self.pass))
++    }
++
+     /// `setVertexBuffer:offset:atIndex:` (`setVertexBuffers:offsets:withRange:` is a loop of it).
+     /// `None` unbinds the slot. The slot serves the vertex function's buffer argument of its index
+     /// and the vertex descriptor's layout of its index alike. The command buffer keeps the buffer,
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 50c0aae..995c35b 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1067,6 +1067,7 @@ impl Drop for TextureInner {
+                 (self.named.as_ref()).filter(|named| matches!(named.form, Form::Copied(_)))
+             {
+                 core.counters.fall(Gauge::TexturesCopiedOver);
++                self.count_converted(false);
+                 match named.buffer.held().1 {
+                     // Its buffer keeps its image where a copy back is owed
+                     // (`crate::over::ManagedOvers`).
+@@ -1899,6 +1900,7 @@ impl Device {
+         if copied.is_some() {
+             core.counters.rise(Gauge::TexturesCopiedOver);
+         }
++        inner.count_converted(true);
+         if copied.is_some_and(|named| named.buffer.held().1.is_none()) {
+             core.copied_overs.fetch_add(1, Ordering::Relaxed);
+         }
+@@ -4217,6 +4219,35 @@ impl TextureInner {
+ }
+ 
+ impl TextureInner {
++    /// Counts its image in [`Gauges::converted_images`](crate::Gauges::converted_images) and
++    /// their bytes, at its making (`rise`) or its drop, where it is a texture (not a view) over
++    /// a buffer whose bytes the submissions convert into and back: a two-plane YCbCr one
++    /// (`crate::ycbcr`) or an extended-range one (`crate::xr`).
++    fn count_converted(&self, rise: bool) {
++        let converted = (self.named.as_ref()).is_some_and(|n| n.ycbcr.is_some() || n.xr.is_some());
++        let Some(image) = self.image_of().filter(|_| converted && self.view.is_none()) else {
++            return;
++        };
++        let counters = &self.core.counters;
++        match rise {
++            true => {
++                counters.rise(Gauge::ConvertedImages);
++                counters.rise_by(Gauge::ConvertedImageBytes, image.bytes);
++            }
++            false => {
++                counters.fall(Gauge::ConvertedImages);
++                counters.fall_by(Gauge::ConvertedImageBytes, image.bytes);
++            }
++        }
++    }
++
++    /// The surface of a two-plane YCbCr texture, for a refusal's message: its 4CC and how its
++    /// codes convert (`crate::ycbcr::encode_flags`), `None` for any other texture.
++    pub(crate) fn ycbcr_note(&self) -> Option<String> {
++        let (spec, flags) = self.named.as_ref()?.ycbcr?;
++        Some(crate::ycbcr::describe(spec.fourcc, flags))
++    }
++
+     /// The block of the heap its image lies in, where it is a heap's texture: the block a
+     /// `use_heap` declaration names.
+     pub(crate) fn heap_block(&self) -> Option<BlockId> {
+@@ -4365,6 +4396,12 @@ impl TextureInner {
+ }
+ 
+ impl Texture {
++    /// The surface of a two-plane YCbCr texture (`Buffer::new_ycbcr_texture`) for a message: its
++    /// 4CC and how its codes convert; `None` for any other texture.
++    pub(crate) fn ycbcr_note(&self) -> Option<String> {
++        self.inner.ycbcr_note()
++    }
++
+     /// A Managed texture's named bytes ([`Device::new_managed_texture`]), as a handle of the
+     /// buffer, and their places, one for each level and, within it, each slice. `None` for any
+     /// other texture.
+@@ -6163,6 +6200,9 @@ pub(crate) trait TextureObject {
+                     height: d.height,
+                     storage_idx,
+                     flags,
++                    // A pass renders into it where its image takes the attachment usage
++                    // (`Buffer::new_ycbcr_texture`): its copy back encodes the image.
++                    renders: image.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
+                 }),
+                 xr: None,
+             };
+@@ -6462,10 +6502,38 @@ impl Buffer {
+         // The consumer's usage, checked as Metal checks it (a swizzle of read usage alone), and the
+         // write of the decode's storage view, whose components are the identity: the swizzle is
+         // the sampled view's alone. Before, the write the runtime added refused every swizzle.
+-        let usage = converted_usage(&d, false)?;
++        //
++        // A pass renders into a format whose store the encode models
++        // (`metal2vulkan::metal::format::ycbcr_renders`: unpacked 8- and 10-bit codes read
++        // converted or as codes, and the 4:4:4 `_sRGB` twins) over planes whose words the encode's
++        // invocations own (4-byte aligned offsets and rows): its image takes the attachment usage,
++        // and its copy back encodes the image into the planes (`crate::ycbcr`). Any other such
++        // texture renders nothing: without the render target usage, a pass refuses it
++        // (`Refusal::AttachmentUsage`) where its image would have no attachment usage.
++        // The encode pipeline is made here, as the extended-range one is (`crate::xr`): not at a
++        // submission, where its failure would drop the copy back unsaid.
++        let renders = formats::ycbcr_renders(d.pixel_format)
++            && [
++                spec.luma_offset,
++                spec.chroma_offset,
++                spec.luma_bytes_per_row,
++                spec.chroma_bytes_per_row,
++                self.gpu_address(),
++            ]
++            .iter()
++            .all(|at| at % 4 == 0)
++            && (self.device().core().ycbcr)
++                .pipeline(self.device().core(), true)
++                .is_ok();
++        let mut usage = converted_usage(&d, renders)?;
++        if !renders {
++            usage = usage.difference(TextureUsage::RENDER_TARGET);
++        }
+         let mut backing_d = d;
+         backing_d.pixel_format = PixelFormat::RGBA16Float;
+-        backing_d.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
++        backing_d.usage = TextureUsage::SHADER_READ
++            | TextureUsage::SHADER_WRITE
++            | usage.intersection(TextureUsage::RENDER_TARGET);
+         let device = self.device();
+         let core = device.core();
+         let (shape, mut plan, _) = device.prepare_converted(&backing_d)?;
+@@ -6561,6 +6629,7 @@ impl Buffer {
+             levels: Mutex::new(None),
+         };
+         core.counters.rise(Gauge::TexturesCopiedOver);
++        inner.count_converted(true);
+         if self.held().1.is_none() {
+             core.copied_overs.fetch_add(1, Ordering::Relaxed);
+         }
+diff --git a/crates/metal2vulkan-runtime/src/ycbcr.rs b/crates/metal2vulkan-runtime/src/ycbcr.rs
+index 0b6b9f4..329fd9f 100644
+--- a/crates/metal2vulkan-runtime/src/ycbcr.rs
++++ b/crates/metal2vulkan-runtime/src/ycbcr.rs
+@@ -1,14 +1,28 @@
+ //! Two-plane YCbCr and RGB IOSurface textures over a buffer: an optimal `R16G16B16A16_SFLOAT`
+ //! image whose texels a compute shader converts from the buffer's luma and chroma planes on
+-//! submission (`crate::over::record_side`).
++//! submission (`crate::over::record_side`), and, for a texture a pass renders into
++//! (`Buffer::new_ycbcr_texture`), a second compute shader that encodes the image back into the
++//! planes at its copy back (`ycbcr_encode.comp`, `ycbcr_encode_spv.rs`).
+ //!
+ //! Matches Metal's exact chroma filtering (4:2:0 9/3/3/1, 4:2:2 3/1, 4:4:4 1/1) and Apple Silicon
+ //! fixed-point YCbCr-to-RGB / sRGB / raw-code rules (`metal2vulkan::bind::ycbcr_convert`).
++//!
++//! The encode is the inverse of those rules as far as a texel's codes go, not Metal's measured
++//! store (no rule for it is written yet, `metal2vulkan::metal::format::ycbcr_renders`): each
++//! texel's red, green and blue clamped to [0, 1] (through the sRGB curve first for an `_sRGB`
++//! twin) give `Y' Pb Pr` by the surface's matrix (BT.709, as the decode), and luma code
++//! `round((64 + 876 Y') / 2^(10 - b))` in video range, `round(Y' (2^b - 1))` in full range; a
++//! chroma code `round((512 + 896 P) / 2^(10 - b))` in video range, `round((512 + 1024 P) / 2^(10 - b))`
++//! in full range, of `P` averaged over the texels the chroma pair covers (2 x 2, 2 x 1 or 1 x 1).
++//! A code format's texel is its codes: green `Y`, blue `Cb`, red `Cr`, each `round(v (2^b - 1))`.
++//! Codes clamp to `[0, 2^b - 1]`; a 10-bit code is written in the high bits of its 16-bit word,
++//! the low 6 bits zero.
+ 
+ use crate::counters::Gauge;
+ use crate::device::{lock, Core};
+ use crate::error::Error;
+ use crate::pipeline::{made_through_cache, PUSH_STAGES};
++use crate::ycbcr_encode_spv::YCBCR_ENCODE_SPV;
+ use crate::ycbcr_spv::YCBCR_SPV;
+ use ash::vk;
+ use metal2vulkan::bind::{YCbCrCodes, YCbCrOutput};
+@@ -42,6 +56,10 @@ pub(crate) struct YcbcrCopy {
+     pub(crate) height: u32,
+     pub(crate) storage_idx: u32,
+     pub(crate) flags: u32,
++    /// Its image takes the attachment usage (`Buffer::new_ycbcr_texture`): a pass may render into
++    /// it, and its copy back encodes the image into the planes. Every other copy back of a
++    /// two-plane texture is dropped, as Metal drops a function's writes to one.
++    pub(crate) renders: bool,
+ }
+ 
+ /// Encodes the 48-byte push constants block matching `ycbcr_convert.comp`.
+@@ -94,27 +112,71 @@ pub(crate) fn encode_flags(codes: YCbCrCodes, fourcc: u32) -> u32 {
+     sub | (is10 << 2) | (packed << 3) | (out_mode << 4) | (full_range << 6) | (matrix << 7)
+ }
+ 
+-/// Lazily created compute pipeline for two-plane YCbCr conversion on a device.
++/// The 4CC of `fourcc` and what `flags` ([`encode_flags`]) say of the planes, for a message:
++/// `'x420' (10-bit 4:2:0, converted, video range)`.
++pub(crate) fn describe(fourcc: u32, flags: u32) -> String {
++    let code = fourcc.to_be_bytes().map(|b| match b {
++        0x20..=0x7e => b as char,
++        _ => '?',
++    });
++    let sub = ["4:2:0", "4:2:2", "4:4:4", "4:2:0"][(flags & 3) as usize];
++    let bits = match flags & 4 {
++        0 => 8,
++        _ => 10,
++    };
++    let packed = match flags & 8 {
++        0 => "",
++        _ => " packed",
++    };
++    let reads = ["converted", "sRGB", "codes", "converted"][((flags >> 4) & 3) as usize];
++    let range = match flags & 64 {
++        0 => "video",
++        _ => "full",
++    };
++    let [a, b, c, d] = code;
++    format!("'{a}{b}{c}{d}' ({bits}-bit{packed} {sub}, {reads}, {range} range)")
++}
++
++/// The invocations' rows of luma texels an encode invocation covers for `flags`: two for 4:2:0
++/// (one chroma row), one otherwise (`ycbcr_encode.comp`).
++fn encode_rows(flags: u32) -> u32 {
++    match flags & 3 {
++        0 => 2,
++        _ => 1,
++    }
++}
++
++/// Whether the encode can write `c`'s planes: offsets and rows of whole words, which its
++/// invocations own (`Buffer::new_ycbcr_texture` made a texture that renders only so).
++fn encodes(c: &YcbcrCopy) -> bool {
++    c.renders
++        && (c.flags & 8) == 0
++        && (c.luma_addr | c.chroma_addr) & 3 == 0
++        && (c.luma_row | c.chroma_row) & 3 == 0
++}
++
++/// A compute pipeline made on first use: the decode of `ycbcr_convert` or the encode of
++/// `ycbcr_encode.comp`.
+ #[derive(Default)]
+-pub(crate) struct YcbcrPipeline {
++struct Made {
+     made: Mutex<Option<(vk::ShaderModule, vk::Pipeline)>>,
+ }
+ 
+-impl YcbcrPipeline {
+-    /// Returns (creating on first use) the YCbCr conversion compute pipeline on `core`.
+-    pub(crate) fn pipeline(&self, core: &Core) -> Result<vk::Pipeline, Error> {
++impl Made {
++    fn pipeline(&self, core: &Core, code: &[u32]) -> Result<vk::Pipeline, Error> {
+         let mut guard = lock(&self.made);
+         if let Some((_, pipeline)) = *guard {
+             return Ok(pipeline);
+         }
+-        let info = vk::ShaderModuleCreateInfo::default().code(YCBCR_SPV);
+-        // SAFETY: `YCBCR_SPV` is validated SPIR-V 1.6 (Vulkan 1.3) using only floor features.
+-        let module = unsafe { core.device.create_shader_module(&info, None) }.map_err(|result| {
+-            Error::Vulkan {
+-                call: "vkCreateShaderModule",
+-                result,
+-            }
+-        })?;
++        let info = vk::ShaderModuleCreateInfo::default().code(code);
++        // SAFETY: `code` is validated SPIR-V 1.6 (Vulkan 1.3) using only floor features.
++        let module =
++            unsafe { core.device.create_shader_module(&info, None) }.map_err(|result| {
++                Error::Vulkan {
++                    call: "vkCreateShaderModule",
++                    result,
++                }
++            })?;
+         let stage = vk::PipelineShaderStageCreateInfo::default()
+             .stage(vk::ShaderStageFlags::COMPUTE)
+             .module(module)
+@@ -139,22 +201,59 @@ impl YcbcrPipeline {
+         }
+     }
+ 
+-    /// Dispatches YCbCr compute conversions for every `YcbcrCopy` in `copies`.
++    /// # Safety
++    /// As [`YcbcrPipeline::destroy`].
++    unsafe fn destroy(&self, core: &Core) {
++        if let Some((module, pipeline)) = lock(&self.made).take() {
++            // SAFETY: caller's contract.
++            unsafe {
++                core.device.destroy_pipeline(pipeline, None);
++                core.device.destroy_shader_module(module, None);
++            }
++            core.counters.fall(Gauge::Pipelines);
++        }
++    }
++}
++
++/// Lazily created compute pipelines for two-plane YCbCr conversion on a device: the decode of
++/// the planes into the image, and the encode of the image back into them.
++#[derive(Default)]
++pub(crate) struct YcbcrPipeline {
++    decode: Made,
++    encode: Made,
++}
++
++impl YcbcrPipeline {
++    /// Returns (creating on first use) the YCbCr decode (`encode` false) or encode compute
++    /// pipeline on `core`.
++    pub(crate) fn pipeline(&self, core: &Core, encode: bool) -> Result<vk::Pipeline, Error> {
++        match encode {
++            false => self.decode.pipeline(core, YCBCR_SPV),
++            true => self.encode.pipeline(core, YCBCR_ENCODE_SPV),
++        }
++    }
++
++    /// Dispatches the YCbCr compute conversions of `copies`: each decode of the planes into its
++    /// image (`encode` false), or each encode of its image back into the planes, of the copies
++    /// whose texture renders ([`YcbcrCopy::renders`]; the others' copies back are dropped).
++    /// Returns whether it bound a pipeline.
+     ///
+     /// # Safety
+-    /// `command` is recording outside any render pass, every destination image is in
++    /// `command` is recording outside any render pass, every image is in
+     /// `VK_IMAGE_LAYOUT_GENERAL` and bound at `copy.storage_idx` in Set 1 binding 1, and every
+-    /// source buffer address is valid for the command buffer's lifetime.
++    /// buffer address is valid for the command buffer's lifetime.
+     pub(crate) unsafe fn dispatch(
+         &self,
+         core: &Core,
+         command: vk::CommandBuffer,
+         copies: &[YcbcrCopy],
++        encode: bool,
+     ) -> bool {
++        let copies: Vec<&YcbcrCopy> = copies.iter().filter(|c| !encode || encodes(c)).collect();
+         if copies.is_empty() {
+             return false;
+         }
+-        let Ok(pipeline) = self.pipeline(core) else {
++        let Ok(pipeline) = self.pipeline(core, encode) else {
+             return false;
+         };
+         let device = &core.device;
+@@ -172,24 +271,154 @@ impl YcbcrPipeline {
+             for c in copies {
+                 let bytes = encode_push(c);
+                 device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, &bytes);
+-                device.cmd_dispatch(command, c.width.div_ceil(8), c.height.div_ceil(8), 1);
++                // An encode invocation covers 4 texels of `encode_rows` rows.
++                let (x, y) = match encode {
++                    false => (c.width.div_ceil(8), c.height.div_ceil(8)),
++                    true => (
++                        c.width.div_ceil(4).div_ceil(8),
++                        c.height.div_ceil(encode_rows(c.flags)).div_ceil(8),
++                    ),
++                };
++                device.cmd_dispatch(command, x, y, 1);
+             }
+         }
+         true
+     }
+ 
+-    /// Destroys the pipeline and shader module if created.
++    /// Destroys the pipelines and shader modules made.
+     ///
+     /// # Safety
+-    /// Device is idle and no command buffer referencing the pipeline is pending.
++    /// Device is idle and no command buffer referencing the pipelines is pending.
+     pub(crate) unsafe fn destroy(&self, core: &Core) {
+-        if let Some((module, pipeline)) = lock(&self.made).take() {
+-            // SAFETY: caller's contract.
+-            unsafe {
+-                core.device.destroy_pipeline(pipeline, None);
+-                core.device.destroy_shader_module(module, None);
++        // SAFETY: caller's contract.
++        unsafe {
++            self.decode.destroy(core);
++            self.encode.destroy(core);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// `ycbcr_encode.comp`'s codes of one converted texel `rgb` (`ycc` and `encoded`, BT.709): keep
++    /// the two the same.
++    fn encode_converted(rgb: [f64; 3], bits: u32, full: bool) -> [u32; 3] {
++        let [r, g, b] = rgb.map(|c| c.clamp(0.0, 1.0));
++        let (kr, kb) = (0.2126, 0.0722);
++        let y = kr * r + (1.0 - kr - kb) * g + kb * b;
++        let (pb, pr) = ((b - y) / (2.0 * (1.0 - kb)), (r - y) / (2.0 * (1.0 - kr)));
++        let m = f64::from((1u32 << bits) - 1);
++        let scale = if bits == 10 { 1.0 } else { 0.25 };
++        let code = |v: f64| (v + 0.5).floor().clamp(0.0, m) as u32;
++        let luma = if full {
++            code(y * m)
++        } else {
++            code((64.0 + 876.0 * y) * scale)
++        };
++        let chroma = |p: f64| code((512.0 + if full { 1024.0 } else { 896.0 } * p) * scale);
++        [luma, chroma(pb), chroma(pr)]
++    }
++
++    /// Metal's read of codes `[y, cb, cr]` as `metal2vulkan::bind::ycbcr_convert` states it, BT.709.
++    fn decode_converted([y, cb, cr]: [u32; 3], bits: u32, full: bool) -> [f64; 3] {
++        let u = 10 - bits;
++        let m = (1u32 << bits) - 1;
++        let l = match full {
++            false => 9576 * (((y << u) as i32) - 64),
++            true => 256 * ((y * 32768 + m / 2) / m) as i32,
++        };
++        let (cb, cr) = (((cb << u) as i32) - 512, ((cr << u) as i32) - 512);
++        let k: [(i32, i32); 3] = match full {
++            false => [(-1, 14743), (-1753, -4383), (17373, 1)],
++            true => [(-1, 12900), (-1534, -3835), (15201, 1)],
++        };
++        k.map(|(kb, kr)| f64::from(((l + kb * cb + kr * cr + 2048) >> 12).clamp(0, 2048)) / 2048.0)
++    }
++
++    #[test]
++    fn the_encode_inverts_metals_read() {
++        // Codes whose colour lies inside [0, 1] (no channel clamped) come back within a code.
++        for (bits, full) in [(8, false), (8, true), (10, false), (10, true)] {
++            let step = if bits == 8 { 7 } else { 29 };
++            let m = (1u32 << bits) - 1;
++            let mut checked = 0;
++            for y in (0..=m).step_by(step) {
++                for cb in (0..=m).step_by(step) {
++                    for cr in (0..=m).step_by(step) {
++                        let rgb = decode_converted([y, cb, cr], bits, full);
++                        if rgb.iter().any(|&c| c <= 0.0 || c >= 1.0) {
++                            continue;
++                        }
++                        let back = encode_converted(rgb, bits, full);
++                        for (a, b) in back.iter().zip([y, cb, cr]) {
++                            assert!(
++                                a.abs_diff(b) <= 1,
++                                "{bits}-bit full {full}: {:?} -> {rgb:?} -> {back:?}",
++                                [y, cb, cr]
++                            );
++                        }
++                        checked += 1;
++                    }
++                }
+             }
+-            core.counters.fall(Gauge::Pipelines);
++            assert!(
++                checked > 100,
++                "{bits}-bit full {full}: {checked} codes checked"
++            );
+         }
+     }
++
++    #[test]
++    fn describes_the_planes() {
++        let x420 = u32::from_be_bytes(*b"x420");
++        // 10-bit 4:2:0 converted, video range, BT.709.
++        let flags = 4 | (1 << 7);
++        assert_eq!(
++            describe(x420, flags),
++            "'x420' (10-bit 4:2:0, converted, video range)"
++        );
++        let f420 = u32::from_be_bytes(*b"420f");
++        assert_eq!(
++            describe(f420, (2 << 4) | 64),
++            "'420f' (8-bit 4:2:0, codes, full range)"
++        );
++    }
++
++    #[test]
++    fn encodes_whole_words_of_rendered_textures() {
++        let copy = YcbcrCopy {
++            luma_addr: 0x1000,
++            chroma_addr: 0x9000,
++            luma_row: 2176,
++            chroma_row: 2176,
++            width: 1080,
++            height: 1920,
++            storage_idx: 3,
++            flags: 4,
++            renders: true,
++        };
++        assert!(encodes(&copy));
++        assert!(!encodes(&YcbcrCopy {
++            renders: false,
++            ..copy
++        }));
++        assert!(!encodes(&YcbcrCopy {
++            chroma_addr: 0x9002,
++            ..copy
++        }));
++        assert!(!encodes(&YcbcrCopy {
++            luma_row: 2178,
++            ..copy
++        }));
++        // Packed codes are never rendered.
++        assert!(!encodes(&YcbcrCopy {
++            flags: 4 | 8,
++            ..copy
++        }));
++        assert_eq!(encode_rows(0), 2);
++        assert_eq!(encode_rows(1), 1);
++        assert_eq!(encode_rows(2), 1);
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/ycbcr_encode.comp b/crates/metal2vulkan-runtime/src/ycbcr_encode.comp
+new file mode 100644
+index 0000000..8638486
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/ycbcr_encode.comp
+@@ -0,0 +1,148 @@
++// A two-plane YCbCr texture's float image -> its surface's luma and chroma planes, the copy back
++// of a texture a pass rendered into (`crate::ycbcr`, whose module docs state the rules).
++//
++// Compiled to `ycbcr_encode_spv.rs` with:
++//   glslc --target-env=vulkan1.3 -O -mfmt=num -o - ycbcr_encode.comp
++//   spirv-val --target-env vulkan1.3
++//
++// One invocation encodes 4 texels of a row, x = 4 * gid.x .. +3, of two rows for 4:2:0 (one
++// chroma row) and one otherwise, so that every word of both planes it writes is its own: the
++// planes' offsets and rows are whole words (`crate::ycbcr::encodes`). The bytes of a row's last
++// word past its last texel are the row's padding: kept.
++#version 460
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_EXT_nonuniform_qualifier : require
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
++    uint w[];
++};
++
++// Set 1's storage-texture array (`crate::arrays`); the texture's element is a view of its
++// `R16G16B16A16_SFLOAT` image.
++layout(set = 1, binding = 1, rgba16f) uniform image2D images[];
++
++// The decode's push constants (`crate::ycbcr::encode_push`).
++layout(push_constant) uniform Push {
++    uint64_t luma;      // the luma plane's first byte, 4-byte aligned
++    uint64_t chroma;    // the chroma plane's first byte, 4-byte aligned
++    uint luma_off;      // 0 here
++    uint chroma_off;    // 0 here
++    uint luma_row;      // bytes, a multiple of 4
++    uint chroma_row;    // bytes, a multiple of 4
++    uint width;
++    uint height;
++    uint image;         // the storage element's index
++    uint flags;         // bits 0-1: 4:2:0, 4:2:2, 4:4:4; bit 2: 10-bit; bit 3: packed (never
++                        // here); bits 4-5: converted, sRGB, codes; bit 6: full range; bit 7: BT.709
++} p;
++
++float linear_to_srgb(float l) {
++    return l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1.0 / 2.4) - 0.055;
++}
++
++// A texel's (Y', Pb, Pr) by the surface's matrix, or a code format's codes (Y, Cb, Cr) / (2^b - 1).
++vec3 ycc(vec4 t, uint reads, bool bt709) {
++    if (reads == 2u) {
++        return clamp(vec3(t.g, t.b, t.r), 0.0, 1.0);
++    }
++    vec3 c = clamp(t.rgb, 0.0, 1.0);
++    if (reads == 1u) {
++        c = vec3(linear_to_srgb(c.r), linear_to_srgb(c.g), linear_to_srgb(c.b));
++    }
++    float kr = bt709 ? 0.2126 : 0.299;
++    float kb = bt709 ? 0.0722 : 0.114;
++    float y = kr * c.r + (1.0 - kr - kb) * c.g + kb * c.b;
++    return vec3(y, (c.b - y) / (2.0 * (1.0 - kb)), (c.r - y) / (2.0 * (1.0 - kr)));
++}
++
++uint code(float v, uint m) {
++    return uint(clamp(floor(v + 0.5), 0.0, float(m)));
++}
++
++// Luma (`chroma` false) or chroma code of `v`, of `m` = 2^b - 1 (`crate::ycbcr`'s module docs).
++uint encoded(float v, bool chroma, uint reads, bool full, uint m) {
++    if (reads == 2u) {
++        return code(v * float(m), m);
++    }
++    float scale = m == 1023u ? 1.0 : 0.25;
++    if (chroma) {
++        return code((512.0 + (full ? 1024.0 : 896.0) * v) * scale, m);
++    }
++    return full ? code(v * float(m), m) : code((64.0 + 876.0 * v) * scale, m);
++}
++
++// Writes `count` codes from the word at `addr`: bytes (8-bit), or 16-bit words of the code in
++// their high 10 bits (10-bit). The last word's bytes past the codes are kept.
++void store(uint64_t addr, uint codes[8], uint count, bool ten) {
++    Words words = Words(addr);
++    uint per = ten ? 2u : 4u;
++    uint n = (count + per - 1u) / per;
++    for (uint k = 0u; k < n; k++) {
++        uint word = 0u;
++        uint mask = 0u;
++        for (uint j = 0u; j < per; j++) {
++            uint at = k * per + j;
++            if (at < count) {
++                if (ten) {
++                    word |= (codes[at] << 6u) << (16u * j);
++                    mask |= 0xFFFFu << (16u * j);
++                } else {
++                    word |= codes[at] << (8u * j);
++                    mask |= 0xFFu << (8u * j);
++                }
++            }
++        }
++        words.w[k] = mask == 0xFFFFFFFFu ? word : (words.w[k] & ~mask) | word;
++    }
++}
++
++void main() {
++    uint sub = p.flags & 3u;
++    bool ten = (p.flags & 4u) != 0u;
++    uint reads = (p.flags >> 4u) & 3u;
++    bool full = (p.flags & 64u) != 0u;
++    bool bt709 = (p.flags & 128u) != 0u;
++    uint rows = sub == 0u ? 2u : 1u;
++    uint x0 = gl_GlobalInvocationID.x * 4u;
++    uint y0 = gl_GlobalInvocationID.y * rows;
++    if (x0 >= p.width || y0 >= p.height) {
++        return;
++    }
++    uint n = min(4u, p.width - x0);
++    uint nr = min(rows, p.height - y0);
++    uint m = ten ? 1023u : 255u;
++    uint bytes = ten ? 2u : 1u;
++    vec3 v[2][4];
++    uint codes[8];
++    for (uint r = 0u; r < nr; r++) {
++        for (uint i = 0u; i < n; i++) {
++            v[r][i] = ycc(imageLoad(images[p.image], ivec2(x0 + i, y0 + r)), reads, bt709);
++            codes[i] = encoded(v[r][i].x, false, reads, full, m);
++        }
++        store(p.luma + uint64_t(y0 + r) * uint64_t(p.luma_row) + uint64_t(x0 * bytes), codes, n,
++              ten);
++    }
++    // Each chroma pair covers `per` texels of each of the `nr` rows: their mean (Pb, Pr).
++    uint per = sub == 2u ? 1u : 2u;
++    uint cx0 = x0 / per;
++    uint nc = (n + per - 1u) / per;
++    uint cy = sub == 0u ? gl_GlobalInvocationID.y : y0;
++    for (uint j = 0u; j < nc; j++) {
++        vec2 sum = vec2(0.0);
++        float taken = 0.0;
++        for (uint r = 0u; r < nr; r++) {
++            for (uint i = j * per; i < min(j * per + per, n); i++) {
++                sum += v[r][i].yz;
++                taken += 1.0;
++            }
++        }
++        vec2 mean = sum / taken;
++        codes[2u * j] = encoded(mean.x, true, reads, full, m);
++        codes[2u * j + 1u] = encoded(mean.y, true, reads, full, m);
++    }
++    store(p.chroma + uint64_t(cy) * uint64_t(p.chroma_row) + uint64_t(cx0 * 2u * bytes), codes,
++          2u * nc, ten);
++}
+diff --git a/crates/metal2vulkan-runtime/src/ycbcr_encode_spv.rs b/crates/metal2vulkan-runtime/src/ycbcr_encode_spv.rs
+new file mode 100644
+index 0000000..97b3a34
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/ycbcr_encode_spv.rs
+@@ -0,0 +1,343 @@
++//! Precompiled SPIR-V of `ycbcr_encode.comp` (its header has the commands), the encode of a
++//! two-plane YCbCr texture's float image back into its surface's planes (`crate::ycbcr`).
++pub(crate) const YCBCR_ENCODE_SPV: &[u32] = &[
++    0x07230203, 0x00010600, 0x000d000b, 0x00000595, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
++    0x0000000b, 0x00020011, 0x000014b6, 0x00020011, 0x000014e3, 0x0006000b, 0x00000001, 0x4c534c47,
++    0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x000014e4, 0x00000001, 0x0008000f, 0x00000005,
++    0x00000004, 0x6e69616d, 0x00000000, 0x00000161, 0x00000185, 0x000001ce, 0x00060010, 0x00000004,
++    0x00000011, 0x00000008, 0x00000008, 0x00000001, 0x00040047, 0x000000ee, 0x00000006, 0x00000004,
++    0x00030047, 0x000000ef, 0x00000002, 0x00050048, 0x000000ef, 0x00000000, 0x00000023, 0x00000000,
++    0x00030047, 0x0000015f, 0x00000002, 0x00050048, 0x0000015f, 0x00000000, 0x00000023, 0x00000000,
++    0x00050048, 0x0000015f, 0x00000001, 0x00000023, 0x00000008, 0x00050048, 0x0000015f, 0x00000002,
++    0x00000023, 0x00000010, 0x00050048, 0x0000015f, 0x00000003, 0x00000023, 0x00000014, 0x00050048,
++    0x0000015f, 0x00000004, 0x00000023, 0x00000018, 0x00050048, 0x0000015f, 0x00000005, 0x00000023,
++    0x0000001c, 0x00050048, 0x0000015f, 0x00000006, 0x00000023, 0x00000020, 0x00050048, 0x0000015f,
++    0x00000007, 0x00000023, 0x00000024, 0x00050048, 0x0000015f, 0x00000008, 0x00000023, 0x00000028,
++    0x00050048, 0x0000015f, 0x00000009, 0x00000023, 0x0000002c, 0x00040047, 0x00000185, 0x0000000b,
++    0x0000001c, 0x00040047, 0x000001ce, 0x00000021, 0x00000001, 0x00040047, 0x000001ce, 0x00000022,
++    0x00000001, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006,
++    0x00000020, 0x00040020, 0x00000007, 0x00000007, 0x00000006, 0x00040017, 0x0000000c, 0x00000006,
++    0x00000004, 0x00040015, 0x0000000e, 0x00000020, 0x00000000, 0x00040020, 0x0000000f, 0x00000007,
++    0x0000000e, 0x00020014, 0x00000010, 0x00040017, 0x00000012, 0x00000006, 0x00000003, 0x00040015,
++    0x00000026, 0x00000040, 0x00000000, 0x0004002b, 0x0000000e, 0x00000028, 0x00000008, 0x0004001c,
++    0x00000029, 0x0000000e, 0x00000028, 0x00040020, 0x0000002a, 0x00000007, 0x00000029, 0x0004002b,
++    0x00000006, 0x00000033, 0x3b4d2e1c, 0x0004002b, 0x00000006, 0x00000039, 0x414eb852, 0x0004002b,
++    0x00000006, 0x0000003c, 0x3f870a3d, 0x0004002b, 0x00000006, 0x0000003e, 0x3ed55555, 0x0004002b,
++    0x00000006, 0x00000041, 0x3d6147ae, 0x0004002b, 0x0000000e, 0x00000047, 0x00000002, 0x0004002b,
++    0x0000000e, 0x0000004b, 0x00000001, 0x0004002b, 0x0000000e, 0x00000050, 0x00000000, 0x0004002b,
++    0x00000006, 0x00000054, 0x00000000, 0x0004002b, 0x00000006, 0x00000055, 0x3f800000, 0x00040020,
++    0x0000005a, 0x00000007, 0x00000012, 0x0004002b, 0x00000006, 0x00000074, 0x3e59b3d0, 0x0004002b,
++    0x00000006, 0x00000075, 0x3e991687, 0x0004002b, 0x00000006, 0x00000079, 0x3d93dd98, 0x0004002b,
++    0x00000006, 0x0000007a, 0x3de978d5, 0x0004002b, 0x00000006, 0x000000a4, 0x3f000000, 0x0004002b,
++    0x0000000e, 0x000000bc, 0x000003ff, 0x0004002b, 0x00000006, 0x000000be, 0x3e800000, 0x0004002b,
++    0x00000006, 0x000000c3, 0x44000000, 0x0004002b, 0x00000006, 0x000000c5, 0x44800000, 0x0004002b,
++    0x00000006, 0x000000c6, 0x44600000, 0x0004002b, 0x00000006, 0x000000df, 0x42800000, 0x0004002b,
++    0x00000006, 0x000000e0, 0x445b0000, 0x00030027, 0x000000ed, 0x000014e5, 0x0003001d, 0x000000ee,
++    0x0000000e, 0x0003001e, 0x000000ef, 0x000000ee, 0x00040020, 0x000000ed, 0x000014e5, 0x000000ef,
++    0x0004002b, 0x0000000e, 0x000000f6, 0x00000004, 0x0004002b, 0x0000000e, 0x00000124, 0x00000006,
++    0x0004002b, 0x0000000e, 0x00000126, 0x00000010, 0x0004002b, 0x0000000e, 0x0000012c, 0x0000ffff,
++    0x0004002b, 0x0000000e, 0x0000013b, 0x000000ff, 0x00040015, 0x00000142, 0x00000020, 0x00000001,
++    0x0004002b, 0x00000142, 0x00000143, 0x00000001, 0x0004002b, 0x00000142, 0x00000146, 0x00000000,
++    0x0004002b, 0x0000000e, 0x00000149, 0xffffffff, 0x00040020, 0x00000152, 0x000014e5, 0x0000000e,
++    0x000c001e, 0x0000015f, 0x00000026, 0x00000026, 0x0000000e, 0x0000000e, 0x0000000e, 0x0000000e,
++    0x0000000e, 0x0000000e, 0x0000000e, 0x0000000e, 0x00040020, 0x00000160, 0x00000009, 0x0000015f,
++    0x0004003b, 0x00000160, 0x00000161, 0x00000009, 0x0004002b, 0x00000142, 0x00000162, 0x00000009,
++    0x00040020, 0x00000163, 0x00000009, 0x0000000e, 0x0004002b, 0x0000000e, 0x00000166, 0x00000003,
++    0x0004002b, 0x0000000e, 0x00000175, 0x00000040, 0x0004002b, 0x0000000e, 0x0000017b, 0x00000080,
++    0x00040017, 0x00000183, 0x0000000e, 0x00000003, 0x00040020, 0x00000184, 0x00000001, 0x00000183,
++    0x0004003b, 0x00000184, 0x00000185, 0x00000001, 0x00040020, 0x00000186, 0x00000001, 0x0000000e,
++    0x0004002b, 0x00000142, 0x00000190, 0x00000006, 0x0004002b, 0x00000142, 0x00000198, 0x00000007,
++    0x0004001c, 0x000001c5, 0x00000012, 0x000000f6, 0x0004001c, 0x000001c6, 0x000001c5, 0x00000047,
++    0x00040020, 0x000001c7, 0x00000007, 0x000001c6, 0x00090019, 0x000001cb, 0x00000006, 0x00000001,
++    0x00000000, 0x00000000, 0x00000000, 0x00000002, 0x00000002, 0x0003001d, 0x000001cc, 0x000001cb,
++    0x00040020, 0x000001cd, 0x00000000, 0x000001cc, 0x0004003b, 0x000001cd, 0x000001ce, 0x00000000,
++    0x0004002b, 0x00000142, 0x000001cf, 0x00000008, 0x00040020, 0x000001d2, 0x00000000, 0x000001cb,
++    0x00040017, 0x000001dd, 0x00000142, 0x00000002, 0x00040020, 0x000001fa, 0x00000009, 0x00000026,
++    0x0004002b, 0x00000142, 0x00000201, 0x00000004, 0x00040017, 0x00000239, 0x00000006, 0x00000002,
++    0x0005002c, 0x00000239, 0x0000023c, 0x00000054, 0x00000054, 0x0004002b, 0x00000142, 0x0000028f,
++    0x00000005, 0x0006002c, 0x00000012, 0x0000057a, 0x00000054, 0x00000054, 0x00000054, 0x0006002c,
++    0x00000012, 0x0000057b, 0x00000055, 0x00000055, 0x00000055, 0x0004002b, 0x00000006, 0x00000584,
++    0x3f49930c, 0x0004002b, 0x00000006, 0x00000585, 0x3f3374bc, 0x0004002b, 0x00000006, 0x0000058c,
++    0x3fed844d, 0x0004002b, 0x00000006, 0x0000058d, 0x3fe2d0e5, 0x0004002b, 0x00000006, 0x00000590,
++    0x3fc9930c, 0x0004002b, 0x00000006, 0x00000591, 0x3fb374bc, 0x00050036, 0x00000002, 0x00000004,
++    0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003b, 0x000001c7, 0x000001c8, 0x00000007,
++    0x0004003b, 0x0000002a, 0x000001e7, 0x00000007, 0x0004003b, 0x0000002a, 0x0000020d, 0x00000007,
++    0x0004003b, 0x0000002a, 0x0000029e, 0x00000007, 0x000300f7, 0x000002a5, 0x00000000, 0x000300fb,
++    0x00000050, 0x000002a6, 0x000200f8, 0x000002a6, 0x00050041, 0x00000163, 0x00000164, 0x00000161,
++    0x00000162, 0x0004003d, 0x0000000e, 0x00000165, 0x00000164, 0x000500c7, 0x0000000e, 0x00000167,
++    0x00000165, 0x00000166, 0x000500c7, 0x0000000e, 0x0000016b, 0x00000165, 0x000000f6, 0x000500ab,
++    0x00000010, 0x0000016c, 0x0000016b, 0x00000050, 0x000500c2, 0x0000000e, 0x00000170, 0x00000165,
++    0x000000f6, 0x000500c7, 0x0000000e, 0x00000171, 0x00000170, 0x00000166, 0x000500c7, 0x0000000e,
++    0x00000176, 0x00000165, 0x00000175, 0x000500ab, 0x00000010, 0x00000177, 0x00000176, 0x00000050,
++    0x000500c7, 0x0000000e, 0x0000017c, 0x00000165, 0x0000017b, 0x000500ab, 0x00000010, 0x0000017d,
++    0x0000017c, 0x00000050, 0x000500aa, 0x00000010, 0x00000180, 0x00000167, 0x00000050, 0x000600a9,
++    0x0000000e, 0x00000181, 0x00000180, 0x00000047, 0x0000004b, 0x00050041, 0x00000186, 0x00000187,
++    0x00000185, 0x00000050, 0x0004003d, 0x0000000e, 0x00000188, 0x00000187, 0x00050084, 0x0000000e,
++    0x00000189, 0x00000188, 0x000000f6, 0x00050041, 0x00000186, 0x0000018b, 0x00000185, 0x0000004b,
++    0x0004003d, 0x0000000e, 0x0000018c, 0x0000018b, 0x00050084, 0x0000000e, 0x0000018e, 0x0000018c,
++    0x00000181, 0x00050041, 0x00000163, 0x00000191, 0x00000161, 0x00000190, 0x0004003d, 0x0000000e,
++    0x00000192, 0x00000191, 0x000500ae, 0x00000010, 0x00000193, 0x00000189, 0x00000192, 0x000400a8,
++    0x00000010, 0x00000194, 0x00000193, 0x000300f7, 0x00000196, 0x00000000, 0x000400fa, 0x00000194,
++    0x00000195, 0x00000196, 0x000200f8, 0x00000195, 0x00050041, 0x00000163, 0x00000199, 0x00000161,
++    0x00000198, 0x0004003d, 0x0000000e, 0x0000019a, 0x00000199, 0x000500ae, 0x00000010, 0x0000019b,
++    0x0000018e, 0x0000019a, 0x000200f9, 0x00000196, 0x000200f8, 0x00000196, 0x000700f5, 0x00000010,
++    0x0000019c, 0x00000193, 0x000002a6, 0x0000019b, 0x00000195, 0x000300f7, 0x0000019e, 0x00000000,
++    0x000400fa, 0x0000019c, 0x0000019d, 0x0000019e, 0x000200f8, 0x0000019d, 0x000200f9, 0x000002a5,
++    0x000200f8, 0x0000019e, 0x00050082, 0x0000000e, 0x000001a4, 0x00000192, 0x00000189, 0x0007000c,
++    0x0000000e, 0x000001a5, 0x00000001, 0x00000026, 0x000000f6, 0x000001a4, 0x00050041, 0x00000163,
++    0x000001a8, 0x00000161, 0x00000198, 0x0004003d, 0x0000000e, 0x000001a9, 0x000001a8, 0x00050082,
++    0x0000000e, 0x000001ab, 0x000001a9, 0x0000018e, 0x0007000c, 0x0000000e, 0x000001ac, 0x00000001,
++    0x00000026, 0x00000181, 0x000001ab, 0x000600a9, 0x0000000e, 0x000001af, 0x0000016c, 0x000000bc,
++    0x0000013b, 0x000600a9, 0x0000000e, 0x000001b2, 0x0000016c, 0x00000047, 0x0000004b, 0x000200f9,
++    0x000001b4, 0x000200f8, 0x000001b4, 0x000700f5, 0x0000000e, 0x0000052a, 0x00000050, 0x0000019e,
++    0x00000215, 0x000001b7, 0x000500b0, 0x00000010, 0x000001bb, 0x0000052a, 0x000001ac, 0x000400f6,
++    0x000001b6, 0x000001b7, 0x00000000, 0x000400fa, 0x000001bb, 0x000001b5, 0x000001b6, 0x000200f8,
++    0x000001b5, 0x000200f9, 0x000001bd, 0x000200f8, 0x000001bd, 0x000700f5, 0x0000000e, 0x00000547,
++    0x00000050, 0x000001b5, 0x000001f9, 0x000001c0, 0x000500b0, 0x00000010, 0x000001c4, 0x00000547,
++    0x000001a5, 0x000400f6, 0x000001bf, 0x000001c0, 0x00000000, 0x000400fa, 0x000001c4, 0x000001be,
++    0x000001bf, 0x000200f8, 0x000001be, 0x00050041, 0x00000163, 0x000001d0, 0x00000161, 0x000001cf,
++    0x0004003d, 0x0000000e, 0x000001d1, 0x000001d0, 0x00050041, 0x000001d2, 0x000001d3, 0x000001ce,
++    0x000001d1, 0x0004003d, 0x000001cb, 0x000001d4, 0x000001d3, 0x00050080, 0x0000000e, 0x000001d7,
++    0x00000189, 0x00000547, 0x0004007c, 0x00000142, 0x000001d8, 0x000001d7, 0x00050080, 0x0000000e,
++    0x000001db, 0x0000018e, 0x0000052a, 0x0004007c, 0x00000142, 0x000001dc, 0x000001db, 0x00050050,
++    0x000001dd, 0x000001de, 0x000001d8, 0x000001dc, 0x00050062, 0x0000000c, 0x000001df, 0x000001d4,
++    0x000001de, 0x000300f7, 0x00000306, 0x00000000, 0x000300fb, 0x00000050, 0x000002bd, 0x000200f8,
++    0x000002bd, 0x000500aa, 0x00000010, 0x000002bf, 0x00000171, 0x00000047, 0x000300f7, 0x000002cb,
++    0x00000000, 0x000400fa, 0x000002bf, 0x000002c0, 0x000002cb, 0x000200f8, 0x000002c0, 0x00050051,
++    0x00000006, 0x000002c2, 0x000001df, 0x00000001, 0x00050051, 0x00000006, 0x000002c4, 0x000001df,
++    0x00000002, 0x00050051, 0x00000006, 0x000002c6, 0x000001df, 0x00000000, 0x00060050, 0x00000012,
++    0x000002c7, 0x000002c2, 0x000002c4, 0x000002c6, 0x0008000c, 0x00000012, 0x000002ca, 0x00000001,
++    0x0000002b, 0x000002c7, 0x0000057a, 0x0000057b, 0x000200f9, 0x00000306, 0x000200f8, 0x000002cb,
++    0x0008004f, 0x00000012, 0x000002cd, 0x000001df, 0x000001df, 0x00000000, 0x00000001, 0x00000002,
++    0x0008000c, 0x00000012, 0x000002d0, 0x00000001, 0x0000002b, 0x000002cd, 0x0000057a, 0x0000057b,
++    0x000500aa, 0x00000010, 0x000002d2, 0x00000171, 0x0000004b, 0x000300f7, 0x000002de, 0x00000000,
++    0x000400fa, 0x000002d2, 0x000002d3, 0x000002de, 0x000200f8, 0x000002d3, 0x00050051, 0x00000006,
++    0x000002d5, 0x000002d0, 0x00000000, 0x000500bc, 0x00000010, 0x0000030c, 0x000002d5, 0x00000033,
++    0x000300f7, 0x00000315, 0x00000000, 0x000400fa, 0x0000030c, 0x0000030d, 0x00000310, 0x000200f8,
++    0x00000310, 0x0007000c, 0x00000006, 0x00000312, 0x00000001, 0x0000001a, 0x000002d5, 0x0000003e,
++    0x00050085, 0x00000006, 0x00000313, 0x0000003c, 0x00000312, 0x00050083, 0x00000006, 0x00000314,
++    0x00000313, 0x00000041, 0x000200f9, 0x00000315, 0x000200f8, 0x0000030d, 0x00050085, 0x00000006,
++    0x0000030f, 0x000002d5, 0x00000039, 0x000200f9, 0x00000315, 0x000200f8, 0x00000315, 0x000700f5,
++    0x00000006, 0x00000553, 0x0000030f, 0x0000030d, 0x00000314, 0x00000310, 0x00050051, 0x00000006,
++    0x000002d8, 0x000002d0, 0x00000001, 0x000500bc, 0x00000010, 0x0000031b, 0x000002d8, 0x00000033,
++    0x000300f7, 0x00000324, 0x00000000, 0x000400fa, 0x0000031b, 0x0000031c, 0x0000031f, 0x000200f8,
++    0x0000031f, 0x0007000c, 0x00000006, 0x00000321, 0x00000001, 0x0000001a, 0x000002d8, 0x0000003e,
++    0x00050085, 0x00000006, 0x00000322, 0x0000003c, 0x00000321, 0x00050083, 0x00000006, 0x00000323,
++    0x00000322, 0x00000041, 0x000200f9, 0x00000324, 0x000200f8, 0x0000031c, 0x00050085, 0x00000006,
++    0x0000031e, 0x000002d8, 0x00000039, 0x000200f9, 0x00000324, 0x000200f8, 0x00000324, 0x000700f5,
++    0x00000006, 0x00000555, 0x0000031e, 0x0000031c, 0x00000323, 0x0000031f, 0x00050051, 0x00000006,
++    0x000002db, 0x000002d0, 0x00000002, 0x000500bc, 0x00000010, 0x0000032a, 0x000002db, 0x00000033,
++    0x000300f7, 0x00000333, 0x00000000, 0x000400fa, 0x0000032a, 0x0000032b, 0x0000032e, 0x000200f8,
++    0x0000032e, 0x0007000c, 0x00000006, 0x00000330, 0x00000001, 0x0000001a, 0x000002db, 0x0000003e,
++    0x00050085, 0x00000006, 0x00000331, 0x0000003c, 0x00000330, 0x00050083, 0x00000006, 0x00000332,
++    0x00000331, 0x00000041, 0x000200f9, 0x00000333, 0x000200f8, 0x0000032b, 0x00050085, 0x00000006,
++    0x0000032d, 0x000002db, 0x00000039, 0x000200f9, 0x00000333, 0x000200f8, 0x00000333, 0x000700f5,
++    0x00000006, 0x00000557, 0x0000032d, 0x0000032b, 0x00000332, 0x0000032e, 0x00060050, 0x00000012,
++    0x000002dd, 0x00000553, 0x00000555, 0x00000557, 0x000200f9, 0x000002de, 0x000200f8, 0x000002de,
++    0x000700f5, 0x00000012, 0x00000558, 0x000002d0, 0x000002cb, 0x000002dd, 0x00000333, 0x000600a9,
++    0x00000006, 0x000002e0, 0x0000017d, 0x00000074, 0x00000075, 0x000600a9, 0x00000006, 0x000002e2,
++    0x0000017d, 0x00000079, 0x0000007a, 0x00050051, 0x00000006, 0x000002e5, 0x00000558, 0x00000000,
++    0x00050085, 0x00000006, 0x000002e6, 0x000002e0, 0x000002e5, 0x000600a9, 0x00000006, 0x000002e8,
++    0x0000017d, 0x00000584, 0x00000585, 0x00050083, 0x00000006, 0x000002ea, 0x000002e8, 0x000002e2,
++    0x00050051, 0x00000006, 0x000002ec, 0x00000558, 0x00000001, 0x00050085, 0x00000006, 0x000002ed,
++    0x000002ea, 0x000002ec, 0x00050081, 0x00000006, 0x000002ee, 0x000002e6, 0x000002ed, 0x00050051,
++    0x00000006, 0x000002f1, 0x00000558, 0x00000002, 0x00050085, 0x00000006, 0x000002f2, 0x000002e2,
++    0x000002f1, 0x00050081, 0x00000006, 0x000002f3, 0x000002ee, 0x000002f2, 0x00050083, 0x00000006,
++    0x000002f8, 0x000002f1, 0x000002f3, 0x000600a9, 0x00000006, 0x000002fb, 0x0000017d, 0x0000058c,
++    0x0000058d, 0x00050088, 0x00000006, 0x000002fc, 0x000002f8, 0x000002fb, 0x00050083, 0x00000006,
++    0x00000300, 0x000002e5, 0x000002f3, 0x000600a9, 0x00000006, 0x00000303, 0x0000017d, 0x00000590,
++    0x00000591, 0x00050088, 0x00000006, 0x00000304, 0x00000300, 0x00000303, 0x00060050, 0x00000012,
++    0x00000305, 0x000002f3, 0x000002fc, 0x00000304, 0x000200f9, 0x00000306, 0x000200f8, 0x00000306,
++    0x000700f5, 0x00000012, 0x00000559, 0x000002ca, 0x000002c0, 0x00000305, 0x000002de, 0x00060041,
++    0x0000005a, 0x000001e6, 0x000001c8, 0x0000052a, 0x00000547, 0x0003003e, 0x000001e6, 0x00000559,
++    0x00070041, 0x00000007, 0x000001ed, 0x000001c8, 0x0000052a, 0x00000547, 0x00000050, 0x0004003d,
++    0x00000006, 0x000001ee, 0x000001ed, 0x000300f7, 0x0000036f, 0x00000000, 0x000300fb, 0x00000050,
++    0x00000343, 0x000200f8, 0x00000343, 0x000300f7, 0x0000034d, 0x00000000, 0x000400fa, 0x000002bf,
++    0x00000346, 0x0000034d, 0x000200f8, 0x00000346, 0x00040070, 0x00000006, 0x00000349, 0x000001af,
++    0x00050085, 0x00000006, 0x0000034a, 0x000001ee, 0x00000349, 0x00050081, 0x00000006, 0x00000374,
++    0x0000034a, 0x000000a4, 0x0006000c, 0x00000006, 0x00000375, 0x00000001, 0x00000008, 0x00000374,
++    0x0008000c, 0x00000006, 0x00000378, 0x00000001, 0x0000002b, 0x00000375, 0x00000054, 0x00000349,
++    0x0004006d, 0x0000000e, 0x00000379, 0x00000378, 0x000200f9, 0x0000036f, 0x000200f8, 0x0000034d,
++    0x000600a9, 0x00000006, 0x00000350, 0x0000016c, 0x00000055, 0x000000be, 0x000300f7, 0x0000036d,
++    0x00000000, 0x000400fa, 0x00000177, 0x0000035e, 0x00000365, 0x000200f8, 0x00000365, 0x00050085,
++    0x00000006, 0x00000367, 0x000000e0, 0x000001ee, 0x00050081, 0x00000006, 0x00000368, 0x000000df,
++    0x00000367, 0x00050085, 0x00000006, 0x0000036a, 0x00000368, 0x00000350, 0x00050081, 0x00000006,
++    0x0000038f, 0x0000036a, 0x000000a4, 0x0006000c, 0x00000006, 0x00000390, 0x00000001, 0x00000008,
++    0x0000038f, 0x00040070, 0x00000006, 0x00000392, 0x000001af, 0x0008000c, 0x00000006, 0x00000393,
++    0x00000001, 0x0000002b, 0x00000390, 0x00000054, 0x00000392, 0x0004006d, 0x0000000e, 0x00000394,
++    0x00000393, 0x000200f9, 0x0000036d, 0x000200f8, 0x0000035e, 0x00040070, 0x00000006, 0x00000361,
++    0x000001af, 0x00050085, 0x00000006, 0x00000362, 0x000001ee, 0x00000361, 0x00050081, 0x00000006,
++    0x00000386, 0x00000362, 0x000000a4, 0x0006000c, 0x00000006, 0x00000387, 0x00000001, 0x00000008,
++    0x00000386, 0x0008000c, 0x00000006, 0x0000038a, 0x00000001, 0x0000002b, 0x00000387, 0x00000054,
++    0x00000361, 0x0004006d, 0x0000000e, 0x0000038b, 0x0000038a, 0x000200f9, 0x0000036d, 0x000200f8,
++    0x0000036d, 0x000700f5, 0x0000000e, 0x00000564, 0x0000038b, 0x0000035e, 0x00000394, 0x00000365,
++    0x000200f9, 0x0000036f, 0x000200f8, 0x0000036f, 0x000700f5, 0x0000000e, 0x00000565, 0x00000379,
++    0x00000346, 0x00000564, 0x0000036d, 0x00050041, 0x0000000f, 0x000001f7, 0x000001e7, 0x00000547,
++    0x0003003e, 0x000001f7, 0x00000565, 0x000200f9, 0x000001c0, 0x000200f8, 0x000001c0, 0x00050080,
++    0x0000000e, 0x000001f9, 0x00000547, 0x00000143, 0x000200f9, 0x000001bd, 0x000200f8, 0x000001bf,
++    0x00050041, 0x000001fa, 0x000001fb, 0x00000161, 0x00000146, 0x0004003d, 0x00000026, 0x000001fc,
++    0x000001fb, 0x00050080, 0x0000000e, 0x000001ff, 0x0000018e, 0x0000052a, 0x00040071, 0x00000026,
++    0x00000200, 0x000001ff, 0x00050041, 0x00000163, 0x00000202, 0x00000161, 0x00000201, 0x0004003d,
++    0x0000000e, 0x00000203, 0x00000202, 0x00040071, 0x00000026, 0x00000204, 0x00000203, 0x00050084,
++    0x00000026, 0x00000205, 0x00000200, 0x00000204, 0x00050080, 0x00000026, 0x00000206, 0x000001fc,
++    0x00000205, 0x00050084, 0x0000000e, 0x00000209, 0x00000189, 0x000001b2, 0x00040071, 0x00000026,
++    0x0000020a, 0x00000209, 0x00050080, 0x00000026, 0x0000020b, 0x00000206, 0x0000020a, 0x0004003d,
++    0x00000029, 0x0000020e, 0x000001e7, 0x0003003e, 0x0000020d, 0x0000020e, 0x00040078, 0x000000ed,
++    0x000003a0, 0x0000020b, 0x000600a9, 0x0000000e, 0x000003a2, 0x0000016c, 0x00000047, 0x000000f6,
++    0x00050080, 0x0000000e, 0x000003a5, 0x000001a5, 0x000003a2, 0x00050082, 0x0000000e, 0x000003a6,
++    0x000003a5, 0x0000004b, 0x00050086, 0x0000000e, 0x000003a8, 0x000003a6, 0x000003a2, 0x000200f9,
++    0x000003a9, 0x000200f8, 0x000003a9, 0x000700f5, 0x0000000e, 0x00000549, 0x00000050, 0x000001bf,
++    0x000003f7, 0x000003f5, 0x000500b0, 0x00000010, 0x000003ad, 0x00000549, 0x000003a8, 0x000400f6,
++    0x000003f8, 0x000003f5, 0x00000000, 0x000400fa, 0x000003ad, 0x000003ae, 0x000003f8, 0x000200f8,
++    0x000003ae, 0x000200f9, 0x000003af, 0x000200f8, 0x000003af, 0x000700f5, 0x0000000e, 0x0000054e,
++    0x00000050, 0x000003ae, 0x00000578, 0x000003de, 0x000700f5, 0x0000000e, 0x0000054d, 0x00000050,
++    0x000003ae, 0x00000576, 0x000003de, 0x000700f5, 0x0000000e, 0x0000054b, 0x00000050, 0x000003ae,
++    0x000003e0, 0x000003de, 0x000500b0, 0x00000010, 0x000003b3, 0x0000054b, 0x000003a2, 0x000400f6,
++    0x000003e1, 0x000003de, 0x00000000, 0x000400fa, 0x000003b3, 0x000003b4, 0x000003e1, 0x000200f8,
++    0x000003b4, 0x00050084, 0x0000000e, 0x000003b7, 0x00000549, 0x000003a2, 0x00050080, 0x0000000e,
++    0x000003b9, 0x000003b7, 0x0000054b, 0x000500b0, 0x00000010, 0x000003bc, 0x000003b9, 0x000001a5,
++    0x000300f7, 0x000003dd, 0x00000000, 0x000400fa, 0x000003bc, 0x000003bd, 0x000003dd, 0x000200f8,
++    0x000003bd, 0x000300f7, 0x000003dc, 0x00000000, 0x000400fa, 0x0000016c, 0x000003bf, 0x000003ce,
++    0x000200f8, 0x000003ce, 0x00050041, 0x0000000f, 0x000003d0, 0x0000020d, 0x000003b9, 0x0004003d,
++    0x0000000e, 0x000003d1, 0x000003d0, 0x00050084, 0x0000000e, 0x000003d3, 0x00000028, 0x0000054b,
++    0x000500c4, 0x0000000e, 0x000003d4, 0x000003d1, 0x000003d3, 0x000500c5, 0x0000000e, 0x000003d6,
++    0x0000054e, 0x000003d4, 0x000500c4, 0x0000000e, 0x000003d9, 0x0000013b, 0x000003d3, 0x000500c5,
++    0x0000000e, 0x000003db, 0x0000054d, 0x000003d9, 0x000200f9, 0x000003dc, 0x000200f8, 0x000003bf,
++    0x00050041, 0x0000000f, 0x000003c1, 0x0000020d, 0x000003b9, 0x0004003d, 0x0000000e, 0x000003c2,
++    0x000003c1, 0x000500c4, 0x0000000e, 0x000003c3, 0x000003c2, 0x00000124, 0x00050084, 0x0000000e,
++    0x000003c5, 0x00000126, 0x0000054b, 0x000500c4, 0x0000000e, 0x000003c6, 0x000003c3, 0x000003c5,
++    0x000500c5, 0x0000000e, 0x000003c8, 0x0000054e, 0x000003c6, 0x000500c4, 0x0000000e, 0x000003cb,
++    0x0000012c, 0x000003c5, 0x000500c5, 0x0000000e, 0x000003cd, 0x0000054d, 0x000003cb, 0x000200f9,
++    0x000003dc, 0x000200f8, 0x000003dc, 0x000700f5, 0x0000000e, 0x00000579, 0x000003c8, 0x000003bf,
++    0x000003d6, 0x000003ce, 0x000700f5, 0x0000000e, 0x00000577, 0x000003cd, 0x000003bf, 0x000003db,
++    0x000003ce, 0x000200f9, 0x000003dd, 0x000200f8, 0x000003dd, 0x000700f5, 0x0000000e, 0x00000578,
++    0x0000054e, 0x000003b4, 0x00000579, 0x000003dc, 0x000700f5, 0x0000000e, 0x00000576, 0x0000054d,
++    0x000003b4, 0x00000577, 0x000003dc, 0x000200f9, 0x000003de, 0x000200f8, 0x000003de, 0x00050080,
++    0x0000000e, 0x000003e0, 0x0000054b, 0x00000143, 0x000200f9, 0x000003af, 0x000200f8, 0x000003e1,
++    0x000500aa, 0x00000010, 0x000003e5, 0x0000054d, 0x00000149, 0x000300f7, 0x000003f2, 0x00000000,
++    0x000400fa, 0x000003e5, 0x000003e6, 0x000003e8, 0x000200f8, 0x000003e8, 0x00060041, 0x00000152,
++    0x000003eb, 0x000003a0, 0x00000146, 0x00000549, 0x0006003d, 0x0000000e, 0x000003ec, 0x000003eb,
++    0x00000002, 0x00000004, 0x000400c8, 0x0000000e, 0x000003ee, 0x0000054d, 0x000500c7, 0x0000000e,
++    0x000003ef, 0x000003ec, 0x000003ee, 0x000500c5, 0x0000000e, 0x000003f1, 0x000003ef, 0x0000054e,
++    0x000200f9, 0x000003f2, 0x000200f8, 0x000003e6, 0x000200f9, 0x000003f2, 0x000200f8, 0x000003f2,
++    0x000700f5, 0x0000000e, 0x0000054f, 0x0000054e, 0x000003e6, 0x000003f1, 0x000003e8, 0x00060041,
++    0x00000152, 0x000003f4, 0x000003a0, 0x00000146, 0x00000549, 0x0005003e, 0x000003f4, 0x0000054f,
++    0x00000002, 0x00000004, 0x000200f9, 0x000003f5, 0x000200f8, 0x000003f5, 0x00050080, 0x0000000e,
++    0x000003f7, 0x00000549, 0x00000143, 0x000200f9, 0x000003a9, 0x000200f8, 0x000003f8, 0x000200f9,
++    0x000001b7, 0x000200f8, 0x000001b7, 0x00050080, 0x0000000e, 0x00000215, 0x0000052a, 0x00000143,
++    0x000200f9, 0x000001b4, 0x000200f8, 0x000001b6, 0x000500aa, 0x00000010, 0x00000218, 0x00000167,
++    0x00000047, 0x000600a9, 0x0000000e, 0x00000219, 0x00000218, 0x0000004b, 0x00000047, 0x00050086,
++    0x0000000e, 0x0000021d, 0x00000189, 0x00000219, 0x00050080, 0x0000000e, 0x00000221, 0x000001a5,
++    0x00000219, 0x00050082, 0x0000000e, 0x00000222, 0x00000221, 0x0000004b, 0x00050086, 0x0000000e,
++    0x00000224, 0x00000222, 0x00000219, 0x000600a9, 0x0000000e, 0x00000594, 0x00000180, 0x0000018c,
++    0x0000018e, 0x000200f9, 0x00000231, 0x000200f8, 0x00000231, 0x000700f5, 0x0000000e, 0x0000052c,
++    0x00000050, 0x000001b6, 0x0000028a, 0x00000234, 0x000500b0, 0x00000010, 0x00000238, 0x0000052c,
++    0x00000224, 0x000400f6, 0x00000233, 0x00000234, 0x00000000, 0x000400fa, 0x00000238, 0x00000232,
++    0x00000233, 0x000200f8, 0x00000232, 0x000200f9, 0x0000023f, 0x000200f8, 0x0000023f, 0x000700f5,
++    0x00000006, 0x00000538, 0x00000054, 0x00000232, 0x00000546, 0x00000242, 0x000700f5, 0x00000239,
++    0x00000537, 0x0000023c, 0x00000232, 0x00000545, 0x00000242, 0x000700f5, 0x0000000e, 0x00000536,
++    0x00000050, 0x00000232, 0x00000265, 0x00000242, 0x000500b0, 0x00000010, 0x00000246, 0x00000536,
++    0x000001ac, 0x000400f6, 0x00000241, 0x00000242, 0x00000000, 0x000400fa, 0x00000246, 0x00000240,
++    0x00000241, 0x000200f8, 0x00000240, 0x00050084, 0x0000000e, 0x0000024a, 0x0000052c, 0x00000219,
++    0x000200f9, 0x0000024b, 0x000200f8, 0x0000024b, 0x000700f5, 0x00000006, 0x00000546, 0x00000538,
++    0x00000240, 0x00000261, 0x0000024c, 0x000700f5, 0x00000239, 0x00000545, 0x00000537, 0x00000240,
++    0x0000025f, 0x0000024c, 0x000700f5, 0x0000000e, 0x00000542, 0x0000024a, 0x00000240, 0x00000263,
++    0x0000024c, 0x00050080, 0x0000000e, 0x00000255, 0x0000024a, 0x00000219, 0x0007000c, 0x0000000e,
++    0x00000257, 0x00000001, 0x00000026, 0x00000255, 0x000001a5, 0x000500b0, 0x00000010, 0x00000258,
++    0x00000542, 0x00000257, 0x000400f6, 0x0000024d, 0x0000024c, 0x00000000, 0x000400fa, 0x00000258,
++    0x0000024c, 0x0000024d, 0x000200f8, 0x0000024c, 0x00060041, 0x0000005a, 0x0000025b, 0x000001c8,
++    0x00000536, 0x00000542, 0x0004003d, 0x00000012, 0x0000025c, 0x0000025b, 0x0007004f, 0x00000239,
++    0x0000025d, 0x0000025c, 0x0000025c, 0x00000001, 0x00000002, 0x00050081, 0x00000239, 0x0000025f,
++    0x00000545, 0x0000025d, 0x00050081, 0x00000006, 0x00000261, 0x00000546, 0x00000055, 0x00050080,
++    0x0000000e, 0x00000263, 0x00000542, 0x00000143, 0x000200f9, 0x0000024b, 0x000200f8, 0x0000024d,
++    0x000200f9, 0x00000242, 0x000200f8, 0x00000242, 0x00050080, 0x0000000e, 0x00000265, 0x00000536,
++    0x00000143, 0x000200f9, 0x0000023f, 0x000200f8, 0x00000241, 0x00050050, 0x00000239, 0x00000269,
++    0x00000538, 0x00000538, 0x00050088, 0x00000239, 0x0000026a, 0x00000537, 0x00000269, 0x00050084,
++    0x0000000e, 0x0000026c, 0x00000047, 0x0000052c, 0x00050051, 0x00000006, 0x00000270, 0x0000026a,
++    0x00000000, 0x000300f7, 0x00000433, 0x00000000, 0x000300fb, 0x00000050, 0x00000407, 0x000200f8,
++    0x00000407, 0x000500aa, 0x00000010, 0x00000409, 0x00000171, 0x00000047, 0x000300f7, 0x00000411,
++    0x00000000, 0x000400fa, 0x00000409, 0x0000040a, 0x00000411, 0x000200f8, 0x0000040a, 0x00040070,
++    0x00000006, 0x0000040d, 0x000001af, 0x00050085, 0x00000006, 0x0000040e, 0x00000270, 0x0000040d,
++    0x00050081, 0x00000006, 0x00000438, 0x0000040e, 0x000000a4, 0x0006000c, 0x00000006, 0x00000439,
++    0x00000001, 0x00000008, 0x00000438, 0x0008000c, 0x00000006, 0x0000043c, 0x00000001, 0x0000002b,
++    0x00000439, 0x00000054, 0x0000040d, 0x0004006d, 0x0000000e, 0x0000043d, 0x0000043c, 0x000200f9,
++    0x00000433, 0x000200f8, 0x00000411, 0x000600a9, 0x00000006, 0x00000414, 0x0000016c, 0x00000055,
++    0x000000be, 0x000600a9, 0x00000006, 0x00000418, 0x00000177, 0x000000c5, 0x000000c6, 0x00050085,
++    0x00000006, 0x0000041a, 0x00000418, 0x00000270, 0x00050081, 0x00000006, 0x0000041b, 0x000000c3,
++    0x0000041a, 0x00050085, 0x00000006, 0x0000041d, 0x0000041b, 0x00000414, 0x00050081, 0x00000006,
++    0x00000441, 0x0000041d, 0x000000a4, 0x0006000c, 0x00000006, 0x00000442, 0x00000001, 0x00000008,
++    0x00000441, 0x00040070, 0x00000006, 0x00000444, 0x000001af, 0x0008000c, 0x00000006, 0x00000445,
++    0x00000001, 0x0000002b, 0x00000442, 0x00000054, 0x00000444, 0x0004006d, 0x0000000e, 0x00000446,
++    0x00000445, 0x000200f9, 0x00000433, 0x000200f8, 0x00000433, 0x000700f5, 0x0000000e, 0x0000053b,
++    0x0000043d, 0x0000040a, 0x00000446, 0x00000411, 0x00050041, 0x0000000f, 0x00000279, 0x000001e7,
++    0x0000026c, 0x0003003e, 0x00000279, 0x0000053b, 0x00050080, 0x0000000e, 0x0000027c, 0x0000026c,
++    0x0000004b, 0x00050051, 0x00000006, 0x0000027f, 0x0000026a, 0x00000001, 0x000300f7, 0x00000493,
++    0x00000000, 0x000300fb, 0x00000050, 0x00000467, 0x000200f8, 0x00000467, 0x000300f7, 0x00000471,
++    0x00000000, 0x000400fa, 0x00000409, 0x0000046a, 0x00000471, 0x000200f8, 0x0000046a, 0x00040070,
++    0x00000006, 0x0000046d, 0x000001af, 0x00050085, 0x00000006, 0x0000046e, 0x0000027f, 0x0000046d,
++    0x00050081, 0x00000006, 0x00000498, 0x0000046e, 0x000000a4, 0x0006000c, 0x00000006, 0x00000499,
++    0x00000001, 0x00000008, 0x00000498, 0x0008000c, 0x00000006, 0x0000049c, 0x00000001, 0x0000002b,
++    0x00000499, 0x00000054, 0x0000046d, 0x0004006d, 0x0000000e, 0x0000049d, 0x0000049c, 0x000200f9,
++    0x00000493, 0x000200f8, 0x00000471, 0x000600a9, 0x00000006, 0x00000474, 0x0000016c, 0x00000055,
++    0x000000be, 0x000600a9, 0x00000006, 0x00000478, 0x00000177, 0x000000c5, 0x000000c6, 0x00050085,
++    0x00000006, 0x0000047a, 0x00000478, 0x0000027f, 0x00050081, 0x00000006, 0x0000047b, 0x000000c3,
++    0x0000047a, 0x00050085, 0x00000006, 0x0000047d, 0x0000047b, 0x00000474, 0x00050081, 0x00000006,
++    0x000004a1, 0x0000047d, 0x000000a4, 0x0006000c, 0x00000006, 0x000004a2, 0x00000001, 0x00000008,
++    0x000004a1, 0x00040070, 0x00000006, 0x000004a4, 0x000001af, 0x0008000c, 0x00000006, 0x000004a5,
++    0x00000001, 0x0000002b, 0x000004a2, 0x00000054, 0x000004a4, 0x0004006d, 0x0000000e, 0x000004a6,
++    0x000004a5, 0x000200f9, 0x00000493, 0x000200f8, 0x00000493, 0x000700f5, 0x0000000e, 0x0000053f,
++    0x0000049d, 0x0000046a, 0x000004a6, 0x00000471, 0x00050041, 0x0000000f, 0x00000288, 0x000001e7,
++    0x0000027c, 0x0003003e, 0x00000288, 0x0000053f, 0x000200f9, 0x00000234, 0x000200f8, 0x00000234,
++    0x00050080, 0x0000000e, 0x0000028a, 0x0000052c, 0x00000143, 0x000200f9, 0x00000231, 0x000200f8,
++    0x00000233, 0x00050041, 0x000001fa, 0x0000028b, 0x00000161, 0x00000143, 0x0004003d, 0x00000026,
++    0x0000028c, 0x0000028b, 0x00040071, 0x00000026, 0x0000028e, 0x00000594, 0x00050041, 0x00000163,
++    0x00000290, 0x00000161, 0x0000028f, 0x0004003d, 0x0000000e, 0x00000291, 0x00000290, 0x00040071,
++    0x00000026, 0x00000292, 0x00000291, 0x00050084, 0x00000026, 0x00000293, 0x0000028e, 0x00000292,
++    0x00050080, 0x00000026, 0x00000294, 0x0000028c, 0x00000293, 0x00050084, 0x0000000e, 0x00000296,
++    0x0000021d, 0x00000047, 0x00050084, 0x0000000e, 0x00000298, 0x00000296, 0x000001b2, 0x00040071,
++    0x00000026, 0x00000299, 0x00000298, 0x00050080, 0x00000026, 0x0000029a, 0x00000294, 0x00000299,
++    0x00050084, 0x0000000e, 0x0000029c, 0x00000047, 0x00000224, 0x0004003d, 0x00000029, 0x0000029f,
++    0x000001e7, 0x0003003e, 0x0000029e, 0x0000029f, 0x00040078, 0x000000ed, 0x000004c4, 0x0000029a,
++    0x000600a9, 0x0000000e, 0x000004c6, 0x0000016c, 0x00000047, 0x000000f6, 0x00050080, 0x0000000e,
++    0x000004c9, 0x0000029c, 0x000004c6, 0x00050082, 0x0000000e, 0x000004ca, 0x000004c9, 0x0000004b,
++    0x00050086, 0x0000000e, 0x000004cc, 0x000004ca, 0x000004c6, 0x000200f9, 0x000004cd, 0x000200f8,
++    0x000004cd, 0x000700f5, 0x0000000e, 0x0000052d, 0x00000050, 0x00000233, 0x0000051b, 0x00000519,
++    0x000500b0, 0x00000010, 0x000004d1, 0x0000052d, 0x000004cc, 0x000400f6, 0x0000051c, 0x00000519,
++    0x00000000, 0x000400fa, 0x000004d1, 0x000004d2, 0x0000051c, 0x000200f8, 0x000004d2, 0x000200f9,
++    0x000004d3, 0x000200f8, 0x000004d3, 0x000700f5, 0x0000000e, 0x00000531, 0x00000050, 0x000004d2,
++    0x0000056c, 0x00000502, 0x000700f5, 0x0000000e, 0x00000530, 0x00000050, 0x000004d2, 0x0000056a,
++    0x00000502, 0x000700f5, 0x0000000e, 0x0000052e, 0x00000050, 0x000004d2, 0x00000504, 0x00000502,
++    0x000500b0, 0x00000010, 0x000004d7, 0x0000052e, 0x000004c6, 0x000400f6, 0x00000505, 0x00000502,
++    0x00000000, 0x000400fa, 0x000004d7, 0x000004d8, 0x00000505, 0x000200f8, 0x000004d8, 0x00050084,
++    0x0000000e, 0x000004db, 0x0000052d, 0x000004c6, 0x00050080, 0x0000000e, 0x000004dd, 0x000004db,
++    0x0000052e, 0x000500b0, 0x00000010, 0x000004e0, 0x000004dd, 0x0000029c, 0x000300f7, 0x00000501,
++    0x00000000, 0x000400fa, 0x000004e0, 0x000004e1, 0x00000501, 0x000200f8, 0x000004e1, 0x000300f7,
++    0x00000500, 0x00000000, 0x000400fa, 0x0000016c, 0x000004e3, 0x000004f2, 0x000200f8, 0x000004f2,
++    0x00050041, 0x0000000f, 0x000004f4, 0x0000029e, 0x000004dd, 0x0004003d, 0x0000000e, 0x000004f5,
++    0x000004f4, 0x00050084, 0x0000000e, 0x000004f7, 0x00000028, 0x0000052e, 0x000500c4, 0x0000000e,
++    0x000004f8, 0x000004f5, 0x000004f7, 0x000500c5, 0x0000000e, 0x000004fa, 0x00000531, 0x000004f8,
++    0x000500c4, 0x0000000e, 0x000004fd, 0x0000013b, 0x000004f7, 0x000500c5, 0x0000000e, 0x000004ff,
++    0x00000530, 0x000004fd, 0x000200f9, 0x00000500, 0x000200f8, 0x000004e3, 0x00050041, 0x0000000f,
++    0x000004e5, 0x0000029e, 0x000004dd, 0x0004003d, 0x0000000e, 0x000004e6, 0x000004e5, 0x000500c4,
++    0x0000000e, 0x000004e7, 0x000004e6, 0x00000124, 0x00050084, 0x0000000e, 0x000004e9, 0x00000126,
++    0x0000052e, 0x000500c4, 0x0000000e, 0x000004ea, 0x000004e7, 0x000004e9, 0x000500c5, 0x0000000e,
++    0x000004ec, 0x00000531, 0x000004ea, 0x000500c4, 0x0000000e, 0x000004ef, 0x0000012c, 0x000004e9,
++    0x000500c5, 0x0000000e, 0x000004f1, 0x00000530, 0x000004ef, 0x000200f9, 0x00000500, 0x000200f8,
++    0x00000500, 0x000700f5, 0x0000000e, 0x0000056d, 0x000004ec, 0x000004e3, 0x000004fa, 0x000004f2,
++    0x000700f5, 0x0000000e, 0x0000056b, 0x000004f1, 0x000004e3, 0x000004ff, 0x000004f2, 0x000200f9,
++    0x00000501, 0x000200f8, 0x00000501, 0x000700f5, 0x0000000e, 0x0000056c, 0x00000531, 0x000004d8,
++    0x0000056d, 0x00000500, 0x000700f5, 0x0000000e, 0x0000056a, 0x00000530, 0x000004d8, 0x0000056b,
++    0x00000500, 0x000200f9, 0x00000502, 0x000200f8, 0x00000502, 0x00050080, 0x0000000e, 0x00000504,
++    0x0000052e, 0x00000143, 0x000200f9, 0x000004d3, 0x000200f8, 0x00000505, 0x000500aa, 0x00000010,
++    0x00000509, 0x00000530, 0x00000149, 0x000300f7, 0x00000516, 0x00000000, 0x000400fa, 0x00000509,
++    0x0000050a, 0x0000050c, 0x000200f8, 0x0000050c, 0x00060041, 0x00000152, 0x0000050f, 0x000004c4,
++    0x00000146, 0x0000052d, 0x0006003d, 0x0000000e, 0x00000510, 0x0000050f, 0x00000002, 0x00000004,
++    0x000400c8, 0x0000000e, 0x00000512, 0x00000530, 0x000500c7, 0x0000000e, 0x00000513, 0x00000510,
++    0x00000512, 0x000500c5, 0x0000000e, 0x00000515, 0x00000513, 0x00000531, 0x000200f9, 0x00000516,
++    0x000200f8, 0x0000050a, 0x000200f9, 0x00000516, 0x000200f8, 0x00000516, 0x000700f5, 0x0000000e,
++    0x00000532, 0x00000531, 0x0000050a, 0x00000515, 0x0000050c, 0x00060041, 0x00000152, 0x00000518,
++    0x000004c4, 0x00000146, 0x0000052d, 0x0005003e, 0x00000518, 0x00000532, 0x00000002, 0x00000004,
++    0x000200f9, 0x00000519, 0x000200f8, 0x00000519, 0x00050080, 0x0000000e, 0x0000051b, 0x0000052d,
++    0x00000143, 0x000200f9, 0x000004cd, 0x000200f8, 0x0000051c, 0x000200f9, 0x000002a5, 0x000200f8,
++    0x000002a5, 0x000100fd, 0x00010038,
++];

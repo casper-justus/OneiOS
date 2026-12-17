@@ -209,6 +209,8 @@ fn hub() -> Hub {
         sensors: Mutex::new(Vec::new()),
         hz: 50,
         coalesce_motion: false,
+        batch_us: None,
+        timeout: Options::default().timeout,
         wake: eventfd().unwrap(),
         active: AtomicBool::new(true),
         stop: AtomicBool::new(false),
@@ -234,20 +236,30 @@ fn samples_reach_the_listeners_and_are_counted() {
     // a gyro sample first (kept, no frame), then two accel samples (two frames)
     let gyro =
         sns_report(&ACC, &[(1025, Writer::new().float(1, 0.5).float(1, 0.0).float(1, -0.5).varint(2, 3).done())]);
-    h.take(Kind::Gyro, None, &gyro, &mut m, &listeners, &mut None, true);
-    h.take(Kind::Accel, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut None, true);
+    h.take(Kind::Gyro, ACC, None, &gyro, &mut m, &listeners, &mut None, true, None);
+    h.take(Kind::Accel, ACC, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut None, true, None);
     let got = frames.lock().unwrap().clone();
     assert_eq!(got.len(), 2);
     assert!(got[0].have_gyro && got[0].gyro == [0.5, 0.0, -0.5] && (got[0].accel[1] - 9.80665).abs() < 1e-4);
     let light_msg = sns_report(&ACC, &[(1025, Writer::new().float(1, 312.5).done())]);
-    h.take(Kind::Light, None, &light_msg, &mut m, &listeners, &mut None, true);
+    h.take(Kind::Light, ACC, None, &light_msg, &mut m, &listeners, &mut None, true, None);
     assert_eq!(*lux.lock().unwrap(), [312_500]);
     let c = &h.counts;
     assert_eq!((c.samples[0].load(Relaxed), c.samples[1].load(Relaxed), c.samples[3].load(Relaxed)), (2, 1, 1));
     assert_eq!((c.frames.load(Relaxed), c.dropped.load(Relaxed), c.last_millilux.load(Relaxed)), (1, 1, 312_500));
     // an attribute event or an empty sample is no sample
     let empty = Listeners::default();
-    h.take(Kind::Light, None, &sns_report(&ACC, &[(128, vec![]), (1025, vec![])]), &mut m, &empty, &mut None, true);
+    h.take(
+        Kind::Light,
+        ACC,
+        None,
+        &sns_report(&ACC, &[(128, vec![]), (1025, vec![])]),
+        &mut m,
+        &empty,
+        &mut None,
+        true,
+        None,
+    );
     assert_eq!(c.samples[3].load(Relaxed), 1);
     // the stats line says the minute's counts
     let log = crate::log::Capture::start();
@@ -321,24 +333,28 @@ fn barometer_and_proximity_decode_units_and_rates() {
     };
     let mut m = Motion::default();
     let p_msg = sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, Writer::new().float(1, 1013.25).varint(2, 3).done())]);
-    h.take(Kind::Pressure, None, &p_msg, &mut m, &listeners, &mut None, true);
+    h.take(Kind::Pressure, ACC, None, &p_msg, &mut m, &listeners, &mut None, true, None);
     h.take(
         Kind::Proximity,
+        ACC,
         None,
         &sns_report(&ACC, &[(sns::MSG_PROXIMITY_EVENT, near_pb)]),
         &mut m,
         &listeners,
         &mut None,
         true,
+        None,
     );
     h.take(
         Kind::Proximity,
+        ACC,
         Some((0.0, 5.0)),
         &sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, Writer::new().float(1, 5.0).float(1, 18.0).done())]),
         &mut m,
         &listeners,
         &mut None,
         true,
+        None,
     );
     assert_eq!(*baro_got.lock().unwrap(), [101_325]);
     assert_eq!(*prox_got.lock().unwrap(), [(true, 412), (false, 18)]);
@@ -370,6 +386,46 @@ fn sns_report(suid: &Suid, events: &[(u32, Vec<u8>)]) -> Vec<u8> {
 }
 
 #[test]
+fn streaming_decoder_accepts_late_suid_and_rejects_malformed_tails() {
+    let id = Writer::new().fixed64(1, ACC.low).fixed64(2, ACC.high).done();
+    let sample = Writer::new().float(1, 2.0).done();
+    let event = Writer::new().fixed32(1, sns::MSG_SENSOR_EVENT).bytes(3, &sample).done();
+    let mut report = Writer::new().bytes(2, &event).bytes(1, &id).done();
+    let (from, events) = sns::events(&report).unwrap();
+    assert_eq!(from, ACC);
+    assert_eq!(events[0].payload, sample);
+    report.push(0x80);
+    assert!(sns::events(&report).is_none());
+    for (tag, mut nested) in [(1, id), (2, event)] {
+        nested.push(0x80);
+        assert!(sns::events(&Writer::new().bytes(tag, &nested).done()).is_none());
+    }
+    let mut bad_sample = sample;
+    bad_sample.push(0x80);
+    assert!(sns::sensor_event(&bad_sample).is_none());
+}
+
+#[test]
+fn only_the_configured_suid_can_supply_sensor_events() {
+    let h = hub();
+    let mut m = Motion::default();
+    let listeners = Listeners::default();
+    let sample = Writer::new().float(1, 1.0).done();
+    let error = Writer::new().varint(1, 6).done();
+    let foreign =
+        sns_report(&sns::SUID_LOOKUP, &[(sns::MSG_ERROR_EVENT, error), (sns::MSG_SENSOR_EVENT, sample.clone())]);
+    let own = sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, sample)]);
+
+    let log = crate::log::Capture::start();
+    h.take(Kind::Accel, ACC, None, &foreign, &mut m, &listeners, &mut None, true, None);
+    assert_eq!(h.counts.samples[Kind::Accel.index()].load(Relaxed), 0);
+    assert!(log.texts().iter().any(|line| line.contains("SSC error event 6 (NOT_AVAILABLE) from SUID abababab")));
+    h.take(Kind::Accel, ACC, None, &own, &mut m, &listeners, &mut None, true, None);
+    assert_eq!(h.counts.samples[Kind::Accel.index()].load(Relaxed), 1);
+    assert_eq!(m.accel, [1.0, 0.0, 0.0]);
+}
+
+#[test]
 fn physical_sensor_config_is_not_a_sample() {
     let payload = Writer::new().float(1, 225.0).done();
     assert_eq!(sns::physical_sample_rate(&payload), Some(225.0));
@@ -378,7 +434,7 @@ fn physical_sensor_config_is_not_a_sample() {
     assert_eq!(sns::physical_sample_rate(&Writer::new().varint(1, 20).done()), None);
     let h = hub();
     let packet = sns_report(&ACC, &[(sns::MSG_PHYS_CONFIG_EVENT, payload)]);
-    h.take(Kind::Accel, None, &packet, &mut Motion::default(), &Listeners::default(), &mut None, true);
+    h.take(Kind::Accel, ACC, None, &packet, &mut Motion::default(), &Listeners::default(), &mut None, true, None);
     assert_eq!(h.counts.samples[0].load(Relaxed), 0);
     assert_eq!(f32::from_bits(h.counts.physical_rate[0].load(Relaxed) as u32), 225.0);
 }
@@ -427,10 +483,84 @@ fn encoded_motion_burst_does_not_reach_a_full_guest_on_each_sample() {
         motion: Some(Arc::new(|_| panic!("direct callback bypassed the cadence"))),
         ..Listeners::default()
     };
-    h.take(Kind::Accel, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut cadence, true);
+    h.take(Kind::Accel, ACC, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut cadence, true, None);
     assert_eq!(h.counts.samples[Kind::Accel.index()].load(Relaxed), 2);
     assert_eq!(h.counts.coalesced.load(Relaxed), 1);
     let cadence = cadence.as_mut().unwrap();
     assert_eq!(cadence.attempt(Instant::now(), |m| m.accel[1] > 9.0), Some(true));
     assert!(cadence.deadline(Instant::now()).is_none());
+}
+
+#[test]
+fn physical_motion_delivers_independent_channels_and_ssc_timestamps() {
+    use std::num::NonZeroU64;
+
+    let h = hub();
+    let pending = Arc::new(Mutex::new(Vec::new()));
+    let output = Arc::clone(&pending);
+    let raw: RawMotionFn = Arc::new(move |sample| output.lock().unwrap().push(sample));
+    let payload = |v: [f32; 3]| Writer::new().float(1, v[0]).float(1, v[1]).float(1, v[2]).varint(2, 3).done();
+    let accel = sns_report(
+        &ACC,
+        &[
+            (sns::MSG_SENSOR_EVENT, payload([0.0, 0.0, STANDARD_GRAVITY])),
+            (sns::MSG_SENSOR_EVENT, payload([0.0, STANDARD_GRAVITY, 0.0])),
+        ],
+    );
+    let gyro = sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, payload([0.25, -0.5, 1.0]))]);
+    let mag = sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, payload([35.5, 42.0, -12.0]))]);
+    let mut state = Motion::default();
+    let listeners = Listeners::default();
+    for (kind, packet, on) in
+        [(Kind::Gyro, &gyro, false), (Kind::Gyro, &gyro, true), (Kind::Accel, &accel, true), (Kind::Mag, &mag, true)]
+    {
+        h.take(kind, ACC, None, packet, &mut state, &listeners, &mut None, on, Some(&raw));
+    }
+    let raw = pending.lock().unwrap();
+    assert_eq!(raw.len(), 4);
+    assert_eq!(raw[0].axes, RawMotionAxes::GyroscopeRadiansPerSecond([0.25, -0.5, 1.0]));
+    assert_eq!(raw[1].axes, RawMotionAxes::AccelerometerG([0.0, 0.0, -1.0]));
+    assert_eq!(raw[2].axes, RawMotionAxes::AccelerometerG([0.0, -1.0, 0.0]));
+    assert_eq!(raw[3].axes, RawMotionAxes::MagnetometerMicroteslas([35.5, 42.0, -12.0]));
+    assert_eq!(raw[2].time, MotionSampleTime::SscTicks(NonZeroU64::new(1001).unwrap()));
+    assert!(!state.have_gyro && !state.have_mag);
+}
+
+#[test]
+fn raw_motion_rejects_partial_and_nonfinite_readings_and_keeps_unknown_time() {
+    for axes in [&[0.0, 1.0][..], &[0.0, 1.0, f32::NAN], &[f32::INFINITY, 1.0, 2.0]] {
+        assert!(RawMotionSample::from_ssc(Kind::Accel, axes, 20).is_none());
+    }
+    assert!(RawMotionSample::from_ssc(Kind::Light, &[1.0, 2.0, 3.0], 20).is_none());
+    assert_eq!(RawMotionSample::from_ssc(Kind::Gyro, &[0.0, 0.1, -0.1], 0).unwrap().time, MotionSampleTime::Unknown);
+}
+
+#[test]
+fn hub_strings_lose_their_nul_padding() {
+    // The S24 Ultra's SSC names its light "STK33F11 Light\0" and vendor "Sensortek\0": printed as is, those NULs made
+    // every xnuhost.log binary to the tracker's redaction ("cannot be safely redacted as a distinct UTF-8 log").
+    assert_eq!(sns::c_text(b"STK33F11 Light\0"), "STK33F11 Light");
+    assert_eq!(sns::c_text(b"Sensortek\0\0\0\0"), "Sensortek");
+    assert_eq!(sns::c_text(b"lsm6dsv"), "lsm6dsv");
+    assert_eq!(sns::c_text(b"\0junk"), "");
+    // A padded data type still matches the lookup's.
+    let p = Writer::new().string(1, "accel\0").done();
+    assert_eq!(sns::suid_event(&p).unwrap().0, "accel");
+}
+#[test]
+fn a_batched_stream_request_carries_its_period_before_the_config() {
+    let cfg = sns::sensor_config(30.0);
+    // without a period: the bytes of before (the recorded request)
+    assert_eq!(
+        sns::client_request_batched(&ACC, sns::MSG_SENSOR_CONFIG, &cfg, sns::DELIVERY_WAKEUP, None),
+        sns::client_request(&ACC, sns::MSG_SENSOR_CONFIG, &cfg, sns::DELIVERY_WAKEUP)
+    );
+    let req = sns::client_request_batched(&ACC, sns::MSG_SENSOR_CONFIG, &cfg, sns::DELIVERY_WAKEUP, Some(50_000));
+    let top = pb::fields(&req).unwrap();
+    let request = top.iter().find(|f| f.num == 4 && f.wire == pb::LEN).unwrap();
+    let inner = pb::fields(request.data).unwrap();
+    assert_eq!(inner.iter().map(|f| f.num).collect::<Vec<_>>(), [1, 2]);
+    let spec = pb::fields(inner[0].data).unwrap();
+    assert_eq!((spec.len(), spec[0].num, spec[0].wire, spec[0].v), (1, 1, pb::VARINT, 50_000));
+    assert_eq!(inner[1].data, &cfg[..]);
 }

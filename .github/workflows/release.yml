@@ -3,6 +3,7 @@
 #
 #   plan ──┬── checks       (ubuntu-24.04, ~20s) submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check
 #          ├── host-tests   (ubuntu-24.04)       kernel/runtime/drivers/userland */tests/host.sh + elf-check-test.sh
+#          ├── reims        (xcode-27)           signed native guest for runtime
 #          ├── runtime      (ubuntu-24.04)       runtime/package/test.sh, oneios-tool build package, drm2kgsl/elf/members/phone-tool checks
 #          ├── apk          (ubuntu-24.04)       app/ at the head of the fork's branch (skipped unless app/ changed or release)
 #          ├── apk-macos    (xcode-27)           ./gradlew test on macOS (skipped unless app/ changed or release)
@@ -127,7 +128,7 @@ jobs:
               runtime_changed=false apk_changed=false
               while IFS= read -r path; do
                 case "$path" in
-                  app|.github/scripts/check-apk.sh|.github/scripts/gradle-test-events.gradle|.github/scripts/packages-token.sh)
+                  app|.github/scripts/check-apk.sh|.github/scripts/gradle-*.gradle|.github/scripts/packages-token.sh)
                     apk_changed=true ;;
                   .github/workflows/release.yml)
                     runtime_changed=true; apk_changed=true ;;
@@ -142,7 +143,7 @@ jobs:
               echo "path filter: runtime=$runtime apk=$apk"
             fi
           fi
-          refs_key=$(awk '$1=="virglrenderer" || $1=="XnuPrelink" {print $1 "-" substr($3,1,12)}' scripts/setup/get-references.sh | paste -sd- -)
+          refs_key=$(awk '$1=="virglrenderer" || $1=="XnuPrelink" || $1=="XnuPrelink-kb-fixtures" {print $1 "-" substr($3,1,12)}' scripts/setup/get-references.sh | paste -sd- -)
           echo "release=$release publish=$publish version=$version runtime=$runtime apk=$apk refs_key=$refs_key"
           {
             echo "release=$release"
@@ -198,6 +199,8 @@ jobs:
           set -euo pipefail
           command -v rustfmt > /dev/null || rustup component add rustfmt
           cargo fmt --manifest-path runtime/Cargo.toml --all --check
+          cargo fmt --manifest-path runtime/ikernel/Cargo.toml --all --check
+          cargo fmt --manifest-path runtime/ikernel-gpuhost/Cargo.toml --all --check
           cargo fmt --manifest-path tools/oneios-tool/Cargo.toml --all --check
           cargo fmt --manifest-path tools/oneios-gui/Cargo.toml --all --check
           cargo fmt --manifest-path tools/sapd/Cargo.toml --all --check
@@ -231,6 +234,8 @@ jobs:
           workspaces: |
             tools/oneios-tool
             runtime
+            runtime/ikernel
+            runtime/ikernel-gpuhost
           shared-key: host-tests
       - name: Cache pinned references (virglrenderer, XnuPrelink)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
@@ -238,6 +243,7 @@ jobs:
           path: |
             external/virglrenderer
             external/XnuPrelink
+            external/XnuPrelink-kb-fixtures
           key: ci-refs-${{ needs.plan.outputs.refs_key }}
       - name: NDK 28.2.13676358, Rust targets, qemu-user and oneios-tool
         run: .github/scripts/setup-build.sh
@@ -246,11 +252,19 @@ jobs:
           set -euo pipefail
           scripts/setup/get-references.sh virglrenderer XnuPrelink
           test -f external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c || { echo "virglrenderer checkout has no drm2kgsl"; exit 1; }
-          test -d external/XnuPrelink/fixtures || { echo "XnuPrelink checkout has no fixtures"; exit 1; }
+          test -s external/XnuPrelink/fixtures/fileset-23F84-symbols.json
+          test -s external/XnuPrelink/fixtures/fileset-24A446-symbols.json
+          test -s external/XnuPrelink-kb-fixtures/fixtures/fileset-26C5035r-symbols.json
       - name: Test the iOS tooling (boot add-on release verification, signing)
         run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-ios --lib
-      - name: Test native phone benchmark tooling
-        run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib benchmark::tests
+      - name: Test phone benchmarks and prelink pairing records
+        run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- --test-threads=8 benchmark::tests kb::tests
+      - name: Test native ikernel and ikernel-gpuhost Rust crates
+        run: |
+          set -euo pipefail
+          bash runtime/ikernel/test-host.sh -- --test-threads=8
+          prlimit --nofile=1024:1024 -- cargo test --locked --manifest-path runtime/ikernel/Cargo.toml fileport -- --test-threads=8
+          cargo test --locked --manifest-path runtime/ikernel-gpuhost/Cargo.toml
       - name: Host tests (ELF check, kernel, runtime, drivers, userland)
         run: |
           set -euo pipefail
@@ -258,11 +272,18 @@ jobs:
           kernel/tests/host.sh
           for t in $(git ls-files '*/tests/host.sh' | grep -v '^kernel/'); do echo "== $t"; "$t"; done
 
-  runtime:
+  reims:
     needs: plan
     if: needs.plan.outputs.runtime == 'true'
+    uses: ./.github/workflows/metal-plugin.yml
+    with:
+      reims_only: true
+
+  runtime:
+    needs: [plan, reims]
+    if: needs.plan.outputs.runtime == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 120
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.plan.outputs.version }}
@@ -287,6 +308,8 @@ jobs:
           workspaces: |
             tools/oneios-tool
             runtime
+            runtime/ikernel
+            runtime/ikernel-gpuhost
           shared-key: runtime-pkg
       - name: Cache pinned references (virglrenderer, XnuPrelink)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
@@ -294,6 +317,7 @@ jobs:
           path: |
             external/virglrenderer
             external/XnuPrelink
+            external/XnuPrelink-kb-fixtures
           key: ci-refs-${{ needs.plan.outputs.refs_key }}
       - name: NDK 28.2.13676358, Rust targets and oneios-tool
         run: .github/scripts/setup-build.sh
@@ -306,17 +330,49 @@ jobs:
           test -d external/XnuPrelink/fixtures || { echo "XnuPrelink checkout has no fixtures"; exit 1; }
       - name: Package tests (Apple-file refusals, reproducibility, manifest and kb staging)
         run: runtime/package/test.sh
+      - name: Install Turnip build tools and Mesa generator dependencies
+        run: |
+          set -euo pipefail
+          # Reims selects this nightly in rust-toolchain.toml. Stable targets do not carry over.
+          rustup toolchain install nightly-2026-11-03 --profile minimal --target aarch64-linux-android --no-self-update
+          ubuntu_apt=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${ubuntu_apt[@]}" update -qq
+          sudo apt-get "${ubuntu_apt[@]}" install -y --no-install-recommends cmake ninja-build pkg-config bison flex glslang-tools
+          # The pinned Mesa requires Meson >= 1.7 and glslang >= 12.2.
+          pip install --target "$RUNNER_TEMP/mesa-tools" meson==1.7.2 mako pyyaml packaging
+          echo "$RUNNER_TEMP/mesa-tools/bin" >> "$GITHUB_PATH"
+          echo "PYTHONPATH=$RUNNER_TEMP/mesa-tools" >> "$GITHUB_ENV"
+      - name: Build native Android ports, Reims library and compiler, Vulkan shim, hooks and Turnip
+        run: tools/oneios-tool/target/release/oneios-tool build ikernel rust gpuhost gpu --gpu-parts lib,driver
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ikernel-reims
+          path: out/ikernel/guest/System/Library/Extensions
+      - name: Verify the same-run Reims guest
+        working-directory: out/ikernel/guest/System/Library/Extensions
+        run: sha256sum --strict -c reims.sha256
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ikernel-guest
+          path: out/ikernel/guest
+      - name: Verify the same-run native V54 guest helpers
+        working-directory: out/ikernel/guest
+        run: sha256sum --strict -c guest.sha256
       - name: Stage both pinned kernels and the verified guest plug-ins
         run: .github/scripts/stage-release-runtime.sh out/ci-release-inputs
-      - name: Package (refuses Apple files and what Android cannot load)
-        run: tools/oneios-tool/target/release/oneios-tool build package "$VERSION"
-      - name: The package's xnuhost and gpuctl have drm2kgsl
+      - name: Package with native ikernel runtime (refuses Apple files and what Android cannot load)
+        env:
+          IKERNEL_DIR: ${{ github.workspace }}/out/ikernel
+        run: tools/oneios-tool/target/release/oneios-tool build package --with-ikernel "$VERSION"
+      - name: The package's xnuhost and gpuctl have drm2kgsl and include ikernel
         run: |
           set -euo pipefail
           d=$(mktemp -d); zstd -dc out/release/oneios-runtime-$VERSION-arm64.tar.zst | tar -x -C "$d"
           for b in bin/xnuhost bin/gpuctl; do
             if strings "$d/$b" | grep -q 'this build has no drm2kgsl'; then echo "$b was built without drm2kgsl"; exit 1; fi
           done
+          (cd "$d/lib/guest" && sha256sum --strict -c "$GITHUB_WORKSPACE/out/ikernel/guest/System/Library/Extensions/reims.sha256")
+          (cd "$d/lib/guest/ikernel/24B156" && sha256sum --strict -c "$GITHUB_WORKSPACE/out/ikernel/guest/guest.sha256")
       - name: Android can load the package's libraries and dynamic helpers
         run: |
           set -euo pipefail
@@ -383,13 +439,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-provider: basic
-      - name: Cache Android SDK platform 37 and build-tools 37.0.0
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
-        with:
-          path: |
-            /usr/local/lib/android/sdk/platforms/android-37.0
-            /usr/local/lib/android/sdk/build-tools/37.0.0
-          key: ci-android-sdk-37.0-v1
+      # The SDK can already be installed and owned by the runner image. Restoring
+      # a tar cache over it fails to set directory modes and timestamps.
       - name: Android SDK platform 37
         run: |
           if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] || [ ! -d "$ANDROID_HOME/build-tools/37.0.0" ]; then
@@ -412,14 +463,28 @@ jobs:
             echo "SIGNED_WITH=a debug key made for this run: uninstall an earlier build before installing this one" >> "$GITHUB_ENV"
           fi
       - name: Guest app (the in-guest app the full edition pins; a debug build for a debug host)
-        run: app/scripts/build-guest-manager.sh --debug
+        run: |
+          mkdir -p "$GRADLE_USER_HOME/init.d"
+          cp .github/scripts/gradle-central.gradle "$GRADLE_USER_HOME/init.d/"
+          app/scripts/build-guest-manager.sh --debug
       # Android's /system/bin/sh is mksh, and it counts in 32 bits. The script tests (TestShell, OneiosScriptTest)
       # run under it too when it is installed.
       - name: mksh for the script tests
         run: sudo apt-get install -y --no-install-recommends mksh || echo "::warning::mksh could not be installed; the script tests run under dash only"
+      # The iOSOnAnd tracker key (report:write): without it the APK only offers "copy and open GitHub" and no report
+      # or opt-in telemetry reaches the tracker (scripts/release/release.sh refuses a keyless APK; CI warns).
+      - name: Tracker key
+        env:
+          ONEIOS_TRACKER_KEY: ${{ secrets.ONEIOS_TRACKER_KEY }}
+        run: |
+          if [ -z "$ONEIOS_TRACKER_KEY" ]; then
+            echo "::warning::secret ONEIOS_TRACKER_KEY is not set: this APK cannot send reports or telemetry to the tracker"
+          fi
       - name: Unit tests and the debug APK (full edition, no packed sets)
         timeout-minutes: 40
         working-directory: app/app-android
+        env:
+          ONEIOS_TRACKER_KEY: ${{ secrets.ONEIOS_TRACKER_KEY }}
         run: timeout --signal=TERM --kill-after=30s 35m ./gradlew --parallel --build-cache --max-workers="$(nproc)" --console=plain --init-script "$GITHUB_WORKSPACE/.github/scripts/gradle-test-events.gradle" test assembleFullDebug
       - name: Name the APK, its version
         id: apk
@@ -506,7 +571,10 @@ jobs:
           yes | "$sdkmanager" --licenses > /dev/null || true
           "$sdkmanager" "platforms;android-37.0" "build-tools;37.0.0"
       - name: Guest app
-        run: app/scripts/build-guest-manager.sh --debug
+        run: |
+          mkdir -p "$GRADLE_USER_HOME/init.d"
+          cp .github/scripts/gradle-central.gradle "$GRADLE_USER_HOME/init.d/"
+          app/scripts/build-guest-manager.sh --debug
       - name: GNU coreutils for a bounded test run
         run: brew install coreutils
       - name: Unit tests on macOS (./gradlew test, core:root's script tests among them)
@@ -627,7 +695,8 @@ jobs:
             fi
             if [ "$HAS_RUNTIME" = true ]; then
               read -r seed _ seed_commit < .github/release-guest-pin.txt
-              echo "- **Guest plug-ins**: verified binaries carried forward from [$seed](https://github.com/akshaynexus/OneiOS/releases/tag/$seed), source commit \`$seed_commit\`."
+              echo "- **Hosted guest plug-ins**: verified binaries carried forward from [$seed](https://github.com/akshaynexus/OneiOS/releases/tag/$seed), source commit \`$seed_commit\`."
+              echo "- **Native GPU**: Reims guest and Android GPU stack built from this run's checkout."
               echo "- **Runtime** \`oneios-runtime-$VERSION-arm64.tar.zst\` (+ \`.sha256\`): the runtime package for the OneOS fork (branch \`oneios\`). OneiOS's own code only: no Apple firmware; the iOS image set is built locally. See [docs/releases.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/releases.md)."
               echo "- **oneios-tool for the phone** \`oneios-tool-$VERSION-android-arm64\` (+ \`.sha256\`): the package's \`bin/oneios-tool\` by itself (OneiOS's Rust tools for Android arm64, stripped), which the OneOS app runs as root from the staged runtime."
             else

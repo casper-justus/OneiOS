@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 use super::{build_jobs, checked, output_checked, output_text, IosEnv, Result};
 
-const RT_PIN: &str = "89fb4207967f7a354d3ae96b9d5f09d3ba852ad4";
+const RT_PIN: &str = "d8735b75f08b42544c610bf86999dafd00c3c54d";
 const PLUGIN_INCLUDES: &[(&str, &str)] = &[
     ("drivers/brightness/BacklightMode.inc", "backboardd brightness control"),
     ("userland/metal/DisplayWide.inc", "optional FP16 framebuffer"),
@@ -332,6 +332,20 @@ impl<'a> MetalBuild<'a> {
             say("Turnip cross-file inputs changed: configuring a fresh build directory");
             fs::remove_dir_all(&directory)?;
         }
+        // A work directory copied from another keeps a build directory configured for that one's Mesa source:
+        // ninja then compiles the other tree, and a Mesa patch applied here is not in the driver (2026-12-12:
+        // out/metal-mem1-work built out/metal-m2-work's source, turnip-darwin-fast-queue.patch applied and absent).
+        let mesa = self.staged.join(".cache/mesa-work");
+        if let Some(source) = meson_source(&directory) {
+            if !same_directory(&source, &mesa) {
+                say(&format!(
+                    "Turnip's build directory was configured for {}, not {}: configuring a fresh one",
+                    source.display(),
+                    mesa.display()
+                ));
+                fs::remove_dir_all(&directory)?;
+            }
+        }
         // stage_edit writes the total budget into the pinned script. When the
         // RT bridge compiles beside Turnip, narrow only this staged invocation
         // so the two lanes cannot oversubscribe the shared budget.
@@ -395,6 +409,20 @@ impl<'a> MetalBuild<'a> {
         }
         copy_tree(&built, &bundle, false)?;
         fs::write(bundle.join("oneios-target"), format!("{}\n", self.target))?;
+        // The frontend's dSYM and link map beside the bundle (not in it, nor in the addon): the shipped binary keeps
+        // only its exported names, so a `phone profile` of backboardd named its Rust frames after the nearest export
+        // (zm127). With these, `llvm-symbolizer --obj OUT/NativeAdrenoMetal.dSYM` names them.
+        let plugin = self.staged.join("build/adreno-metal-plugin27");
+        let dsym = self.out.join("NativeAdrenoMetal.dSYM");
+        if dsym.exists() {
+            fs::remove_dir_all(&dsym)?;
+        }
+        if plugin.join("NativeAdrenoMetal.dSYM").is_dir() {
+            copy_tree(&plugin.join("NativeAdrenoMetal.dSYM"), &dsym, false)?;
+        }
+        if plugin.join("NativeAdrenoMetal.map").is_file() {
+            fs::copy(plugin.join("NativeAdrenoMetal.map"), self.out.join("NativeAdrenoMetal.map"))?;
+        }
 
         let frontend = bundle.join("NativeAdrenoMetal");
         let turnip = bundle.join("libvulkan_freedreno.dylib");
@@ -496,6 +524,25 @@ where
     })
 }
 
+/// The source directory a meson build directory was configured for (`meson-info/meson-info.json`'s
+/// `directories.source`), where it has one.
+fn meson_source(build: &Path) -> Option<PathBuf> {
+    let info = build.join("meson-info/meson-info.json");
+    let root = oneios_json::read(info.to_str()?).ok()?;
+    match oneios_json::select(&root, "directories.source").ok()?.first()? {
+        oneios_json::Value::String(source) => Some(PathBuf::from(source)),
+        _ => None,
+    }
+}
+
+/// Whether two paths name one directory (through symlinks, where both exist).
+fn same_directory(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 fn say(text: &str) {
     println!("metal: {text}");
 }
@@ -594,7 +641,8 @@ fn stage_mesa_patches(here: &Path, staged: &Path) -> Result<Vec<PathBuf>> {
     }
     for name in metal::MESA_PATCHES {
         let path = staged.join("patches/mesa").join(name);
-        copy_file(&here.join(name), &path)?;
+        let source = here.join("rt/patches/mesa").join(name);
+        copy_file(&if source.is_file() { source } else { here.join(name) }, &path)?;
         if !patches.contains(&path) {
             patches.push(path);
         }
@@ -605,6 +653,27 @@ fn stage_mesa_patches(here: &Path, staged: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod mesa_tests {
     use super::*;
+
+    /// A build directory names the Mesa source it was configured for; one configured for another work tree's
+    /// source is not this tree's (out/metal-mem1-work compiled out/metal-m2-work's Mesa, 2026-12-12).
+    #[test]
+    fn a_meson_build_directory_names_its_source() {
+        let stage = std::env::temp_dir().join(format!("oneios-meson-source-{}", std::process::id()));
+        let (build, mine, other) = (stage.join("build"), stage.join("mine"), stage.join("other"));
+        for directory in [&build.join("meson-info"), &mine, &other] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        assert_eq!(meson_source(&build), None);
+        let info = format!(
+            "{{\"meson_version\": {{\"full\": \"1.12.1\"}}, \"directories\": {{\"source\": \"{}\", \"build\": \"x\"}}}}",
+            other.display()
+        );
+        fs::write(build.join("meson-info/meson-info.json"), info).unwrap();
+        let source = meson_source(&build).expect("the source it was configured for");
+        assert!(same_directory(&source, &other));
+        assert!(!same_directory(&source, &mine));
+        fs::remove_dir_all(&stage).unwrap();
+    }
 
     /// Applies the production patch order to a private copy at the declared commit. Requires
     /// ONLY the public source checkouts, not an iOS SDK, the front end, or a release payload.
@@ -824,6 +893,15 @@ fn rt_test(work: &Path, source: &Path, jobs: usize) -> Result<()> {
             .args(["test", "-p", "metal2vulkan-runtime", "--lib", "--jobs"])
             .arg(jobs.to_string()),
         "metal2vulkan-rt unit tests",
+    )?;
+    job::step("Metal RT compressed-texture usage regression");
+    checked(
+        Command::new("cargo")
+            .current_dir(source)
+            .env("CARGO_TARGET_DIR", work.join("target"))
+            .args(["test", "-p", "metal2vulkan", "--test", "compressed_usage", "--jobs"])
+            .arg(jobs.to_string()),
+        "metal2vulkan-rt compressed-texture usage regression",
     )?;
     job::step("Metal RT render-constant regression");
     checked(

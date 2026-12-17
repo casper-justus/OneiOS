@@ -8,10 +8,12 @@
 #
 #   oneios_switch.sh            the session (preflight, stop, start xnuhost)
 #   oneios_switch.sh --check    the preflight only; changes nothing
+# The first iKernel switch prepares an absent V54 root while One UI still runs.
+# --check only validates an installed root or the inputs for that preparation.
 #   oneios_switch.sh --inner    (internal) inside the session's mount namespace
 #   oneios_switch.sh --watch    (internal) the watcher that returns to One UI
 #   oneios_switch.sh --keys D TOK        (internal) Volume Up + Volume Down, from device D's events
-#   oneios_switch.sh --keys-poll TOK D.. (internal) the same chord from the keys' state (works under a grab)
+#   oneios_switch.sh --keys-poll TOK [X] D.. (internal) key state via verified xnuhost X or getevent
 #   oneios_switch.sh --feed     (internal) Samsung's software watchdog feeder
 #   oneios_switch.sh --stop-loop X (internal) keeps One UI's zygote (and the takeover's stops) stopped; X: xnuhost, for --prop-wait
 #   oneios_switch.sh --bootui   (internal) the boot screen's stage line, from xnuhost's log
@@ -36,7 +38,7 @@
 # software watchdog closed and fed, the cgroup oneios_session (xnuhost's own),
 # OneOS's boot screen on a surfaceflinger layer until the guest's first frame,
 # and, with USB debugging on, the USB watcher's repairs (sys.usb.config, adbd
-# and the gadget's UDC, each only back to One UI's own value).
+# and the gadget's UDC, using adb alone for takeover accessory or a failed S24 Ultra composite).
 #
 # The ways back to One UI, none of which needs anything from the guest
 # (docs/oneios.md, "Getting back to One UI"):
@@ -411,15 +413,15 @@ end_of() { # <xnuhost pid>
 }
 # What the host saw of xnuhost's end, read at once by the watcher (the kernel's ring and logcat's are overwritten
 # within minutes; on 2026-11-23 neither reached back to the end by the time they were read): the kernel OOM killer's
-# and lmkd's lines that name xnuhost or its pid, xnuhost's own lines in logcat (bionic's and the allocator's fatal
+# and lmkd's lines that name xnuhost, its pid or ikernel-gpuhost, xnuhost logcat lines (bionic and allocator fatal
 # messages go there, not to its log), the host's memory pressure and memory, and the session cgroup's memory events
 # where the cgroup has the memory controller. One line each, into return.log.
 death_notes() { # <xnuhost pid>
     _say() { echo "$(date '+%F %T') watcher: after xnuhost's end: $*"; }
-    _k=$($TMO dmesg 2>/dev/null | grep -i -E "out of memory|oom-kill|oom_reaper|killed process|lowmemorykiller|xnuhost|[^0-9]$1[^0-9]" | tail -n 6 | cut -c1-300)
-    if [ -n "$_k" ]; then echo "$_k" | while IFS= read -r _l; do _say "kernel: $_l"; done; else _say "kernel: no OOM kill and no line of xnuhost or pid $1 in dmesg"; fi
-    _l=$($TMO logcat -d -b main,system,events -s lowmemorykiller killinfo 2>/dev/null | grep -E "xnuhost|[^0-9]$1[^0-9]" | tail -n 3 | cut -c1-300)
-    if [ -n "$_l" ]; then echo "$_l" | while IFS= read -r _x; do _say "lmkd: $_x"; done; else _say "lmkd: no kill of xnuhost or pid $1 in logcat"; fi
+    _k=$($TMO dmesg 2>/dev/null | grep -i -E "out of memory|oom-kill|oom_reaper|killed process|lowmemorykiller|xnuhost|ikernel-gpuhost|[^0-9]$1[^0-9]" | tail -n 6 | cut -c1-300)
+    if [ -n "$_k" ]; then echo "$_k" | while IFS= read -r _l; do _say "kernel: $_l"; done; else _say "kernel: no OOM kill and no line of ikernel-gpuhost, xnuhost or pid $1 in dmesg"; fi
+    _l=$($TMO logcat -d -b main,system,events -s lowmemorykiller killinfo 2>/dev/null | grep -E "xnuhost|ikernel-gpuhost|[^0-9]$1[^0-9]" | tail -n 3 | cut -c1-300)
+    if [ -n "$_l" ]; then echo "$_l" | while IFS= read -r _x; do _say "lmkd: $_x"; done; else _say "lmkd: no kill of ikernel-gpuhost, xnuhost or pid $1 in logcat"; fi
     _l=$($TMO logcat -d -b main,system,crash --pid="$1" 2>/dev/null | tail -n 4 | cut -c1-300)
     [ -z "$_l" ] || echo "$_l" | while IFS= read -r _x; do _say "logcat of pid $1: $_x"; done
     _m=$(awk '/^(MemAvailable|SwapTotal|SwapFree):/ { printf "%s%s %d MiB", s, $1, $2 / 1024; s = ", " }' "$P/meminfo" 2>/dev/null)
@@ -572,6 +574,11 @@ check_list() {
 #   cell cap scales from what is written here (its top: the third column of control/base/clocks).
 CLOCKS_TOP=hardware
 clocks_top_pick() { # <xnuhost to ask>
+    if [ "${ENGINE:-xnu}" = ikernel ]; then
+        CLOCKS_TOP=hardware
+        echo "CPU clock ceiling: clocks-top=hardware (engine=ikernel: uncapped CPU and GPU clocks)"
+        return 0
+    fi
     ci=$("$1" --host-info $(for f in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do [ -f "$f" ] && echo "--config $f"; done) 2>/dev/null </dev/null | grep -m1 '^host-info: ')
     case "$ci" in *" clocks-top=oneui "*) CLOCKS_TOP=oneui ;; *) CLOCKS_TOP=hardware ;; esac
     echo "CPU clock ceiling: clocks-top=$CLOCKS_TOP (${ci:-no answer from xnuhost --host-info: hardware})"
@@ -647,8 +654,82 @@ clocks_tops() {
 # image/overlay/userland/xnuhost.conf, then config/xnuhost.conf), else hosted. takeover is refused, before anything
 # changes, where the phone's row of OneiOS's host table does not allow it (xnuhost --host-info: takeover=yes), where
 # the runtime's xnuhost is too old to say, and where there is no CPU policy for its cap. hosted adds no line and no step.
+ENGINE=xnu ENGINE_FROM=default
+engine_pick() {
+    if [ -n "${ONEIOS_ENGINE:-}" ]; then
+        ENGINE=$ONEIOS_ENGINE ENGINE_FROM="the app"
+    else
+        v=$(cat "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf" 2>/dev/null |
+            sed -n 's/^[[:space:]]*engine=//p' | tail -n 1 | tr -d ' \t\r')
+        [ -z "$v" ] || ENGINE=$v ENGINE_FROM="xnuhost.conf"
+    fi
+    case "$ENGINE" in
+        xnu|ikernel) ;;
+        *) refuse "engine '$ENGINE' (from $ENGINE_FROM) is not xnu or ikernel" ;;
+    esac
+    if [ "$ENGINE" = ikernel ]; then
+        [ -f "$STAGE/runtime/bin/ikernel" ] && [ -x "$STAGE/runtime/bin/ikernel" ] ||
+            refuse "engine=ikernel (from $ENGINE_FROM): the staged runtime ${R_VERSION:-?} lacks bin/ikernel"
+    fi
+}
+# OneOS consumes one PREFLIGHT REFUSED line, at most 400 characters. Preserve
+# the tool's reason and nested loader error, even if advice follows on a new
+# line. An empty refusal would be mistaken for a missing preflight answer.
+native_root_failure() { # <exit status> <step>
+    native_reason=$(printf '%s\n' "$native_result" | awk '
+        /^WARNING: linker: / { next }
+        /^oneios-tool phone ikernel: / { reason = "" }
+        { gsub(/[[:cntrl:]]/, " ") }
+        NF && length(reason) < 400 { reason = reason (reason == "" ? "" : " ") $0 }
+        END { print substr(reason, 1, 400) }')
+    refuse "${native_reason:-iKernel $2 failed (oneios-tool exit $1). Check the staged runtime.}"
+}
+# An image set that passes the hosted checks is not an extracted iKernel
+# filesystem. Check the same guest links/cache the loader will use. Keep the
+# app's status and switch --check paths read-only, including on first install.
+native_root_check() {
+    [ "$ENGINE" = ikernel ] || return 0
+    checking "Checking the iKernel guest filesystem…"
+    native_tool="$STAGE/runtime/bin/oneios-tool"
+    [ -f "$native_tool" ] && [ -x "$native_tool" ] && root_only "$native_tool" ||
+        refuse "iKernel needs the matching runtime's bin/oneios-tool"
+    native_result=$("$native_tool" phone ikernel prepare-v54 --local "$STAGE" --check </dev/null 2>&1) ||
+        native_root_failure "$?" "root check"
+    # Android's dynamic linker may warn on stderr even on success. Still
+    # require exactly one status line before allowing preparation or takeover.
+    native_result=$(printf '%s\n' "$native_result" | awk '
+        !/^WARNING: linker: / { count++; result = $0 }
+        END { if (count == 1) print result }')
+    case "$native_result" in
+        'iKernel root ready') ;;
+        'iKernel root needs preparation '*)
+            [ "${ONEIOS_NATIVE_PREPARED:-0}" != 1 ] || refuse "iKernel root is still missing after preparation"
+            checking "$native_result"
+            [ "$MODE" = session ] || return 0
+            checking "Preparing iKernel and guest services. Keep One UI running…"
+            # Stream preparation progress to switch.log. Collect stderr for
+            # the same single-line refusal as --check and retain it in full.
+            {
+                native_result=$("$native_tool" phone ikernel prepare-v54 --local "$STAGE" </dev/null 2>&1 >&3)
+                native_status=$?
+            } 3>&1
+            [ -z "$native_result" ] || printf '%s\n' "$native_result" >&2
+            [ "$native_status" = 0 ] || native_root_failure "$native_status" "preparation"
+            # Extraction can take minutes. Recheck the live session, image IDs,
+            # power, temperature and available space before taking over.
+            export ONEIOS_NATIVE_PREPARED=1
+            exec "$SH" "$SELF"
+            ;;
+        *) refuse "iKernel root check returned an unexpected result. Update the runtime" ;;
+    esac
+}
 SMODE=hosted SMODE_FROM=default
 session_mode_pick() {
+    engine_pick
+    if [ "$ENGINE" = ikernel ]; then
+        SMODE=takeover SMODE_FROM="engine=ikernel ($ENGINE_FROM)"
+        return 0
+    fi
     if [ -n "${ONEIOS_SESSION_MODE:-}" ]; then
         SMODE=$ONEIOS_SESSION_MODE SMODE_FROM="the app"
     else
@@ -815,6 +896,15 @@ takeover_memory() {
     esac
     rm -f "$CTL/base/swappiness"
     v=$(takeover_conf takeover-swappiness)
+    sw_from="takeover-swappiness=$v"
+    if [ -z "$v" ] && [ "${ONEIOS_ENGINE:-${ENGINE:-xnu}}" = ikernel ]; then
+        # Zero-swap default for engine=ikernel: prevents Samsung's aggressive default vm.swappiness (130-160) from
+        # swapping iOS/ikernel anonymous pages to zram (especially on kernels where cgroup v2 memory.swap.max is not
+        # exposed). Explicit takeover-swappiness=keep or takeover-swappiness=N in xnuhost.conf always wins, and
+        # oneios_return.sh restores One UI's saved value from control/base/swappiness on every return.
+        v=0
+        sw_from="engine=ikernel zero-swap default"
+    fi
     case "${v:-keep}" in
         keep) return 0 ;;
         *[!0-9]*) echo "Android takeover: takeover-swappiness=$v is not keep or 0-200: vm.swappiness left as it is"; return 0 ;;
@@ -825,10 +915,66 @@ takeover_memory() {
     if ! { printf '%s\n' "$old" 2>/dev/null > "$CTL/base/swappiness.tmp" && mv -f "$CTL/base/swappiness.tmp" "$CTL/base/swappiness"; }; then
         echo "Android takeover: vm.swappiness $old could not be saved: left as it is"
     elif echo "$v" 2>/dev/null > "$P/sys/vm/swappiness"; then
-        echo "Android takeover: vm.swappiness $old -> $(cat "$P/sys/vm/swappiness" 2>/dev/null) for the session (takeover-swappiness=$v; control/base/swappiness: the return writes $old back)"
+        echo "Android takeover: vm.swappiness $old -> $(cat "$P/sys/vm/swappiness" 2>/dev/null) for the session ($sw_from; control/base/swappiness: the return writes $old back)"
     else
         rm -f "$CTL/base/swappiness"
         echo "Android takeover: vm.swappiness $old could not be written: left as it is"
+    fi
+}
+# Places the calling shell (which execs xnuhost) into /sys/fs/cgroup/oneios_session with zero-swap enforcement
+# (memory.swap.max=0 when exposed by the memory controller), uncapped memory.max, all online CPUs in cpuset (v2 and
+# Android v1 /dev/cpuset), and root /dev/cpuctl so Android's background/restricted cpuctl group never caps
+# cpu.uclamp.max or cpu.shares. Never touches the launcher, return watcher, or /sys/power.
+inner_cgroup_setup() {
+    CG="$T/sys/fs/cgroup/oneios_session"
+    if [ -f "$T/sys/fs/cgroup/cgroup.controllers" ] && mkdir -p "$CG" 2>/dev/null && echo $$ 2>/dev/null > "$CG/cgroup.procs"; then
+        echo "oneios inner: cgroup /sys/fs/cgroup/oneios_session"
+        if [ -f "$CG/memory.swap.max" ]; then
+            if echo 0 2>/dev/null > "$CG/memory.swap.max"; then
+                echo "oneios inner: cgroup memory.swap.max=$(cat "$CG/memory.swap.max" 2>/dev/null) (zero-swap enforced)"
+            else
+                echo "oneios inner: cgroup memory.swap.max not written (left at $(cat "$CG/memory.swap.max" 2>/dev/null))"
+            fi
+        else
+            echo "oneios inner: cgroup /sys/fs/cgroup/oneios_session has no memory.swap.max (memory controller not exposed)"
+        fi
+        # Clear any stale RAM ceiling left on an existing oneios_session directory; iOS gets all available RAM.
+        if [ -f "$CG/memory.max" ] && [ "$(cat "$CG/memory.max" 2>/dev/null)" != max ]; then
+            if echo max 2>/dev/null > "$CG/memory.max"; then
+                echo "oneios inner: cgroup memory.max=$(cat "$CG/memory.max" 2>/dev/null) (uncapped)"
+            fi
+        fi
+        if [ -f "$CG/cpuset.cpus" ]; then
+            _online=$(cat "$T/sys/devices/system/cpu/online" 2>/dev/null)
+            _eff=$(cat "$CG/cpuset.cpus.effective" 2>/dev/null)
+            _cur=$(cat "$CG/cpuset.cpus" 2>/dev/null)
+            if [ -n "$_online" ] && { [ -n "$_cur" ] && [ "$_cur" != "$_online" ] || [ -n "$_eff" ] && [ "$_eff" != "$_online" ]; }; then
+                echo "$_online" 2>/dev/null > "$CG/cpuset.cpus"
+                _eff=$(cat "$CG/cpuset.cpus.effective" 2>/dev/null)
+                _cur=$(cat "$CG/cpuset.cpus" 2>/dev/null)
+            fi
+            echo "oneios inner: cgroup cpuset.cpus=${_cur:-inherited} (effective ${_eff:-none})"
+        fi
+    else
+        echo "oneios inner: no cgroup of its own (/sys/fs/cgroup/oneios_session); the return ends the session by its mount namespace"
+    fi
+    # Every core for the guest's vCPUs / iOS threads. Android's v1 cpusets (/dev/cpuset) still
+    # apply under the v2 group above: this shell kept the cpuset of the root
+    # shell the app started (top-app while the app was in front, background
+    # once it was not), and background and system-background allow the
+    # A520s only, where xnuhost's cpu-pin cannot put a vCPU on the X4 or an
+    # A720 (sched_setaffinity is limited to the cpuset). The cpuset's root has
+    # every core, as for the watcher and the key readers (out_of_the_way).
+    # xnuhost logs the cpuset it runs in ("cpu: xnuhost's cpuset ...").
+    if [ -w "$T/dev/cpuset/cgroup.procs" ] && echo $$ 2>/dev/null > "$T/dev/cpuset/cgroup.procs"; then
+        echo "oneios inner: cpuset / (cpus $(cat "$T/dev/cpuset/cpus" 2>/dev/null))"
+    else
+        echo "oneios inner: cpuset kept: $(cat "$P/$$/cpuset" 2>/dev/null) (cpus $(grep Cpus_allowed_list "$P/$$/status" 2>/dev/null | awk '{print $2}'))"
+    fi
+    # Move out of any Android v1 cpuctl group (e.g. background/restricted, which may cap cpu.uclamp.max or cpu.shares)
+    # into the cpuctl root, matching out_of_the_way(). Leaves cgroup v2 (/sys/fs/cgroup/oneios_session) untouched.
+    if [ -w "$T/dev/cpuctl/cgroup.procs" ] && echo $$ 2>/dev/null > "$T/dev/cpuctl/cgroup.procs"; then
+        echo "oneios inner: cpuctl / (uclamp.max $(cat "$T/dev/cpuctl/cpu.uclamp.max" 2>/dev/null || echo -))"
     fi
 }
 takeover_checks() { # <xnuhost to ask>
@@ -844,6 +990,13 @@ takeover_checks() { # <xnuhost to ask>
         *" takeover=yes "*) ;;
         *) refuse "session-mode=takeover (from $SMODE_FROM) is not supported on this phone (${info#host-info: }): switch without the Android takeover" ;;
     esac
+    if [ "$ENGINE" = ikernel ]; then
+        if [ "$DISPLAY_EXPLICIT" = 1 ] && [ "$DISPLAY_BACK" != drm ]; then
+            refuse "engine=ikernel (from $ENGINE_FROM) requires display=drm (got display=$DISPLAY_BACK)"
+        fi
+        DISPLAY_BACK=drm DISPLAY_FROM_PROFILE=1
+        echo "Display backend: drm (engine=ikernel: zero-copy DRM/KMS takeover)"
+    fi
     case "$DISPLAY_EXPLICIT:$info" in
         "0:"*" takeover-display=drm "*)
             # Use the profile only when the runtime saw no explicit display
@@ -911,27 +1064,45 @@ pol_name() { pn=${1#/sys/devices/system/cpu/cpufreq/}; echo "${pn%/scaling_max_f
 # session nobody re-arms the gadget: whatever unbinds it, or drops adb from it,
 # stays (the S24 Ultra, 2026-11-13: a cable plugged in during the session, and
 # the Mac saw no USB device at all). usb_save records it while One UI is whole
-# (control/base/usb); the session's USB watcher (--usb-watch) keeps adb on it,
-# with One UI's own values only; the return puts back what differs.
+# (control/base/usb); the session's USB watcher (--usb-watch) keeps adb on it.
+# The return puts back any recorded values that differ.
 # Only named files and properties: sys.usb.controller names the UDC, and
-# /sys/class/udc is never listed. Nothing is written but sys.usb.config (One
-# UI's value), ctl.start adbd and the gadget's UDC file (One UI's controller).
+# /sys/class/udc is never listed. The watcher writes only sys.usb.config, ctl.start
+# adbd and the gadget's UDC file (One UI's controller). During Android takeover,
+# the session config must exclude Android Open Accessory.
 UDC_FILE="$T/config/usb_gadget/g1/UDC"
 usb_read() { head -c 64 "$1" 2>/dev/null | tr -d '\n'; }      # one named file, one line
 usb_name() { # a controller name that is one path component, else nothing
     case "$1" in ''|.|..|*/*|*[!A-Za-z0-9._:-]*) echo "" ;; *) echo "$1" ;; esac
 }
 usb_has_adb() { case ",$1," in *,adb,*) return 0 ;; esac; return 1; }
-usb_now() { # the gadget as it is now, on one line
-    _uc=$(usb_name "$(getprop sys.usb.controller)")
-    _us=""; [ -z "$_uc" ] || _us=$(usb_read "$T/sys/class/udc/$_uc/state")
-    _uo=$(usb_read "$T/sys/class/power_supply/usb/online")
-    _ao=""
-    case "$_uo" in ''|0|*[!0-9]*)
-        _ao=$(usb_read "$T/sys/class/power_supply/ac/online")
-        case "$_ao" in ''|0|*[!0-9]*) _ao="" ;; *) _ao=" (ac $_ao)" ;; esac ;;
+usb_has_accessory() { case ",$1," in *,accessory,*) return 0 ;; esac; return 1; }
+# Kernel attributes are single lines. Clear each value before read, but keep
+# data returned at EOF. No subshell or head | tr for each attribute.
+usb_binding() {
+    bound=""; IFS= read -r bound 2>/dev/null < "$UDC_FILE" || :
+    b=$bound; [ "$b" != none ] || b=""
+}
+usb_udc_state() {
+    udc_state=""; IFS= read -r udc_state 2>/dev/null < "$T/sys/class/udc/$1/state" || :
+}
+usb_cable() {
+    cable_raw=""; IFS= read -r cable_raw 2>/dev/null < "$T/sys/class/power_supply/usb/online" || :
+    cable=0; _ac=""
+    case "$cable_raw" in
+        ''|0|*[!0-9]*)
+            IFS= read -r _ac 2>/dev/null < "$T/sys/class/power_supply/ac/online" || :
+            case "$_ac" in ''|0|*[!0-9]*) _ac="" ;; *) cable=1; _ac=" (ac $_ac)" ;; esac ;;
+        *) cable=1 ;;
     esac
-    echo "state $(getprop sys.usb.state), config $(getprop sys.usb.config), UDC ${_uc:-?} ${_us:-?}; bound '$(usb_read "$UDC_FILE")', adbd $(getprop init.svc.adbd), ffs.ready $(getprop sys.usb.ffs.ready), cable ${_uo}${_ao}"
+}
+usb_now() { # full sample, also used by this tick's repair checks
+    _uc=$(usb_name "$(getprop sys.usb.controller)")
+    udc_state=""; [ -z "$_uc" ] || usb_udc_state "$_uc"
+    ust=$(getprop sys.usb.state); cfg=$(getprop sys.usb.config)
+    usb_binding
+    adbd=$(getprop init.svc.adbd); ffs=$(getprop sys.usb.ffs.ready)
+    now="state $ust, config $cfg, UDC ${_uc:-?} ${udc_state:-?}; bound '$bound', adbd $adbd, ffs.ready $ffs, cable ${cable_raw}${_ac}"
 }
 usb_save() {
     _cfg=$(getprop sys.usb.config)
@@ -958,8 +1129,18 @@ usb_save() {
             _rep=0
         fi
         echo "repair=$_rep"
+        # The native mux is opt-in. Keep rollback IDs outside the writable session,
+        # and refuse to assume ownership of pre-existing links/functions.
+        _g="$T/config/usb_gadget/g1"
+        if [ -f "$STAGE/usb-mux.on" ] && [ "$_rep" = 1 ] && [ "$_adb" = 1 ] &&
+            [ ! -e "$_g/functions/ffs.oneios" ] && [ ! -L "$_g/configs/b.1/oneios_mux" ] &&
+            [ "$(getprop init.svc.adbd)" = running ] && [ "$(getprop sys.usb.ffs.ready)" = 1 ]; then
+            echo "mux_vid=$(usb_read "$_g/idVendor")"
+            echo "mux_pid=$(usb_read "$_g/idProduct")"
+        fi
     } > "$CTL/base/usb"
-    echo "USB of One UI: $(usb_now); USB debugging $([ $_adb = 1 ] && echo on || echo off)"
+    usb_cable; usb_now
+    echo "USB of One UI: $now; USB debugging $([ $_adb = 1 ] && echo on || echo off)"
 }
 
 # --- INTERNAL MODES --------------------------------------------------------
@@ -983,6 +1164,7 @@ case "$MODE" in
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
         session_mode_pick
         [ "$SMODE" = hosted ] || takeover_checks "${ONEIOS_TEST_XNUHOST:-$T/none}"
+        native_root_check
         echo "MODE OK $SMODE"
         exit 0 ;;
     --cpu-cap)
@@ -1119,13 +1301,14 @@ case "$MODE" in
         # Unplugged puts it offline at once: no repair at all while unplugged. Two
         # online samples in a row bring it online again (a one-sample VBUS bounce
         # does not, and does not reset the re-arm budget). Online, at most one
-        # repair every 21 s, in this order: adb gone from sys.usb.config (One UI's
-        # value again); adbd not running (ctl.start adbd); the UDC file empty
+        # repair every 21 s, in this order: Android Open Accessory active during
+        # takeover (re-arm without accessory); adb gone from sys.usb.config (session
+        # config again); adbd not running (ctl.start adbd); the UDC file empty
         # (One UI's controller written, even when the switch happened unplugged,
         # falling through to a re-arm if the kernel rejects the write); online for
         # 15 s with sys.usb.state missing adb, the UDC still "not attached",
         # "attached" or "powered", or configfs ffs.ready != 1 (sys.usb.config none,
-        # then One UI's: init or the HAL binds it again; twice per debounced
+        # then the session config: init or the HAL binds it again; twice per debounced
         # plug-in at most, so a charger that never enumerates is left alone). Not
         # with USB debugging off at the switch. Ends on control/usb-watch.off, or
         # when the session is over. Not the way back: nothing of the return waits
@@ -1137,6 +1320,11 @@ case "$MODE" in
         CFG=$(conf "$U" config)
         usb_has_adb "$CFG" || CFG=$(conf "$U" persist)
         usb_has_adb "$CFG" || CFG=adb
+        TAKEOVER_USB=0
+        if [ "$(cat "$CTL/base/mode" 2>/dev/null)" = takeover ]; then
+            TAKEOVER_USB=1
+            usb_has_accessory "$CFG" && CFG=adb
+        fi
         CTRL=$(usb_name "$(conf "$U" controller)")
         [ -n "$CTRL" ] || CTRL=$(usb_name "$(getprop sys.usb.controller)")
         BOUND=$(conf "$U" udc)
@@ -1150,40 +1338,91 @@ case "$MODE" in
         fi
         OFF=""; [ "$REPAIR" = 1 ] || OFF=" (repairs are off: logged only; remove $STAGE/usb-repair.off to turn them on)"
         act() { [ "$REPAIR" = 1 ] || return 0; "$@"; }
-        udc_put() { [ "$REPAIR" = 1 ] || return 0; echo "$1" 2>/dev/null > "$UDC_FILE"; }
+        udc_put() {
+            [ "$REPAIR" = 1 ] || return 0
+            # Keep only a known errno label, never the shell's diagnostic.
+            if err=$(export LC_ALL=C; printf '%s\n' "$1" 2>&1 > "$UDC_FILE"); then return 0; fi
+            case "$err" in
+                *"No such device or address"*) bind_error=ENXIO ;;
+                *"No such device"*) bind_error=ENODEV ;;
+                *"Device or resource busy"*) bind_error=EBUSY ;;
+                *"Invalid argument"*) bind_error=EINVAL ;;
+                *"Cannot assign requested address"*) bind_error=EADDRNOTAVAIL ;;
+                *"Permission denied"*) bind_error=EACCES ;;
+                *"Operation not permitted"*) bind_error=EPERM ;;
+                *) bind_error=unknown ;;
+            esac
+            return 1
+        }
         usb_ffs_ready() { [ "$(getprop sys.usb.configfs)" != 1 ] || [ "$(getprop sys.usb.ffs.ready)" = 1 ]; }
+        # Boot 36: One UI's sec_charging,adb also includes ffs.mtp. The
+        # composite stayed unbound even with adbd running and ffs.ready=1.
+        # Spend only the second existing re-arm on adb alone. Match the
+        # saved and live Samsung gadget, never edit links or the baseline.
+        usb_failed_composite() {
+            [ "$failed_bind" = 1 ] && [ "$tries" = 1 ] && [ "$REPAIR" = 1 ] &&
+                [ "$TAKEOVER_USB" = 1 ] && [ "$CFG" = sec_charging,adb ] && [ "$cfg" = "$CFG" ] &&
+                [ "$BOUND" = "$CTRL" ] && [ "$(conf "$U" config)" = "$CFG" ] || return 1
+            case "$(getprop ro.product.model)" in SM-S928*) ;; *) return 1 ;; esac
+            _g="$T/config/usb_gadget/g1"; _d="$_g/configs/b.1"
+            [ ! -e "$STAGE/usb-mux.on" ] && [ ! -e "$SESSION/usb-mux/changed" ] &&
+                [ ! -e "$_g/functions/ffs.oneios" ] && [ ! -L "$_d/oneios_mux" ] &&
+                [ "$_d/f1" -ef "$_g/functions/ffs.mtp" ] && [ "$_d/f2" -ef "$_g/functions/ss_acm.0" ] &&
+                [ "$_d/f3" -ef "$_g/functions/ffs.adb" ] && [ "$_d/f4" -ef "$_g/functions/ss_mon.mtp" ] &&
+                [ ! -L "$_d/f5" ] || return 1
+            [ "$(getprop init.svc.zygote)" = stopped ] && [ "$(getprop sys.usb.controller)" = "$CTRL" ] &&
+                [ "$(getprop sys.usb.state)" = "$CFG" ] && [ "$(getprop sys.usb.configfs)" = 1 ] &&
+                [ "$(getprop sys.usb.ffs.ready)" = 1 ] || return 1
+            usb_udc_state "$CTRL"
+            [ "$udc_state" = "not attached" ] && [ -r "$UDC_FILE" ]
+        }
+        usb_bind_failed() {
+            usay "the gadget was unbound: UDC $CTRL could not be written ($bind_error)"
+            fix=$n
+            [ $tries -lt 2 ] || return 0
+            fallback=0
+            usb_failed_composite && fallback=1
+            # A concurrent bind can itself cause EBUSY. Recheck before
+            # cycling the gadget, including after the extra ownership checks.
+            [ "$(getprop sys.usb.config)" = "$cfg" ] || return 0
+            usb_cable
+            if [ "$cable" != 1 ]; then offline=1; online_samples=0; return 0; fi
+            usb_binding
+            [ -z "$b" ] && [ ! -e "$CTL/usb-watch.off" ] || return 0
+            st=""; IFS= read -r st 2>/dev/null < "$CTL/state" || :
+            case "$st" in starting|running) ;; *) return 0 ;; esac
+            if [ "$fallback" = 1 ] && [ "$st" = running ]; then
+                CFG=adb
+                usay "Samsung composite still unbound after re-arm: using adb alone for takeover"
+            fi
+            usb_rearm_gadget "the gadget was unbound and UDC $CTRL write failed"
+        }
         usb_rearm_gadget() {
+            failed_bind=0
             tries=$((tries + 1)); fix=$n
             usay "$1: re-armed (sys.usb.config none, then $CFG; $tries of 2 for this plug-in)$OFF"
             act setprop sys.usb.config none
             sleep 1
             act setprop sys.usb.config "$CFG"
             sleep 2
-            b=$(usb_read "$UDC_FILE"); [ "$b" != none ] || b=""
+            usb_binding
             if [ -n "$CTRL" ] && [ -z "$b" ] && usb_ffs_ready; then
                 if udc_put "$CTRL"; then usay "UDC $CTRL written after the re-arm$OFF"
-                else usay "UDC $CTRL could not be written after the re-arm"; fi
+                else
+                    failed_bind=1
+                    usay "UDC $CTRL could not be written after the re-arm ($bind_error)"
+                fi
             fi
         }
         usay "watching every ${EVERY} s: keeps config $CFG, adbd and UDC ${CTRL:-?} (bound '${BOUND}' at the switch), repairs $([ "$REPAIR" = 1 ] && echo on || echo off)"
-        last=""; was_cable=-; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0
+        last=""; was_cable=-; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0; failed_bind=0
         while [ ! -e "$CTL/usb-watch.off" ]; do
-            # The shell's own read for the state and the cable (no process per sample, as --cpu-cap does). The
-            # gadget's whole line (usb_now: about 15 processes) only when the cable changed and every 10th sample (30 s):
-            # it is a log line only, the repairs below read what they need (2026-12-08, S25+ procs: watchers at 21 % of a core).
             st=""; IFS= read -r st 2>/dev/null < "$CTL/state" || :
             case "$st" in returning|returned|failed) usay "the session is over: the watcher ends"; exit 0 ;; esac
-            # A sysfs read may yield data without a newline; keep it even if read reports EOF.
-            # Accept any positive integer on usb/online, or ac/online for USB-C PD host ports on Samsung sec-battery.
-            cable_raw=""; IFS= read -r cable_raw 2>/dev/null < "$T/sys/class/power_supply/usb/online" || :
-            cable=0
-            case "$cable_raw" in ''|0|*[!0-9]*) ;; *) cable=1 ;; esac
-            if [ "$cable" = 0 ]; then
-                _ac=""; IFS= read -r _ac 2>/dev/null < "$T/sys/class/power_supply/ac/online" || :
-                case "$_ac" in ''|0|*[!0-9]*) ;; *) cable=1 ;; esac
-            fi
+            usb_cable
+            full=0
             if [ "$cable" != "$was_cable" ] || [ $((n % 10)) = 0 ]; then
-                now=$(usb_now)
+                usb_now; full=1
                 [ "$now" = "$last" ] || { usay "$now"; last=$now; }
                 was_cable=$cable
             fi
@@ -1196,20 +1435,27 @@ case "$MODE" in
             elif [ "$offline" = 1 ]; then
                 online_samples=$((online_samples + 1))
                 if [ "$online_samples" -ge 2 ]; then
-                    offline=0; plug=$n; tries=0
+                    offline=0; plug=$n; tries=0; failed_bind=0
                     usay "cable=1 for two samples in a row: online after debounce; USB repairs may resume"
                 else
                     usay "cable=1 once: still offline (1 of 2 samples)"
                 fi
             fi
             if [ "$offline" = 0 ] && [ $((n - fix)) -ge 7 ]; then
-                cfg=$(getprop sys.usb.config)
-                b=$(usb_read "$UDC_FILE"); [ "$b" != none ] || b=""
-                if ! usb_has_adb "$cfg"; then
+                if [ "$full" = 0 ]; then
+                    cfg=$(getprop sys.usb.config); usb_binding
+                    adbd=$(getprop init.svc.adbd)
+                fi
+                [ -z "$b" ] || failed_bind=0
+                if [ "$TAKEOVER_USB" = 1 ] && usb_has_accessory "$cfg"; then
+                    if [ $tries -lt 2 ]; then
+                        usb_rearm_gadget "Android Open Accessory in sys.usb.config '$cfg'"
+                    fi
+                elif ! usb_has_adb "$cfg"; then
                     usay "adb is gone from the gadget (config '$cfg'): sys.usb.config $CFG again$OFF"
                     act setprop sys.usb.config "$CFG"; fix=$n
-                elif [ "$(getprop init.svc.adbd)" != running ]; then
-                    usay "adbd is '$(getprop init.svc.adbd)': ctl.start adbd$OFF"
+                elif [ "$adbd" != running ]; then
+                    usay "adbd is '$adbd': ctl.start adbd$OFF"
                     act setprop ctl.start adbd; fix=$n
                 elif [ -n "$CTRL" ] && [ -z "$b" ]; then
                     if ! usb_ffs_ready; then
@@ -1220,26 +1466,24 @@ case "$MODE" in
                         usay "the gadget was unbound: UDC $CTRL written$OFF"
                         fix=$n
                     else
-                        usay "the gadget was unbound: UDC $CTRL could not be written (adbd's endpoints not ready yet?)"
-                        if [ $tries -lt 2 ]; then
-                            usb_rearm_gadget "the gadget was unbound and UDC $CTRL write failed"
-                        else
-                            fix=$n
-                        fi
+                        usb_bind_failed
                     fi
                 elif [ "$cable" = 1 ] && [ -n "$CTRL" ] && [ $tries -lt 2 ] && [ $((n - plug)) -ge 5 ]; then
-                    ust=$(getprop sys.usb.state)
-                    st=$(usb_read "$T/sys/class/udc/$CTRL/state")
+                    [ "$full" = 1 ] || ust=$(getprop sys.usb.state)
+                    if [ "$full" = 0 ] || [ "$_uc" != "$CTRL" ]; then usb_udc_state "$CTRL"; fi
                     reason=""
-                    if [ -n "$ust" ] && ! usb_has_adb "$ust"; then
+                    if [ "$TAKEOVER_USB" = 1 ] && usb_has_accessory "$ust"; then
+                        reason="Android Open Accessory in sys.usb.state '$ust'"
+                    elif [ -n "$ust" ] && ! usb_has_adb "$ust"; then
                         reason="sys.usb.state is '$ust' (no adb; config '$cfg')"
                     else
-                        case "$st" in
+                        case "$udc_state" in
                             "not attached"|attached|powered)
-                                reason="a cable is in for $(((n - plug) * EVERY)) s and UDC $CTRL is '$st'" ;;
+                                reason="a cable is in for $(((n - plug) * EVERY)) s and UDC $CTRL is '$udc_state'" ;;
                             *)
-                                if [ "$(getprop sys.usb.configfs)" = 1 ] && [ "$(getprop sys.usb.ffs.ready)" != 1 ]; then
-                                    reason="a cable is in for $(((n - plug) * EVERY)) s and sys.usb.ffs.ready is '$(getprop sys.usb.ffs.ready)'"
+                                if [ "$(getprop sys.usb.configfs)" = 1 ]; then
+                                    [ "$full" = 1 ] || ffs=$(getprop sys.usb.ffs.ready)
+                                    [ "$ffs" = 1 ] || reason="a cable is in for $(((n - plug) * EVERY)) s and sys.usb.ffs.ready is '$ffs'"
                                 fi ;;
                         esac
                     fi
@@ -1337,31 +1581,20 @@ case "$MODE" in
         # cgroup v2 (its root has cgroup.controllers) the return has the mount
         # namespace alone, as before.
         at "the session's cgroup"
-        CG=/sys/fs/cgroup/oneios_session
-        if [ -f /sys/fs/cgroup/cgroup.controllers ] && mkdir -p "$CG" 2>/dev/null && echo $$ > "$CG/cgroup.procs" 2>/dev/null; then
-            echo "oneios inner: cgroup $CG"
-        else
-            echo "oneios inner: no cgroup of its own ($CG); the return ends the session by its mount namespace"
-        fi
-        # Every core for the guest's vCPUs. Android's v1 cpusets (/dev/cpuset) still
-        # apply under the v2 group above: this shell kept the cpuset of the root
-        # shell the app started (top-app while the app was in front, background
-        # once it was not), and background and system-background allow the
-        # A520s only, where xnuhost's cpu-pin cannot put a vCPU on the X4 or an
-        # A720 (sched_setaffinity is limited to the cpuset). The cpuset's root has
-        # every core, as for the watcher and the key readers (out_of_the_way).
-        # xnuhost logs the cpuset it runs in ("cpu: xnuhost's cpuset ...").
-        if [ -w /dev/cpuset/cgroup.procs ] && echo $$ > /dev/cpuset/cgroup.procs 2>/dev/null; then
-            echo "oneios inner: cpuset / (cpus $(cat /dev/cpuset/cpus 2>/dev/null))"
-        else
-            echo "oneios inner: cpuset kept: $(cat /proc/$$/cpuset 2>/dev/null) (cpus $(grep Cpus_allowed_list /proc/$$/status 2>/dev/null | awk '{print $2}'))"
-        fi
+        inner_cgroup_setup
         # The switch is exempt from the OOM killer (-1000) and xnuhost would
         # inherit that: with memory gone the kernel would then end One UI's
         # daemons, or panic. The guest is what goes first; its end is a return.
         echo 500 > /proc/$$/oom_score_adj 2>/dev/null
-        export ONEIOS_SESSION_ABI=$ABI ONEIOS_MODE=takeover ONEIOS_RUNTIME=/data/runtime ONEIOS_IMAGE=/data/image \
-               ONEIOS_DATA=/data/data ONEIOS_SESSION=/data/session TMPDIR=/data/session/tmp
+        ENG=$(cat /data/control/base/engine 2>/dev/null)
+        [ "$ENG" = ikernel ] || ENG=xnu
+        if [ "$ENG" = ikernel ]; then
+            export ONEIOS_SESSION_ABI=$ABI ONEIOS_MODE=ikernel ONEIOS_ENGINE=ikernel ONEIOS_RUNTIME=/data/runtime ONEIOS_IMAGE=/data/image \
+                   ONEIOS_DATA=/data/data ONEIOS_SESSION=/data/session TMPDIR=/data/session/tmp
+        else
+            export ONEIOS_SESSION_ABI=$ABI ONEIOS_MODE=takeover ONEIOS_RUNTIME=/data/runtime ONEIOS_IMAGE=/data/image \
+                   ONEIOS_DATA=/data/data ONEIOS_SESSION=/data/session TMPDIR=/data/session/tmp
+        fi
         # The app's versionCode (root's switch verb sets it) for xnuhost's versions: line; a number or nothing.
         case "${ONEIOS_APP_VERSION_CODE:-}" in ''|*[!0-9]*) unset ONEIOS_APP_VERSION_CODE ;; *) export ONEIOS_APP_VERSION_CODE ;; esac
         unset BB ONEIOS_APP ONEIOS_TEST_ROOT
@@ -1374,20 +1607,26 @@ case "$MODE" in
             starting|running) ;;
             *) die_inner "the switch is no longer starting (state '$ST'): xnuhost is not started" ;;
         esac
-        set -- "/data/runtime/$R_XNUHOST" --session-abi $ABI --mode takeover \
-            --runtime /data/runtime --image /data/image --data /data/data --session /data/session
-        # The Android takeover (session-mode=takeover, recorded by the switch in control/base/mode): the same command
-        # line and one setting more.
-        # A hosted switch says so too (2026-12-08, issue #134): a host row whose default is session-mode=takeover (the S24
-        # and S25 Ultra) made xnuhost take the display while SurfaceFlinger, which a hosted switch keeps, still held it
-        # ("display: not the DRM master", exit 2), so every switch with the app's takeover toggle off failed there.
-        if [ "$(cat /data/control/base/mode 2>/dev/null)" = takeover ]; then
-            set -- "$@" --set session-mode=takeover
-            if [ "$(cat /data/control/base/display-profile 2>/dev/null)" = drm ]; then
-                set -- "$@" --set display=drm
-            fi
+        if [ "$ENG" = ikernel ]; then
+            set -- "/data/runtime/$R_XNUHOST" --session-abi $ABI --mode ikernel \
+                --runtime /data/runtime --image /data/image --data /data/data --session /data/session \
+                --set session-mode=takeover --set display=drm
         else
-            set -- "$@" --set session-mode=hosted
+            set -- "/data/runtime/$R_XNUHOST" --session-abi $ABI --mode takeover \
+                --runtime /data/runtime --image /data/image --data /data/data --session /data/session
+            # The Android takeover (session-mode=takeover, recorded by the switch in control/base/mode): the same command
+            # line and one setting more.
+            # A hosted switch says so too (2026-12-08, issue #134): a host row whose default is session-mode=takeover (the S24
+            # and S25 Ultra) made xnuhost take the display while SurfaceFlinger, which a hosted switch keeps, still held it
+            # ("display: not the DRM master", exit 2), so every switch with the app's takeover toggle off failed there.
+            if [ "$(cat /data/control/base/mode 2>/dev/null)" = takeover ]; then
+                set -- "$@" --set session-mode=takeover
+                if [ "$(cat /data/control/base/display-profile 2>/dev/null)" = drm ]; then
+                    set -- "$@" --set display=drm
+                fi
+            else
+                set -- "$@" --set session-mode=hosted
+            fi
         fi
         # xnuhost runs as this shell's child, and this shell waits for it: however xnuhost ends, its exit code or
         # the signal that killed it goes to its log and to session/xnuhost.exit, which the watcher copies into
@@ -1490,6 +1729,11 @@ case "$MODE" in
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
         mkdir -p "$CTL/base"
         takeover_memory
+        exit 0 ;;
+    --cgroup-setup)
+        # The tests' way in: the session cgroup, zero-swap, cpuset and cpuctl setup against a fake sysfs/dev.
+        [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        inner_cgroup_setup
         exit 0 ;;
     --feed)
         # One UI's system_server opened Samsung's software watchdog (100 s) and
@@ -1677,6 +1921,19 @@ case "$MODE" in
         shift 2
         KS="$CTL/keys"
         reader_start
+        # The verified runtime can sample both devices without forking a
+        # timeout, getevent and awk pipeline every half second. Keep the
+        # event readers independent and fall through on any helper failure.
+        if [ "$1" = "$STAGE/runtime/bin/xnuhost" ]; then
+            reader=$1
+            shift
+            "$reader" --volume-hold "$tok" "$@"
+            if [ "$?" = 42 ]; then
+                cur=""; IFS= read -r cur < "$KS/session" || exit 0
+                [ "$cur" = "$tok" ] || exit 0
+                ask_return "keys: Volume Up + Volume Down down for 3 s (polled)"
+            fi
+        fi
         TMO=""
         command -v timeout >/dev/null 2>&1 && TMO="timeout 2"
         n=0 miss=0 refresh=0
@@ -1814,6 +2071,8 @@ esac
 # switch leaves One UI exactly as it was.
 if [ -n "$T" ]; then
     stage_checks
+    engine_pick
+    [ "$MODE" != --check ] || native_root_check
     echo "TEST ROOT: stage checks passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image $I_VERSION $I_BUILD format $I_FORMAT); nothing was started"
     exit 0
 fi
@@ -1967,6 +2226,7 @@ session_mode_pick
 [ "$SMODE" = hosted ] || takeover_checks "$X"
 # The CPU clock ceiling (clocks-top=, "ONE UI'S CLOCK CAPS" above): the staged xnuhost's answer, in both modes.
 clocks_top_pick "$X"
+native_root_check
 
 echo "Preflight passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image iOS $I_VERSION $I_BUILD format $I_FORMAT, busybox $BB, SELinux $(getenforce 2>/dev/null))"
 if [ "$MODE" = --check ]; then
@@ -2032,6 +2292,9 @@ if [ "$SMODE" = takeover ]; then
         echo drm > "$B/display-profile" || refuse "could not record the Takeover display backend"
     fi
 fi
+if [ "$ENGINE" = ikernel ]; then
+    echo ikernel > "$B/engine" || refuse "could not make $B/engine (the runtime engine)"
+fi
 echo "Baseline: boot $(cat "$B/boot_id"), SELinux $(cat "$B/selinux"), $(tr '\n' ' ' < "$B/pids")wifi $(cat "$B/wifi_on")"
 
 echo "=== [2/5] $(date +%T) Arming the way back ==="
@@ -2048,7 +2311,9 @@ for kd in $KDEVS; do
     "$BB" setsid $SH "$SELF" --keys "$kd" "$KTOK" </dev/null >/dev/null 2>&1 &
     readers=$((readers + 1))
 done
-"$BB" setsid $SH "$SELF" --keys-poll "$KTOK" $KDEVS </dev/null >/dev/null 2>&1 &
+poll_reader=""
+[ "$X" != "$STAGE/runtime/bin/xnuhost" ] || poll_reader=$X
+"$BB" setsid $SH "$SELF" --keys-poll "$KTOK" $poll_reader $KDEVS </dev/null >/dev/null 2>&1 &
 # With One UI's power manager gone nothing would keep the phone awake.
 echo oneios_session > /sys/power/wake_lock 2>/dev/null
 # One UI is stopped only with the way back in place: the watcher, a reader

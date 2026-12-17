@@ -12,10 +12,25 @@
 static int failures;
 size_t m2v_memory_census(uint64_t *out, size_t count);
 bool nmb_encoder_memory_barrier(NmbEncoder *encoder);
+/* setImageblockWidth:height: (the bridge's abi/command.rs; the frontend declares it weak). */
+bool nmb_compute_set_imageblock_size(NmbEncoder *encoder, uint32_t width, uint32_t height);
 NmbTexture *nmb_texture_new_swizzle(NmbDevice *, const struct NmbTextureDescriptor *, uint32_t swizzle);
 NmbTexture *nmb_texture_new_on_buffer_swizzle(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row,
                                               bool iosurface, uint32_t swizzle);
 NmbTexture *nmb_heap_new_texture_swizzle(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t offset, uint32_t swizzle);
+/* functionConstantsDictionary (the bridge's abi/shader.rs; the frontend declares them weak). */
+struct NmbFunctionConstantInfo { uint64_t data_type, index, required; };
+int64_t nmb_function_constant_count(const NmbFunction *);
+size_t nmb_function_constant_at(const NmbFunction *, uint32_t index, struct NmbFunctionConstantInfo *info, char *name, size_t size);
+/* The GPU readback tool (the bridge's stat.rs): its line sink and a command buffer's label (both weak in the plug-in). */
+void nmb_gpu_stat_sink(void (*)(const char *));
+void nmb_command_buffer_set_label(NmbCommandBuffer *, const char *);
+static char stat_lines[1 << 16];
+static void stat_line(const char *line) {
+    printf("     %s\n", line);
+    size_t used = strlen(stat_lines);
+    snprintf(stat_lines + used, sizeof stat_lines - used, "%s\n", line);
+}
 #define CHECK(cond, ...) do { int ok_ = (cond); printf(ok_ ? "ok   " : "FAIL "); failures += !ok_; printf(__VA_ARGS__); \
     if (!ok_) { printf(" (%s)", nmb_last_error()); } printf("\n"); } while (0)
 
@@ -29,6 +44,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: abi_smoke DRIVER [CACHE]\n");
         return 2;
     }
+    /* The readback tool on, before the first command buffer reads its variables: every dispatch of the command buffer
+     * labelled abi-smoke, and every render pass of colored_fragment. */
+    setenv("METAL2VULKAN_GPU_STAT_LABELS", "abi-smoke", 1);
+    setenv("METAL2VULKAN_GPU_STAT_KERNELS", "colored_frag*", 1);
+    nmb_gpu_stat_sink(stat_line);
     NmbDevice *device = nmb_device_open(argv[1], argc > 2 ? argv[2] : "/tmp");
     CHECK(device != NULL, "nmb_device_open");
     if (!device) return 1;
@@ -49,7 +69,20 @@ int main(int argc, char **argv) {
     CHECK(nmb_device_answer(device, "supportsFamily:", 1003, &family) && family == 1 && refused == 0,
           "supportsFamily:Apple3 (%u answered, %u without an answer)", answered, refused);
     uint64_t lin_align = 0;
-    CHECK(nmb_device_answer(device, "minimumLinearTextureAlignmentForPixelFormat:", 80 /* BGRA8Unorm */, &lin_align) && lin_align == 16 &&
+    /* METAL2VULKAN_SURFACE_ROW_ALIGN=64 (OneiOS 2026-12-13, docs/gpu.md 5.20): Turnip's explicit linear rows, 64 bytes for a
+       texel of 4 bytes or less, 128 for 8; 16 everywhere without it. */
+    const char *row_align = getenv("METAL2VULKAN_SURFACE_ROW_ALIGN");
+    const int align64 = row_align && !strcmp(row_align, "64");
+    uint64_t surface_align = 0, wide_align = 0;
+    CHECK(nmb_device_answer(device, "iosurfaceTextureAlignmentBytes", 0, &surface_align) &&
+          surface_align == (align64 ? 64 : 16) &&
+          nmb_device_answer(device, "minimumLinearTextureAlignmentForPixelFormat:", 115 /* RGBA16Float */, &wide_align) &&
+          wide_align == (align64 ? 128 : 16) &&
+          nmb_device_linear_bytes_per_row(device, 10 /* R8Unorm */, 475) == (align64 ? 512 : 480),
+          "row alignment answers (surface_align %s): iosurfaceTextureAlignmentBytes=%llu, RGBA16Float=%llu, R8Unorm 475 -> %llu",
+          align64 ? "64" : "16", (unsigned long long)surface_align, (unsigned long long)wide_align,
+          (unsigned long long)nmb_device_linear_bytes_per_row(device, 10, 475));
+    CHECK(nmb_device_answer(device, "minimumLinearTextureAlignmentForPixelFormat:", 80 /* BGRA8Unorm */, &lin_align) && lin_align == (align64 ? 64 : 16) &&
           nmb_device_linear_bytes_per_row(device, 80, 1440) == 5760 &&
           !nmb_device_answer(device, "minimumLinearTextureAlignmentForPixelFormat:", 260 /* Depth32Float_Stencil8 */, &lin_align),
           "minimumLinearTextureAlignmentForPixelFormat: BGRA8Unorm=%llu (1440->5760), depth refused", (unsigned long long)lin_align);
@@ -79,6 +112,23 @@ int main(int argc, char **argv) {
     int was_released = 0;
     NmbBuffer *nocopy = nmb_buffer_new_no_copy_releasing(device, pages, 52224, 0, released, &was_released);
     CHECK(nocopy && nmb_buffer_contents(nocopy) == pages && nmb_buffer_length(nocopy) == 52224, "nmb_buffer_new_no_copy_releasing (52224 bytes)");
+    {
+        /* An import's bytes against those at the last look (the frontend's rule for a surface it would announce as
+           written, METAL2VULKAN_SURFACE_BYTES_COMPARED=1): 1 at the first look, 0 while they stand, 1 after one byte
+           moved and 0 again, 1 whatever they are past the limit. */
+        extern uint32_t nmb_buffer_host_bytes_moved(NmbBuffer *, uint64_t);
+        uint32_t moved[5];
+        moved[0] = nocopy ? nmb_buffer_host_bytes_moved(nocopy, 1 << 20) : 9;
+        moved[1] = nocopy ? nmb_buffer_host_bytes_moved(nocopy, 1 << 20) : 9;
+        ((uint8_t *)pages)[52223] ^= 1;
+        moved[2] = nocopy ? nmb_buffer_host_bytes_moved(nocopy, 1 << 20) : 9;
+        moved[3] = nocopy ? nmb_buffer_host_bytes_moved(nocopy, 1 << 20) : 9;
+        moved[4] = nocopy ? nmb_buffer_host_bytes_moved(nocopy, 4096) : 9;
+        ((uint8_t *)pages)[52223] ^= 1;
+        CHECK(moved[0] == 1 && moved[1] == 0 && moved[2] == 1 && moved[3] == 0 && moved[4] == 1,
+              "an import's bytes against the last look (%u %u %u %u, past the limit %u)", moved[0], moved[1], moved[2],
+              moved[3], moved[4]);
+    }
 
     /* Compute through the ABI: the fixture's scale_and_offset. */
     size_t air_length = 0;
@@ -87,6 +137,24 @@ int main(int argc, char **argv) {
     CHECK(library && nmb_library_function_count(library) > 0, "nmb_library_new (fixture, %u functions)", library ? nmb_library_function_count(library) : 0);
     NmbFunction *kernel = nmb_function_new(library, "scale_and_offset");
     CHECK(kernel && nmb_function_type(kernel) == 3, "nmb_function_new, type kernel");
+    CHECK(kernel && nmb_function_constant_count(kernel) == 0, "nmb_function_constant_count (scale_and_offset declares none)");
+    {
+        /* CMCapture's SoftISP reads functionConstantsDictionary before it gives any value (iOS: err=-73633 at <>:396 when nil). */
+        size_t fc_length = 0;
+        const void *fc_air = nmb_function_constant_air(&fc_length);
+        NmbLibrary *fc_library = fc_air ? nmb_library_new(device, fc_air, fc_length, true) : NULL;
+        NmbFunction *fc = fc_library ? nmb_function_new(fc_library, "fcfold") : NULL;
+        struct NmbFunctionConstantInfo info = {0, 0, 0};
+        char fc_name[32] = "";
+        const int64_t fc_count = fc ? nmb_function_constant_count(fc) : -1;
+        const size_t fc_name_length = fc_count == 1 ? nmb_function_constant_at(fc, 0, &info, fc_name, sizeof fc_name) : 0;
+        CHECK(fc_count == 1 && fc_name_length == 4 && !strcmp(fc_name, "mode") && info.data_type == 29 && info.index == 0 && info.required == 1,
+              "nmb_function_constant_count/at (fcfold: %lld, %s type %llu index %llu required %llu)", (long long)fc_count, fc_name,
+              (unsigned long long)info.data_type, (unsigned long long)info.index, (unsigned long long)info.required);
+        CHECK(fc && nmb_function_constant_at(fc, 1, &info, fc_name, sizeof fc_name) == 0, "nmb_function_constant_at past the end refused");
+        if (fc) nmb_function_release(fc);
+        if (fc_library) nmb_library_release(fc_library);
+    }
     NmbComputePipeline *pipeline = nmb_compute_pipeline_new(device, kernel);
     CHECK(pipeline && nmb_compute_pipeline_max_threads(pipeline) > 0, "nmb_compute_pipeline_new (max threads %llu, width %llu)",
           pipeline ? (unsigned long long)nmb_compute_pipeline_max_threads(pipeline) : 0,
@@ -98,6 +166,7 @@ int main(int argc, char **argv) {
     NmbBuffer *output = nmb_buffer_new(device, sizeof in, 0, NULL);
     NmbQueue *queue = nmb_queue_new(device);
     NmbCommandBuffer *cb = nmb_command_buffer_new(queue);
+    nmb_command_buffer_set_label(cb, "abi-smoke");
     NmbEncoder *enc = nmb_compute_encoder_new(cb);
     float scale = 2.0f;
     uint64_t grid[3] = {N, 1, 1}, group[3] = {64, 1, 1};
@@ -112,9 +181,28 @@ int main(int argc, char **argv) {
     int bad = 0;
     for (int i = 0; i < N; i++) bad += out[i] != 3.0f * i;
     CHECK(bad == 0, "compute results (%d of %d wrong)", bad, N);
+    CHECK(strstr(stat_lines, "\"abi-smoke\" #1 compute scale_and_offset (threads 256x1x1, threadgroup 64x1x1)") &&
+          strstr(stat_lines, "buf 1 len 1024 at 0 (1024 bytes read): f32 mean 382.500 min 0.000 max 765.000 (finite 256") != NULL,
+          "readback tool: the labelled command buffer's dispatch said, its output's mean 382.5");
     CHECK(nmb_command_buffer_gpu_time(cb, true) >= nmb_command_buffer_gpu_time(cb, false), "GPU times %.6f .. %.6f",
           nmb_command_buffer_gpu_time(cb, false), nmb_command_buffer_gpu_time(cb, true));
     nmb_command_buffer_release(cb);
+
+    /* setImageblockWidth:height: (rt's set_imageblock_size): a power-of-two size of at most 1024 cells is taken, Metal's
+     * refusals are refused, and a dispatch of a kernel that reaches no imageblock runs as before. */
+    {
+        cb = nmb_command_buffer_new(queue);
+        enc = cb ? nmb_compute_encoder_new(cb) : NULL;
+        int taken = enc && nmb_compute_set_imageblock_size(enc, 32, 32);
+        int refused = enc && !nmb_compute_set_imageblock_size(enc, 3, 5) && !nmb_compute_set_imageblock_size(enc, 64, 32);
+        int ran = enc && nmb_compute_set_pipeline(enc, pipeline) && nmb_encoder_set_buffer(enc, 0, input, 0, 0) &&
+                  nmb_encoder_set_buffer(enc, 0, output, 0, 1) && nmb_encoder_set_bytes(enc, 0, &scale, sizeof scale, 2) &&
+                  nmb_compute_set_imageblock_size(enc, 16, 16) && nmb_compute_dispatch(enc, grid, group, true) &&
+                  nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 10000) == 0 &&
+                  nmb_command_buffer_status(cb) == 4;
+        CHECK(taken && refused && ran, "nmb_compute_set_imageblock_size: 32x32 taken, 3x5 and 64x32 refused, a dispatch after 16x16 runs");
+        nmb_command_buffer_release(cb);
+    }
 
     /* A render pass through the ABI's descriptors: the fixture's colored quad into a texture, read back with getBytes. */
     NmbFunction *vf = nmb_function_new(library, "colored_vertex"), *ff = nmb_function_new(library, "colored_fragment");
@@ -179,7 +267,64 @@ int main(int argc, char **argv) {
             bad += inside ? !(t[0] == 255 && t[1] == 51 && t[2] == 0) : !(t[0] == 0 && t[1] == 0 && t[2] == 255);
         }
     CHECK(bad == 0, "render texels (%d of 64 wrong)", bad);
+    CHECK(strstr(stat_lines, "render pass of colored_fragment: w att 0 RGBA8Unorm 8x8 R8G8B8A8_UNORM: mean 0.250 0.050 0.750 1.000") != NULL,
+          "readback tool: the render pass of colored_fragment said, a quarter red");
     nmb_command_buffer_release(cb);
+
+    /* Memoryless textures (m2v_memoryless_counts, the GL row), with oneios-memoryless-shared=1: three of one descriptor
+     * share one image, lane 0; a pass naming two of them renders the second into a lane of its own, made then; a pass
+     * naming one again makes none; the last release lets the lanes go. */
+    {
+        extern size_t m2v_memoryless_counts(uint64_t *out, size_t count);
+        setenv("METAL2VULKAN_MEMORYLESS_SHARED", "1", 1); /* off by default; read once, at the first memoryless use */
+        uint64_t ml0[9] = {0}, ml1[9] = {0}, ml2[9] = {0}, ml3[9] = {0};
+        CHECK(m2v_memoryless_counts(ml0, 9) == 9 && ml0[8] == 1, "m2v_memoryless_counts: 9 words, sharing on");
+        struct NmbTextureDescriptor mtd = td;
+        mtd.usage = 4;        /* RenderTarget only */
+        mtd.options = 3 << 4; /* Memoryless */
+        NmbTexture *m1 = nmb_texture_new(device, &mtd), *m2 = nmb_texture_new(device, &mtd), *m3 = nmb_texture_new(device, &mtd);
+        m2v_memoryless_counts(ml1, 9);
+        CHECK(m1 && m2 && m3 && ml1[0] - ml0[0] == 3 && ml1[1] - ml0[1] == 2 && ml1[4] - ml0[4] == 3 &&
+                  ml1[6] - ml0[6] == 1 && ml1[7] - ml0[7] == 8 * 8 * 4 && ml1[5] - ml0[5] == 3 * 8 * 8 * 4,
+              "memoryless: 3 handles (%llu), 2 shared (%llu), 1 image (%llu) of %llu bytes",
+              (unsigned long long)(ml1[0] - ml0[0]), (unsigned long long)(ml1[1] - ml0[1]),
+              (unsigned long long)(ml1[6] - ml0[6]), (unsigned long long)(ml1[7] - ml0[7]));
+        struct NmbRenderPassDescriptor mp;
+        memset(&mp, 0, sizeof mp);
+        mp.colors[0].texture = target; mp.colors[0].load = 2; mp.colors[0].store = 1; mp.colors[0].clear[3] = 1;
+        mp.colors[1].texture = m1; mp.colors[1].load = 2; mp.colors[1].store = 0;
+        mp.colors[2].texture = m2; mp.colors[2].load = 0; mp.colors[2].store = 0;
+        mp.width = 8; mp.height = 8; mp.array_length = 1; mp.samples = 1;
+        cb = nmb_command_buffer_new(queue);
+        enc = nmb_render_encoder_new(cb, &mp);
+        CHECK(enc && nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 0) == 0 &&
+                  nmb_command_buffer_status(cb) == 4,
+              "memoryless: a pass of two of one descriptor completed");
+        nmb_command_buffer_release(cb);
+        m2v_memoryless_counts(ml2, 9);
+        CHECK(ml2[2] - ml0[2] == 1 && ml2[6] - ml0[6] == 2 && ml2[3] == ml0[3],
+              "memoryless: the second texture in the pass took lane 1 (lanes %llu, extra %llu, kept %llu)",
+              (unsigned long long)(ml2[6] - ml0[6]), (unsigned long long)(ml2[2] - ml0[2]),
+              (unsigned long long)(ml2[3] - ml0[3]));
+        mp.colors[2].texture = NULL;
+        mp.colors[1].texture = m3;
+        mp.colors[1].store = 1; /* Metal allows no store: counted */
+        cb = nmb_command_buffer_new(queue);
+        enc = nmb_render_encoder_new(cb, &mp);
+        CHECK(enc && nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 0) == 0,
+              "memoryless: a pass of one");
+        nmb_command_buffer_release(cb);
+        m2v_memoryless_counts(ml2, 9);
+        CHECK(ml2[2] - ml0[2] == 1 && ml2[6] - ml0[6] == 2 && ml2[3] - ml0[3] == 1,
+              "memoryless: one texture again made no lane, its store counted");
+        nmb_texture_release(m1);
+        nmb_texture_release(m2);
+        nmb_texture_release(m3);
+        m2v_memoryless_counts(ml3, 9);
+        CHECK(ml3[4] == ml0[4] && ml3[5] == ml0[5] && ml3[6] == ml0[6] && ml3[7] == ml0[7],
+              "memoryless: the last release let the lanes go (live %llu, lanes %llu)", (unsigned long long)ml3[4],
+              (unsigned long long)ml3[6]);
+    }
 
     /* replaceRegion and back. */
     uint8_t pattern[8 * 8 * 4];
@@ -269,16 +414,110 @@ int main(int argc, char **argv) {
         cb = nmb_command_buffer_new(queue);
         enc = nmb_blit_encoder_new(cb);
         uint64_t yo[3] = {0, 0, 0}, ys[3] = {4, 4, 1};
-        int yok = ytex && yread && enc &&
-                  nmb_blit_texture_to_buffer(enc, ytex, 0, 0, yo, ys, yread, 0, 32, 128, 0) &&
-                  nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 10000) == 0;
         const uint16_t *yh = yread ? (const uint16_t *)nmb_buffer_contents(yread) : NULL;
-        /* IEEE 754 half 1.0 = 0x3c00; BT.709 video white (Y=235, Cb=Cr=128) converts to ~1.0 (0x3bff..0x3c01). */
-        int ygood = yok && yh && yh[0] >= 0x3bf0 && yh[0] <= 0x3c10 && yh[1] >= 0x3bf0 && yh[1] <= 0x3c10 &&
-                    yh[2] >= 0x3bf0 && yh[2] <= 0x3c10 && yh[3] == 0x3c00;
-        CHECK(ygood, "YCBCR8_420_2P GPU compute conversion white=(%#x,%#x,%#x,%#x)",
-              yh ? yh[0] : 0, yh ? yh[1] : 0, yh ? yh[2] : 0, yh ? yh[3] : 0);
+        const char *ync = getenv("METAL2VULKAN_YCBCR_NARROW_CONVERTED");
+        if (ync && !strcmp(ync, "1")) {
+            /* rt 0058: an 8-bit converted format is held in RGB10A2Unorm, 4 bytes a texel: white is 1023 in each of
+               red, green and blue (bits 0, 10, 20) and alpha 3, within 2 steps. */
+            int yok = ytex && yread && enc &&
+                      nmb_blit_texture_to_buffer(enc, ytex, 0, 0, yo, ys, yread, 0, 16, 64, 0) &&
+                      nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 10000) == 0;
+            const uint32_t *yw = (const uint32_t *)yh;
+            int ygood = yok && yw;
+            for (int i = 0; ygood && i < 16; i++)
+                ygood = (yw[i] & 1023) >= 1021 && ((yw[i] >> 10) & 1023) >= 1021 && ((yw[i] >> 20) & 1023) >= 1021 &&
+                        (yw[i] >> 30) == 3;
+            CHECK(ygood, "YCBCR8_420_2P held in RGB10A2Unorm: white=%#x", yw ? yw[0] : 0);
+        } else {
+            int yok = ytex && yread && enc &&
+                      nmb_blit_texture_to_buffer(enc, ytex, 0, 0, yo, ys, yread, 0, 32, 128, 0) &&
+                      nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 10000) == 0;
+            /* IEEE 754 half 1.0 = 0x3c00; BT.709 video white (Y=235, Cb=Cr=128) converts to ~1.0 (0x3bff..0x3c01). */
+            int ygood = yok && yh && yh[0] >= 0x3bf0 && yh[0] <= 0x3c10 && yh[1] >= 0x3bf0 && yh[1] <= 0x3c10 &&
+                        yh[2] >= 0x3bf0 && yh[2] <= 0x3c10 && yh[3] == 0x3c00;
+            CHECK(ygood, "YCBCR8_420_2P GPU compute conversion white=(%#x,%#x,%#x,%#x)",
+                  yh ? yh[0] : 0, yh ? yh[1] : 0, yh ? yh[2] : 0, yh ? yh[3] : 0);
+        }
         nmb_command_buffer_release(cb);
+
+        /* The two-plane textures' ring (METAL2VULKAN_YCBCR_RING=N, the bridge's texture.rs): six RGB8_420_2P textures over
+           six surfaces of their own luma, each read in turn, twice. With a ring of 2 the images of the surfaces not used
+           last go (pk) and are made again at the second round (rm), each texture keeps its resource id, and every read
+           is its own surface's luma both times; without a ring nothing is let go. */
+        {
+            extern size_t m2v_memory_census(uint64_t *out, size_t count);
+            const char *rv = getenv("METAL2VULKAN_YCBCR_RING");
+            long ring = rv ? strtol(rv, NULL, 10) : 0;
+            NmbBuffer *rs[6];
+            NmbTexture *rx[6];
+            uint64_t ids[6];
+            uint8_t first[6][64];
+            int good = 1;
+            struct NmbTextureDescriptor rd = ytd;
+            rd.format = 540;
+            for (int i = 0; i < 6; i++) {
+                uint8_t planes[128];
+                memset(planes, 128, sizeof planes);
+                for (int y = 0; y < 4; y++) memset(planes + y * 16, 40 + 30 * i, 4);
+                rs[i] = nmb_buffer_new(device, sizeof planes, 0, planes);
+                rx[i] = rs[i] ? nmb_texture_new_on_surface(rs[i], &rd, 0, 16, 0x34323066u /* '420f' */, 0, 4, 4, 64, 16) : NULL;
+                ids[i] = rx[i] ? nmb_texture_resource_id(rx[i]) : 0;
+                good = good && rx[i] && ids[i];
+            }
+            for (int round = 0; good && round < 2; round++) {
+                for (int i = 0; good && i < 6; i++) {
+                    NmbCommandBuffer *rc = nmb_command_buffer_new(queue);
+                    NmbEncoder *re = nmb_blit_encoder_new(rc);
+                    good = re && nmb_blit_texture_to_buffer(re, rx[i], 0, 0, yo, ys, yread, 0, 32, 128, 0) &&
+                           nmb_encoder_end(re) && nmb_command_buffer_commit(rc) && nmb_command_buffer_wait(rc, 10000) == 0;
+                    /* The image's texels (RGBA16Float, or RGBA8Unorm with rt 0049's narrow images) hold the surface's
+                       luma code: each surface's own, and the same at both rounds. */
+                    if (round == 0) memcpy(first[i], yh, sizeof first[i]);
+                    good = good && !memcmp(first[i], yh, sizeof first[i]) &&
+                           (i == 0 || memcmp(first[i], first[i - 1], sizeof first[i])) &&
+                           nmb_texture_resource_id(rx[i]) == ids[i];
+                    nmb_command_buffer_release(rc);
+                }
+            }
+            uint64_t census[24];
+            memset(census, 0, sizeof census);
+            size_t words = m2v_memory_census(census, 24);
+            /* A ring of 1 or 2 lets go at least 4 of the 6 at each round and makes them again at the second; a wider
+               one may hold all six; none lets nothing go. */
+            int counted = ring <= 0 ? census[21] == 0 && census[22] == 0 : ring > 2 || (census[21] >= 8 && census[22] >= 4);
+            CHECK(good && words == 24 && counted,
+                  "the two-plane ring of %ld: 6 surfaces read twice each, %llu let go, %llu made again, %llu taken back",
+                  ring, (unsigned long long)census[21], (unsigned long long)census[22], (unsigned long long)census[23]);
+            /* The texture kinds census (m2v_texture_kinds, the GK rows): the six handles above are two-plane textures,
+               and they leave the count at their release. */
+            extern size_t m2v_texture_kinds(uint64_t *out, size_t count);
+            uint64_t tk[20], after[20];
+            memset(tk, 0, sizeof tk);
+            memset(after, 0, sizeof after);
+            size_t kw = m2v_texture_kinds(tk, 20);
+            for (int i = 0; i < 6; i++) {
+                if (rx[i]) nmb_texture_release(rx[i]);
+                if (rs[i]) nmb_buffer_release(rs[i]);
+            }
+            m2v_texture_kinds(after, 20);
+            /* The copied kinds (m2v_over_kinds, the GO rows): the two-plane textures read above are copies (listed
+               under the format their converted image is held in), each kind listed once, and a reader that passes
+               what it has read gets none again. */
+            extern size_t m2v_over_kinds(size_t from, uint64_t *out, size_t count);
+            uint64_t ok[64];
+            memset(ok, 0, sizeof ok);
+            size_t on = m2v_over_kinds(0, ok, 64);
+            int listed = 0;
+            for (size_t i = 0; i < on; i++) listed |= ok[4 * i] < 12 && ok[4 * i + 2] == ((4ull << 32) | 4);
+            CHECK(on >= 1 && on <= 16 && listed && m2v_over_kinds(on, ok, 64) == 0,
+                  "m2v_over_kinds: %zu kinds, the first cause %llu format %llu %llux%llu usage %llu", on,
+                  (unsigned long long)ok[0], (unsigned long long)ok[1], (unsigned long long)(ok[2] >> 32),
+                  (unsigned long long)(ok[2] & 0xffffffffu), (unsigned long long)ok[3]);
+            CHECK(kw == 20 && tk[6] >= 6 && after[6] + 6 == tk[6] && tk[7] >= 6 * 4 * 4 * 4,
+                  "m2v_texture_kinds: %llu two-plane handles of %llu bytes, %llu after six went; own %llu/%llu, targets %llu",
+                  (unsigned long long)tk[6], (unsigned long long)tk[7], (unsigned long long)after[6],
+                  (unsigned long long)tk[2], (unsigned long long)tk[3], (unsigned long long)tk[0]);
+        }
 
         /* RGB8_420_2P (540): raw codes (Cr/255, Y/255, Cb/255, 1.0); with Cr=128 (~0.502 -> ~0x3804), Y=235 (~0.922 -> ~0x3b60), Cb=128. */
         ytd.format = 540;
@@ -290,9 +529,77 @@ int main(int argc, char **argv) {
                   nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 10000) == 0;
         int rgood = rok && yh && yh[0] >= 0x37f0 && yh[0] <= 0x3820 && yh[1] >= 0x3b40 && yh[1] <= 0x3b80 &&
                     yh[2] >= 0x37f0 && yh[2] <= 0x3820 && yh[3] == 0x3c00;
+        const char *ycn = getenv("METAL2VULKAN_YCBCR_NARROW");
+        if (ycn && !strcmp(ycn, "1")) {
+            /* rt 0049's narrow code images: RGBA8Unorm, the codes themselves (Cr, Y, Cb, 255). */
+            const uint8_t *yb = (const uint8_t *)yh;
+            rgood = rok && yb && yb[0] == 128 && yb[1] == 235 && yb[2] == 128 && yb[3] == 255;
+        }
         CHECK(rgood, "RGB8_420_2P GPU compute raw codes=(%#x,%#x,%#x,%#x)",
               yh ? yh[0] : 0, yh ? yh[1] : 0, yh ? yh[2] : 0, yh ? yh[3] : 0);
         nmb_command_buffer_release(cb);
+
+        /* RGB10_420_2P_PACKED (546) over a 'p420' surface (rt patch 0069; zm184: backboardd's texture over the front video
+         * preview's 10-bit HLG surfaces was refused): three 10-bit codes to a little-endian word at its bits 0, 10 and 20.
+         * 4x4 luma of a code a texel (2 words a row, stride 16), 2x2 chroma pairs at 64 (flat Cb=600, Cr=300); a texel reads
+         * its codes (Cr/1023, Y/1023, Cb/1023, 1): the RGB10A2Unorm word of them with the narrow code images, else halves. */
+        {
+            uint8_t p420[128];
+            uint32_t pw[2];
+            memset(p420, 0, sizeof p420);
+            for (int y = 0; y < 4; y++) {
+                pw[0] = pw[1] = 0;
+                for (int x = 0; x < 4; x++) pw[x / 3] |= (uint32_t)(64 + x * 100 + y * 200) << (10 * (x % 3));
+                memcpy(p420 + y * 16, pw, sizeof pw);
+            }
+            for (int y = 0; y < 2; y++) {
+                pw[0] = 600u | 300u << 10 | 600u << 20; /* Cb, Cr, Cb */
+                pw[1] = 300u;                           /* Cr */
+                memcpy(p420 + 64 + y * 16, pw, sizeof pw);
+            }
+            NmbBuffer *psurf = nmb_buffer_new(device, sizeof p420, 0, p420);
+            ytd.format = 546;
+            NmbTexture *ptex = psurf ? nmb_texture_new_on_surface(psurf, &ytd, 0, 16, 0x70343230u /* 'p420' */, 0, 4, 4, 64, 16) : NULL;
+            struct NmbTextureDescriptor pback;
+            memset(&pback, 0, sizeof pback);
+            if (ptex) nmb_texture_describe(ptex, &pback);
+            CHECK(ptex && pback.format == 546, "nmb_texture_new_on_surface RGB10_420_2P_PACKED over a p420 surface");
+            cb = nmb_command_buffer_new(queue);
+            enc = nmb_blit_encoder_new(cb);
+            const int pnarrow = ycn && !strcmp(ycn, "1");
+            int pok = ptex && enc &&
+                      nmb_blit_texture_to_buffer(enc, ptex, 0, 0, yo, ys, yread, 0, pnarrow ? 16 : 32, pnarrow ? 64 : 128, 0) &&
+                      nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 10000) == 0;
+            int pbad = 0;
+            for (int i = 0; pok && i < 16; i++) {
+                const uint32_t want[3] = {300, (uint32_t)(64 + (i % 4) * 100 + (i / 4) * 200), 600};
+                uint32_t got[4];
+                if (pnarrow) {
+                    uint32_t w;
+                    memcpy(&w, (const uint8_t *)yh + i * 4, 4);
+                    got[0] = w & 1023; got[1] = (w >> 10) & 1023; got[2] = (w >> 20) & 1023; got[3] = (w >> 30) == 3;
+                } else {
+                    for (int c = 0; c < 4; c++) {
+                        /* A half in [0, 1]: its value times 1023, rounded. */
+                        const uint16_t h = yh[i * 4 + c];
+                        const int e = h >> 10 & 31;
+                        const double v = e == 0 ? (h & 1023) / 1024.0 / 16384.0
+                                                : (1.0 + (h & 1023) / 1024.0) * (e >= 15 ? (double)(1 << (e - 15)) : 1.0 / (double)(1 << (15 - e)));
+                        got[c] = (uint32_t)(v * 1023.0 + 0.5);
+                    }
+                    got[3] = got[3] == 1023;
+                }
+                if (got[0] != want[0] || got[1] != want[1] || got[2] != want[2] || !got[3]) {
+                    if (!pbad) printf("  RGB10_420_2P_PACKED texel %d: (%u,%u,%u,%u), not (%u,%u,%u,1)\n", i, got[0], got[1], got[2], got[3], want[0], want[1], want[2]);
+                    pbad++;
+                }
+            }
+            CHECK(pok && !pbad, "RGB10_420_2P_PACKED over 'p420' reads its codes (%d of 16 texels off, %s image)", pbad,
+                  pnarrow ? "RGB10A2Unorm" : "RGBA16Float");
+            nmb_command_buffer_release(cb);
+            if (ptex) nmb_texture_release(ptex);
+            if (psurf) nmb_buffer_release(psurf);
+        }
 
         /* YCBCR8_420_2P_sRGB (520): mid-gray Y=126 (~0.5 sRGB) -> linear ~0.214 (half ~0x32db). */
         uint8_t nv12_gray[128];
@@ -324,12 +631,25 @@ int main(int argc, char **argv) {
         NmbTexture *yview = gtex ? nmb_texture_new_view(gtex, 520, 2, levels, slices, true) : NULL;
         cb = nmb_command_buffer_new(queue);
         enc = nmb_blit_encoder_new(cb);
-        int yvok = yview && enc &&
-                   nmb_blit_texture_to_buffer(enc, yview, 0, 0, yo, ys, yread, 0, 32, 128, 0) &&
-                   nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 10000) == 0;
-        int yvgood = yvok && yh && yh[0] >= 0x3200 && yh[0] <= 0x3380 && yh[1] == yh[0] && yh[2] == yh[0] && yh[3] == 0x3c00;
-        CHECK(yvgood, "nmb_texture_new_view of YCBCR8_420_2P as YCBCR8_420_2P_sRGB GPU convert=(%#x,%#x,%#x,%#x)",
-              yh ? yh[0] : 0, yh ? yh[1] : 0, yh ? yh[2] : 0, yh ? yh[3] : 0);
+        if (ync && !strcmp(ync, "1")) {
+            /* rt 0058: the view is of the parent's RGB10A2Unorm image, whose 1023 steps hold the linear 0.214 as 219. */
+            int yvok = yview && enc &&
+                       nmb_blit_texture_to_buffer(enc, yview, 0, 0, yo, ys, yread, 0, 16, 64, 0) &&
+                       nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 10000) == 0;
+            const uint32_t *yw = (const uint32_t *)yh;
+            uint32_t red = yw ? yw[0] & 1023 : 0;
+            int yvgood = yvok && yw && red >= 205 && red <= 235 && ((yw[0] >> 10) & 1023) == red &&
+                         ((yw[0] >> 20) & 1023) == red && (yw[0] >> 30) == 3;
+            CHECK(yvgood, "nmb_texture_new_view of YCBCR8_420_2P as YCBCR8_420_2P_sRGB over RGB10A2Unorm=%#x", yw ? yw[0] : 0);
+        } else {
+            int yvok = yview && enc &&
+                       nmb_blit_texture_to_buffer(enc, yview, 0, 0, yo, ys, yread, 0, 32, 128, 0) &&
+                       nmb_encoder_end(enc) && nmb_command_buffer_commit(cb) && nmb_command_buffer_wait(cb, 10000) == 0;
+            int yvgood =
+                yvok && yh && yh[0] >= 0x3200 && yh[0] <= 0x3380 && yh[1] == yh[0] && yh[2] == yh[0] && yh[3] == 0x3c00;
+            CHECK(yvgood, "nmb_texture_new_view of YCBCR8_420_2P as YCBCR8_420_2P_sRGB GPU convert=(%#x,%#x,%#x,%#x)",
+                  yh ? yh[0] : 0, yh ? yh[1] : 0, yh ? yh[2] : 0, yh ? yh[3] : 0);
+        }
         nmb_command_buffer_release(cb);
         nmb_texture_release(gtex);
 
@@ -554,6 +874,61 @@ int main(int argc, char **argv) {
         nmb_buffer_release(xsurf);
     }
 
+    /* The work census's clock words (rt 0060, the GP row's ck): the calls of the runtime's host clock and the readings
+     * of the system's clock they made, one a call here (the counter serves only on an AArch64 CPU with
+     * METAL2VULKAN_HOST_TIME_COUNTER=1, where the readings are one a second). */
+    extern size_t m2v_work_census(uint64_t *out, size_t count);
+    uint64_t work[97];
+    memset(work, 0, sizeof work);
+    CHECK(m2v_work_census(work, 80) == 80 && m2v_work_census(work, 97) == 97 && work[31] > 0 && work[32] > 0 &&
+              work[32] <= work[31],
+          "m2v_work_census's clock words (%llu calls, %llu readings)", (unsigned long long)work[31],
+          (unsigned long long)work[32]);
+    /* rt 0062's words (the GD row): every submission of a queue counted once by the submissions in flight as it went,
+     * no queue yielding here (METAL2VULKAN_QUEUE_YIELD_MS unset), and the process's queues with the one a
+     * setGPUPriority: of 2 or more lowers, until it asks 1 again. */
+    extern void nmb_queue_set_gpu_priority(NmbQueue *, uint32_t priority, uint32_t background);
+    uint64_t went = work[33] + work[34] + work[35] + work[36] + work[37];
+    CHECK(went > 0 && work[39] <= went && work[41] == 0 && work[43] >= 1 && work[44] == 0 && work[45] == 0 &&
+              work[46] == 0 && work[47] == 0,
+          "m2v_work_census's depth words (%llu submissions, %llu queues, %llu lowered)", (unsigned long long)went,
+          (unsigned long long)work[43], (unsigned long long)work[44]);
+    /* rt 0066's words (the GN row): every submission counted once by where it would go with a second, lower queue: the
+     * low ones, the kept ones and the not plain ones are bulk queues' and no more than them, and a wait for the low
+     * lane is a first-lane submission's. */
+    CHECK(work[48] == went && work[50] <= work[48] && work[52] + work[54] + work[55] == work[50] &&
+              work[60] <= work[48] - work[52] && work[61] <= work[60] && work[62] <= work[52] && work[53] <= work[51] &&
+              work[51] <= work[49],
+          "m2v_work_census's lane words (%llu submissions, %llu bulk, %llu low, %llu kept, %llu not plain, %llu cross)",
+          (unsigned long long)work[48], (unsigned long long)work[50], (unsigned long long)work[52],
+          (unsigned long long)work[54], (unsigned long long)work[55], (unsigned long long)work[60]);
+    /* rt 0067's words (the GU row): with a second, higher queue instead, the fast ones, the kept ones and the not plain
+     * ones are the queues' that are not bulk, each once, and a wait for the fast lane is a first-lane submission's. */
+    CHECK(work[64] + work[67] + work[69] == work[48] - work[50] && work[66] <= work[64] &&
+              work[75] <= work[48] - work[64] && work[71] <= work[69] && work[72] <= work[69] && work[73] <= work[69] &&
+              work[74] <= work[69] && work[76] + work[77] + work[78] + work[79] == 0,
+          "m2v_work_census's fast-lane words (%llu short: %llu fast, %llu kept, %llu not plain; %llu cross)",
+          (unsigned long long)(work[48] - work[50]), (unsigned long long)work[64], (unsigned long long)work[67],
+          (unsigned long long)work[69], (unsigned long long)work[75]);
+    /* rt 0068's words (the GX rows): with METAL2VULKAN_FAST_LANE unset the lane's state is 0; asked for (=1), it is 1
+     * where the driver gives one queue (lavapipe) and 2 where the lane is made. Nothing goes by a lane not made. */
+    {
+        const char *fl = getenv("METAL2VULKAN_FAST_LANE");
+        const int asked = fl && !strcmp(fl, "1");
+        uint64_t lane = 0;
+        for (int i = 80; i < 96; i++) lane += work[i];
+        CHECK(asked ? (work[96] == 2 || (work[96] == 1 && lane == 0)) : (lane == 0 && work[96] == 0),
+              "m2v_work_census's fast-lane placements %s (%llu, state %llu)",
+              asked ? "with the lane asked for" : "with no lane",
+              (unsigned long long)lane, (unsigned long long)work[96]);
+    }
+    nmb_queue_set_gpu_priority(queue, 4, 0);
+    nmb_queue_set_gpu_priority(queue, 2, 1);
+    CHECK(m2v_work_census(work, 64) == 64 && work[44] == 1, "a queue asked priority 4 is lowered (%llu)",
+          (unsigned long long)work[44]);
+    nmb_queue_set_gpu_priority(queue, 1, 0);
+    CHECK(m2v_work_census(work, 64) == 64 && work[44] == 0, "and at priority 1 no longer (%llu)",
+          (unsigned long long)work[44]);
     /* The GPU memory row's census (CommandPoolRow.inc's GM and RP lines), weak in the plug-in. */
     uint64_t census[16];
     CHECK(m2v_memory_census(census, 16) == 16 && census[1] > 0 && census[12] >= 1 && census[13] >= census[12],
@@ -573,6 +948,48 @@ int main(int argc, char **argv) {
     nmb_texture_release(ht);
     nmb_buffer_release(hb);
     nmb_heap_release(heap);
+    {
+        /* A heap's memory (the GH row's heap bytes, m2v_memory_kinds word 1). With METAL2VULKAN_LAZY_HEAPS=1 a heap
+           holds none before its first placement and none again once its last resource went and a trim ran, and a
+           placement after that takes its block again; otherwise its size from its making to its release. */
+        extern size_t m2v_memory_kinds(uint64_t *out, size_t count);
+        const char *lz = getenv("METAL2VULKAN_LAZY_HEAPS");
+        int lazy = lz && !strcmp(lz, "1");
+        uint64_t k[16], held[5];
+        const uint64_t hsize = 8 << 20;
+        memset(k, 0, sizeof k); m2v_memory_kinds(k, 16); held[0] = k[1];
+        NmbHeap *lh = nmb_heap_new(device, 0, hsize, 2 << 4 /* private */);
+        memset(k, 0, sizeof k); m2v_memory_kinds(k, 16); held[1] = k[1];
+        NmbBuffer *lb = lh ? nmb_heap_new_buffer(lh, 4096, 2 << 4, UINT64_MAX) : NULL;
+        memset(k, 0, sizeof k); m2v_memory_kinds(k, 16); held[2] = k[1];
+        if (lb) nmb_buffer_release(lb);
+        nmb_device_trim_memory(device, 0);
+        memset(k, 0, sizeof k); m2v_memory_kinds(k, 16); held[3] = k[1];
+        NmbTexture *lt = lh ? nmb_heap_new_texture(lh, &td, UINT64_MAX) : NULL;
+        memset(k, 0, sizeof k); m2v_memory_kinds(k, 16); held[4] = k[1];
+        uint64_t empty = lazy ? held[0] : held[0] + hsize;
+        CHECK(lh && lb && lt && nmb_heap_size(lh) == hsize && held[1] == empty && held[2] == held[0] + hsize &&
+                  held[3] == empty && held[4] == held[0] + hsize,
+              "a heap's memory, lazy %d: %llu at its making, %llu with a buffer, %llu after it went and a trim, %llu with a texture (others %llu)",
+              lazy, (unsigned long long)held[1], (unsigned long long)held[2], (unsigned long long)held[3],
+              (unsigned long long)held[4], (unsigned long long)held[0]);
+        if (lt) nmb_texture_release(lt);
+        if (lh) nmb_heap_release(lh);
+        /* The biggest heap's kind, live resources and reach (the GH top row, m2v_memory_kinds words 12 to 14): a
+           placement heap of 64 MiB with one buffer of 4096 bytes at 16 MiB. A reader that passes 12 gets 12. */
+        NmbHeap *ph = nmb_heap_new(device, 1, 64 << 20, 2 << 4 /* private */);
+        NmbBuffer *phb = ph ? nmb_heap_new_buffer(ph, 4096, 2 << 4, 16 << 20) : NULL;
+        memset(k, 0, sizeof k);
+        size_t kn = m2v_memory_kinds(k, 16);
+        uint64_t k12[12];
+        CHECK(ph && phb && kn == 16 && k[3] == (64 << 20) && k[12] == 1 && k[13] == 1 && k[14] == (16 << 20) + 4096 &&
+                  m2v_memory_kinds(k12, 12) == 12,
+              "the biggest heap's kind, resources and reach (%zu words: %llu bytes, placement %llu, %llu live, reach %llu)",
+              kn, (unsigned long long)k[3], (unsigned long long)k[12], (unsigned long long)k[13],
+              (unsigned long long)k[14]);
+        if (phb) nmb_buffer_release(phb);
+        if (ph) nmb_heap_release(ph);
+    }
     nmb_texture_release(view);
     nmb_buffer_release(pb);
     nmb_buffer_release(colb);

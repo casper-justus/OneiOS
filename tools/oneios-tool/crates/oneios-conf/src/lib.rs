@@ -1,6 +1,6 @@
 //! `oneios-tool switches` and `oneios-tool conf`: xnuhost's switch catalog, and an image's
 //! `overlay/userland/xnuhost.conf` read, checked and changed, for the OneOS app's Switches screen
-//! (tools/oneios-tool/README.md, "switches" and "conf"). The app parses no conf file and keeps no list of its own.
+//! (tools/oneios-tool/README.md, "switches" and "conf"). The app uses the staged catalog and line diagnostics.
 //!
 //! Exit status: 0 done; 1 refused (with `--json` a JSON `{"error": "..."}` on standard output, the file untouched);
 //! 2 a wrong command line. No network, no Android API; nothing runs at start but the catalog's few hundred rows.
@@ -46,9 +46,18 @@ pub enum Command {
         #[command(flatten)]
         common: Common,
     },
-    /// The file's errors (xnuhost would refuse the file) and unknown keys; exit 1 with an error
+    /// Lint the file. Errors block a normal save, warnings are advisory.
+    #[command(visible_alias = "lint")]
     Check {
         file: PathBuf,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Fix invalid settings in place using explicit NAME=VALUE choices. Keep FILE.bak.
+    Fix {
+        file: PathBuf,
+        #[arg(required = true, value_name = "NAME=VALUE")]
+        pairs: Vec<String>,
         #[command(flatten)]
         common: Common,
     },
@@ -99,6 +108,17 @@ impl Refused {
     fn new(message: impl Into<String>) -> Refused {
         Refused { message: message.into(), more: None }
     }
+}
+
+fn validate_candidate(cat: &Catalog, text: &str) -> Result<(), Refused> {
+    let p = conf::parse(cat, text);
+    if let Some(first) = p.errors.first() {
+        return Err(Refused {
+            message: format!("Nothing saved. Fix line {} and check again.", first.line),
+            more: Some(findings_json(&p)),
+        });
+    }
+    Ok(())
 }
 
 fn refuse(json: bool, r: Refused) -> i32 {
@@ -220,6 +240,7 @@ fn run(command: Command) -> Result<i32, (bool, Refused)> {
     let (json, runtime) = match &command {
         Command::Show { common, .. }
         | Command::Check { common, .. }
+        | Command::Fix { common, .. }
         | Command::Set { common, .. }
         | Command::Unset { common, .. }
         | Command::Write { common, .. }
@@ -253,6 +274,13 @@ fn run(command: Command) -> Result<i32, (bool, Refused)> {
             }
             Ok(if p.errors.is_empty() { 0 } else { 1 })
         }
+        Command::Fix { file, pairs, .. } => {
+            let text = text_for_change(&file).map_err(err)?;
+            let fixed = conf::repair(&cat, &text, &pairs).map_err(|e| err(Refused::new(e)))?;
+            validate_candidate(&cat, &fixed).map_err(err)?;
+            write_file(&file, &fixed).map_err(err)?;
+            done(&file, &cat, json).map_err(err)
+        }
         Command::Set { file, pairs, .. } => {
             let mut changes: Vec<Change> = Vec::new();
             for pair in &pairs {
@@ -272,16 +300,8 @@ fn run(command: Command) -> Result<i32, (bool, Refused)> {
             let mut bytes = Vec::new();
             std::io::stdin().read_to_end(&mut bytes).map_err(|e| err(Refused::new(format!("standard input: {e}"))))?;
             let text = String::from_utf8(bytes).map_err(|_| err(Refused::new("standard input is not UTF-8 text")))?;
-            let p = conf::parse(&cat, &text);
-            if !p.errors.is_empty() && !force {
-                return Err(err(Refused {
-                    message: format!(
-                        "the text has {} error{}: xnuhost would refuse the file; nothing written (--force writes it anyway)",
-                        p.errors.len(),
-                        if p.errors.len() == 1 { "" } else { "s" }
-                    ),
-                    more: Some(findings_json(&p)),
-                }));
+            if !force {
+                validate_candidate(&cat, &text).map_err(err)?;
             }
             write_file(&file, &text).map_err(err)?;
             done(&file, &cat, json).map_err(err)
@@ -317,6 +337,32 @@ pub fn main(command: Command) -> i32 {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn fix_requires_a_clean_candidate_and_preserves_the_original() {
+        let d = std::env::temp_dir().join(format!("oneios-conf-fix-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let file = d.join("xnuhost.conf");
+        let original = "# leave this alone\r\n  native-cellular  \r\ndisplay-hz=oops";
+        fs::write(&file, original).unwrap();
+        let fix = |pairs: &[&str]| {
+            run(Command::Fix {
+                file: file.clone(),
+                pairs: pairs.iter().map(|s| s.to_string()).collect(),
+                common: Common { json: false, runtime: None },
+            })
+        };
+        let (_, failure) = fix(&["native-cellular=0"]).unwrap_err();
+        assert!(failure.message.contains("line 3"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        assert!(!file::backup_path(&file).exists());
+        assert_eq!(fix(&["native-cellular=0", "display-hz=120"]).ok(), Some(0));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "# leave this alone\r\n  native-cellular=0  \r\ndisplay-hz=120");
+        assert_eq!(fs::read_to_string(file::backup_path(&file)).unwrap(), original);
+        assert!(fix(&["native-cellular=1"]).is_err());
+        assert_eq!(fs::read_to_string(file::backup_path(&file)).unwrap(), original);
+        fs::remove_dir_all(d).unwrap();
+    }
 
     #[test]
     fn change_writes_only_a_change() {

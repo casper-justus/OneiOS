@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 pub const LC_SEGMENT_64: u32 = 0x19;
 pub const LC_SYMTAB: u32 = 0x2;
+pub const LC_UUID: u32 = 0x1b;
 pub const LC_FUNCTION_STARTS: u32 = 0x26;
 pub const LC_CODE_SIGNATURE: u32 = 0x1d;
 pub const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
@@ -320,6 +321,7 @@ pub struct Section {
 /// A parsed Mach-O header, from a cache image or a file.
 #[derive(Clone, Debug, Default)]
 pub struct Macho {
+    pub uuid: Option<[u8; 16]>,
     pub cputype: u32,
     pub cpusubtype: u32,
     pub filetype: u32,
@@ -376,6 +378,12 @@ impl Macho {
                             reserved2: u32_at(head, b + 72)?,
                         });
                     }
+                }
+                LC_UUID => {
+                    if size != 24 {
+                        bail!("invalid LC_UUID length");
+                    }
+                    m.uuid = Some(head.get(at + 8..at + 24).context("short LC_UUID")?.try_into()?);
                 }
                 LC_FUNCTION_STARTS => m.function_starts = Some((u32_at(head, at + 8)?, u32_at(head, at + 12)?)),
                 LC_SYMTAB => {

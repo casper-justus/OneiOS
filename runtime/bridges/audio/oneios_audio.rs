@@ -113,6 +113,9 @@ mod ndk {
     type GetMax = unsafe extern "C" fn(*const Attributes, *mut i32) -> i32;
     type SetIndex = unsafe extern "C" fn(*const Attributes, i32, u32) -> i32;
     type SetIndexMuted = unsafe extern "C" fn(*const Attributes, i32, bool, u32) -> i32;
+    /// AudioSystem::initStreamVolume(audio_stream_type_t, int indexMin, int indexMax).
+    type InitStream = unsafe extern "C" fn(u32, i32, i32) -> i32;
+    const STREAM_MUSIC: u32 = 3;
 
     #[derive(Clone, Copy)]
     struct Volume {
@@ -120,6 +123,7 @@ mod ndk {
         max: usize,
         set: usize,
         set_muted: usize,
+        init: usize,
     }
 
     fn volume() -> Volume {
@@ -145,6 +149,7 @@ mod ndk {
                 set_muted: f(
                     c"_ZN7android11AudioSystem27setVolumeIndexForAttributesERK18audio_attributes_tib15audio_devices_t",
                 ),
+                init: f(c"_ZN7android11AudioSystem16initStreamVolumeE19audio_stream_type_tii"),
             }
         })
     }
@@ -271,7 +276,13 @@ mod ndk {
         }
         fn volume_calls(&self) -> VolumeCalls {
             let v = volume();
-            VolumeCalls { get: v.get != 0, max: v.max != 0, set: v.set != 0, set_muted: v.set_muted != 0 }
+            VolumeCalls {
+                get: v.get != 0,
+                max: v.max != 0,
+                set: v.set != 0,
+                set_muted: v.set_muted != 0,
+                init: v.init != 0,
+            }
         }
         fn volume_index(&self) -> (i32, i32) {
             let mut index = -1;
@@ -285,6 +296,21 @@ mod ndk {
             // SAFETY: as above.
             let rc = unsafe { std::mem::transmute::<usize, GetMax>(volume().max)(&MEDIA, &mut max) };
             (rc, max)
+        }
+        fn init_volume(&self) -> (i32, i32) {
+            // AudioService's maximum of STREAM_MUSIC: ro.config.media_vol_steps, else its default of 15.
+            let mut value = [0 as c_char; 92];
+            // SAFETY: a NUL-terminated name and a PROP_VALUE_MAX (92) byte value, as __system_property_get requires.
+            let n = unsafe { libc::__system_property_get(c"ro.config.media_vol_steps".as_ptr(), value.as_mut_ptr()) };
+            // SAFETY: __system_property_get NUL-terminates what it wrote.
+            let steps = (n > 0)
+                .then(|| unsafe { CStr::from_ptr(value.as_ptr()) }.to_str().ok()?.trim().parse::<i32>().ok())
+                .flatten()
+                .filter(|s| (1..=100).contains(s))
+                .unwrap_or(15);
+            // SAFETY: the function found under its mangled name (the signature it names).
+            let rc = unsafe { std::mem::transmute::<usize, InitStream>(volume().init)(STREAM_MUSIC, 0, steps) };
+            (rc, steps)
         }
         fn set_volume_index(&self, index: i32) -> i32 {
             let v = volume();

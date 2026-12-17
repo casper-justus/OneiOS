@@ -1,0 +1,15 @@
+# One app opened and closed 4 times in about 2 s (tap, then the home swipe), for three apps
+repeat 4
+tap 84.7 70.9; wait 200             # Settings
+swipe 50 99.5 50 60 120 6; wait 180
+end
+wait 300
+repeat 4
+tap 38.3 47.8; wait 200             # Notes
+swipe 50 99.5 50 60 120 6; wait 180
+end
+wait 300
+repeat 4
+tap 61.7 47.8; wait 200             # Clock
+swipe 50 99.5 50 60 120 6; wait 180
+end

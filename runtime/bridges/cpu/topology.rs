@@ -437,13 +437,13 @@ impl CpuPlan {
         let (ne, np) = (e_list.len(), p_list.len());
         // How many E vCPUs: all the host's when every core gets a vCPU; otherwise one in four, at least one (the boot
         // CPU of an iPhone is an E core and XNU's AMP scheduler wants both kinds), none when the host has no little
-        // cores or there is one vCPU.
+        // cores or there is one vCPU. Use spare E cores before oversubscribing P cores.
         let n_e = if ne == 0 || nvcpu == 1 {
             0
         } else if nvcpu >= ne + np {
             ne
         } else {
-            (nvcpu / 4).max(1).min(ne)
+            (nvcpu / 4).max(1).max(nvcpu.saturating_sub(np)).min(ne)
         };
         let n_p = nvcpu - n_e;
         let one_to_one = pin && n_e <= ne && n_p <= np;

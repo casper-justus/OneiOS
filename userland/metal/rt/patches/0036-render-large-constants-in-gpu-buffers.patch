@@ -1,9 +1,9 @@
 # Keep Flocon-sized render constants in immutable device-address buffers, not shader-private arrays.
 diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
-index 204759e..09c659b 100644
+index c6ebbac..9b6da52 100644
 --- a/crates/metal2vulkan-runtime/src/encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/encoder.rs
-@@ -1922,7 +1922,8 @@ impl Parameters {
+@@ -1925,7 +1925,8 @@ impl Parameters {
                      }
                  }
                  // A compute content has none of these (`pipeline::interface`).
@@ -64,7 +64,7 @@ index f60399a..f18ee59 100644
 @@ -1341,6 +1351,138 @@ fn recorded(
      Some(lowered)
  }
-
+ 
 +/// A bounded, host-initialized device-address buffer. No encoder can modify its bytes.
 +struct ConstantBuffer {
 +    core: Arc<Core>,
@@ -220,10 +220,10 @@ index f60399a..f18ee59 100644
              flags: feedback_pipeline_flags(
                  core.feedback_loop,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 2ec5495..ceb9fce 100644
+index a550cfe..6a1948f 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -4299,6 +4299,9 @@ fn fill_push(
+@@ -4303,6 +4303,9 @@ fn fill_push(
                  bytes[at..at + 8].copy_from_slice(&tables.bounds(slot));
              }
              FieldValue::ZeroAddress => bytes[at..at + 8].copy_from_slice(&zero.to_le_bytes()),
@@ -247,25 +247,25 @@ index 8adae59..7c7021c 100644
      Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
  }
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 6d7815b..7e7c6c2 100644
+index 70aeb71..24a2a40 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2310;
-+pub const SEMANTICS_VERSION: u32 = 2311;
-
+-pub const SEMANTICS_VERSION: u32 = 2312;
++pub const SEMANTICS_VERSION: u32 = 2313;
+ 
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
-@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2310;
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2312;
  /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
  /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
  /// bumps it says what changed; this comment keeps no history.
 -pub const ARTIFACT_FORMAT_VERSION: u32 = 599;
 +pub const ARTIFACT_FORMAT_VERSION: u32 = 600;
-
+ 
  /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
  /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
 diff --git a/crates/metal2vulkan/src/lower/access/blob.rs b/crates/metal2vulkan/src/lower/access/blob.rs
@@ -281,16 +281,16 @@ index 7c4e6a3..0ff12e1 100644
  use crate::spirv::error::BResult;
  use crate::spirv::ids::{DemoteTy, Value as SValue};
 @@ -33,6 +34,7 @@ use crate::spirv::ir::BinOp;
-
+ 
  use super::emit::{index_u32, ViewMem};
  use super::local::LocalPtr;
 +use super::psb::PsbMem;
  use super::root_sets::SetFacts;
  use super::{is_ptr_ty, operand, refuse, GepTerms};
-
+ 
 @@ -144,8 +146,8 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>,
  }
-
+ 
  /// Record that the function reads the blob, its bytes shared with the memory plan's: under the
 -/// identity domains the module's words, with no descriptor; otherwise bound, the artifact carrying
 -/// its bytes and its storage descriptor counting in the per-stage limits.
@@ -323,7 +323,7 @@ index 7c4e6a3..0ff12e1 100644
 +    let base = render_base(cx, fb, decl)?;
 +    load_decl(fb, decl, base, leaf, off)
  }
-
+ 
 -/// Load `leaf` at byte offset `off` of the declared blob `decl`, contained: a bound blob's view
 -/// and the module's words alike.
 +/// Load a render buffer's pushed address before any switch-at-use branches.
@@ -363,7 +363,7 @@ index 7c4e6a3..0ff12e1 100644
              let size = k32(fb, words.words.saturating_mul(4))?;
              contained(fb, &mut words, leaf, off, size)
 diff --git a/crates/metal2vulkan/src/lower/access/emit.rs b/crates/metal2vulkan/src/lower/access/emit.rs
-index 16c49e4..1a8e4b5 100644
+index c6c9e9a..cfd83f1 100644
 --- a/crates/metal2vulkan/src/lower/access/emit.rs
 +++ b/crates/metal2vulkan/src/lower/access/emit.rs
 @@ -542,8 +542,9 @@ pub(super) fn access_at(
@@ -440,7 +440,7 @@ index d89b6b9..e4d2c8c 100644
      /// The module's own `Private` words (the identity domains).
      Module,
  }
-
+ 
 +impl BlobHome {
 +    /// Keep the accounting and the lowering in agreement about which memory holds the blob.
 +    pub fn for_stage(identity: bool, stage: Stage, bytes: u64) -> Self {
@@ -462,7 +462,7 @@ index d89b6b9..e4d2c8c 100644
 @@ -54,6 +73,9 @@ pub struct BlobUse {
  /// blob gives the make no larger initializer than one of those does.
  pub const MODULE_BYTES: u64 = crate::memory::alloca::MAX_UNSHARED;
-
+ 
 +/// Maximum size of one identity render stage's shared constant buffer.
 +pub const RENDER_BYTES: u64 = 1024 * 1024;
 +
@@ -563,7 +563,7 @@ index 28a940a..9de3eaf 100644
 --- a/crates/metal2vulkan/src/pipeline/mod.rs
 +++ b/crates/metal2vulkan/src/pipeline/mod.rs
 @@ -169,3 +169,8 @@ pub use vertex::{PulledAttribute, VertexAttribute, VertexBinding, VertexInputSta
-
+ 
  #[cfg(test)]
  mod api_tests;
 +
@@ -582,7 +582,7 @@ index 976b35e..998ab41 100644
 +    /// Identity render stage's immutable constant buffer GPU address.
 +    RenderConstantAddress(u32),
  }
-
+ 
  /// A relocatable literal: which decoration operand the serializer reserved, and for what.
 diff --git a/crates/metal2vulkan/tests/air_input/flocon_sized_constants.ll b/crates/metal2vulkan/tests/air_input/flocon_sized_constants.ll
 new file mode 100644
@@ -635,6 +635,7 @@ index 0000000..86b64f3
 +!9 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
 diff --git a/crates/metal2vulkan/tests/render_constants.rs b/crates/metal2vulkan/tests/render_constants.rs
 new file mode 100644
+index 0000000..a3e0b9b
 --- /dev/null
 +++ b/crates/metal2vulkan/tests/render_constants.rs
 @@ -0,0 +1,100 @@

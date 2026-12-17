@@ -1,0 +1,696 @@
+# Plane textures over a surface keep their copy, the copies are counted by form, and a thread of
+# its own waits for the progress semaphore (OneiOS zm66). With rt 0053 the camera's pictures were
+# right, but GT cp stayed 3-4 times the new pictures (cp 1683-3255 against an 630-870 a 10 s, kp
+# 57-210), and nothing said which copies made it: only two-plane textures over a named surface
+# kept the exported block's rule, and cameracaptured reads its camera surfaces through plane
+# textures (R8Unorm and RG8Unorm over the planes of a '420f' surface, BGRA8Unorm over a one-plane
+# one: the camera plug-in's "memory: Metal textures over IOSurfaces" lines), each copied in at
+# every submission that used it. Buffer::surface_import names a buffer a surface's import, whose
+# host writes the consumer announces (Buffer::host_writes_done) for every texture over it it
+# makes; with DeviceOptions::surface_copies_kept each texture made over it afterwards in an image
+# of its own (a plane's, an extended-range form's) keeps the exported block's rule too: a copy in
+# at its first use, after an announced host write, after a submitted write of its bytes or
+# another texture's copy back over them, and none while the bytes stay. The copies in count by
+# form in Metrics::over_copies_in_ycbcr, over_copies_in_xr and over_copies_in_plain (the rest of
+# over_copies are copies back).
+# The completion thread waits on the progress, event and wake semaphores together with
+# VK_SEMAPHORE_WAIT_ANY_BIT. Turnip on Darwin emulates timeline semaphores (Mesa's
+# vk_sync_timeline over its own binary sync type), and a timeline has no wait on several, so
+# Mesa's __vk_sync_wait_many answers by polling each semaphore with a timeout of 0, with no sleep
+# ("nothing better we can do than spin"), until one is reached: each poll of a pending submission
+# is a kernel call (the tunnel's WAIT_FENCE) and each poll of the wake semaphore a timed-out
+# condition wait. zm66: cameracaptured at 172-345 % CPU and backboardd at 87-162 % a 10 s,
+# 120-208 thousand mach_msg2 traps a 30 s in each (oneios-top), and 3-4 ms of waitUntilCompleted
+# for command buffers of 0.35 ms on the GPU. Such waits count in Metrics::completion_waits_many.
+# With DeviceOptions::fence_waiter (off by default) a thread of its own, m2v-fence, waits for the
+# lowest progress value in flight it has not seen reached, one semaphore at a time (a kernel wait
+# on that submission's fence, which sleeps on the device's interrupt), and wakes the completion
+# thread at each (Metrics::fence_waits_reached); the completion thread then waits on its wake
+# semaphore alone while work is in flight and no event is watched (a condition wait). While an
+# event is watched it waits on all of them, as before: an event's signal may come in a batch
+# ahead of its progress value, and a later batch may wait for a host value its listener sets.
+# The fence thread gates nothing: each retirement is still confirmed by the completion thread's
+# own host wait, made under the completion lock the fence thread takes to wake it, so no wake is
+# lost between that wait and the sleep. Tests: lavapipe
+# every_device_copies_a_plane_texture_over_a_surface_import_in_only_after_its_bytes_change (named
+# and not), every_device_retires_through_the_fence_waiter (64 command buffers over two queues in
+# order, fence waits reached, no wait on several; a shared event's listener runs), rt unit tests.
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index f69eebc..5d0f41b 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -81,6 +81,10 @@ pub(crate) struct BufferInner {
+     /// Its textures over it in images of their own, as a Managed buffer with a device copy keeps
+     /// them (`crate::over::ManagedOvers`); a capture of its ranges holds them too.
+     overs: Arc<ManagedOvers>,
++    /// OneiOS (rt patch 0054): the consumer named it a surface's import, whose host writes it
++    /// announces ([`Buffer::surface_import`]): each texture over it keeps its copy in until an
++    /// event changes its bytes, as one over an exported block does (`crate::over::ExportedOvers`).
++    surface_import: std::sync::atomic::AtomicBool,
+ }
+ 
+ /// A Managed buffer's device copy: `len` bytes at `offset` in a Private block the consumer placed
+@@ -122,6 +126,11 @@ impl Drop for DeviceCopy {
+ }
+ 
+ impl BufferInner {
++    /// Whether the consumer named it a surface's import ([`Buffer::surface_import`], rt 0054).
++    pub(crate) fn surface_import(&self) -> bool {
++        self.surface_import.load(std::sync::atomic::Ordering::Relaxed)
++    }
++
+     /// Its bytes' placement in its heap, where it was placed in one (`crate::alias`).
+     pub(crate) fn placement(&self) -> Option<&Arc<Placement>> {
+         self.place.as_ref()
+@@ -512,6 +521,7 @@ impl BufferInner {
+             contents,
+             copy,
+             overs: Arc::default(),
++            surface_import: std::sync::atomic::AtomicBool::new(false),
+         })
+     }
+ }
+@@ -589,6 +599,21 @@ impl Buffer {
+             .exported_changed(self.inner.block.memory.id, (start, end));
+     }
+ 
++    /// No Metal counterpart (OneiOS, rt patch 0054): the buffer is a surface's import, and the
++    /// consumer announces each host write of its bytes ([`Buffer::host_writes_done`]) before it
++    /// commits a command buffer that reads them, for every texture over it it makes (a surface
++    /// plane's, an extended-range form's). Each such texture made from now on takes its copy in
++    /// only where an event changed its bytes, as a two-plane texture over a named surface does
++    /// (rt patch 0053): zm66, a plane texture over a camera surface copied in at every submission
++    /// that used it. Without
++    /// [`DeviceOptions::surface_copies_kept`](crate::DeviceOptions::surface_copies_kept) it does
++    /// nothing.
++    pub fn surface_import(&self) {
++        if self.device.core().surface_copies_kept {
++            (self.inner.surface_import).store(true, std::sync::atomic::Ordering::Relaxed);
++        }
++    }
++
+     /// No Metal counterpart: the block the buffer is in.
+     pub fn block(&self) -> BlockId {
+         self.inner.block.memory.id
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index e273386..2d3ec82 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -48,6 +48,9 @@ pub(crate) struct Done {
+     state: Mutex<DoneState>,
+     /// Wakes the completion thread while it waits on the host.
+     changed: Condvar,
++    /// Wakes the fence-waiter thread while it waits for a value to wait for (rt 0054,
++    /// [`DeviceOptions::fence_waiter`](crate::DeviceOptions::fence_waiter)).
++    fence_changed: Condvar,
+     /// Each batch signals its value when it completes.
+     pub(crate) progress: vk::Semaphore,
+     /// The host signals it to wake the completion thread from a GPU wait.
+@@ -75,6 +78,14 @@ struct DoneState {
+     woken: u64,
+     stop: bool,
+     lost: bool,
++    /// rt 0054: the fence-waiter thread runs, so the completion thread waits for the progress
++    /// semaphore through it ([`fence`]).
++    fenced: bool,
++    /// The fence-waiter thread waits on [`Done::fence_changed`] for work in flight it has not seen
++    /// reached.
++    fence_idle: bool,
++    /// The fence-waiter thread is to end: the completion thread ended.
++    fence_stop: bool,
+     /// For the device tests: the values the completion thread's last GPU wait waits for, in its
+     /// order: the progress semaphore's where it waits for it, each watched event's next pending
+     /// value, then the wake semaphore's ([`Done::stall`]).
+@@ -187,10 +198,14 @@ impl Done {
+                 woken: 0,
+                 stop: false,
+                 lost: false,
++                fenced: false,
++                fence_idle: false,
++                fence_stop: false,
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 waits_for: Vec::new(),
+             }),
+             changed: Condvar::new(),
++            fence_changed: Condvar::new(),
+             progress,
+             wake,
+             completed: AtomicU64::new(0),
+@@ -325,6 +340,11 @@ impl Done {
+     /// Wakes the completion thread where it waits. With `flight_only` (the change is only more
+     /// work in flight), a thread that already waits for the progress semaphore is left to wait.
+     fn wake(&self, state: &mut DoneState, device: &ash::Device, flight_only: bool) {
++        // rt 0054: more in flight, a loss or a stop is the fence-waiter thread's to see too.
++        if state.fence_idle {
++            state.fence_idle = false;
++            self.fence_changed.notify_one();
++        }
+         match state.waiting {
+             Waiting::Not => return,
+             Waiting::Gpu { progress: true } if flight_only => return,
+@@ -617,8 +637,87 @@ pub(crate) fn reached_by_wait(
+     }
+ }
+ 
+-/// The completion thread, until it is stopped.
++/// The completion thread, until it is stopped: with
++/// [`DeviceOptions::fence_waiter`](crate::DeviceOptions::fence_waiter) (rt 0054), beside the
++/// fence-waiter thread it starts, and ends once it ends; without one that starts, as before.
+ pub(crate) fn run(core: Arc<Core>) {
++    let fence = (core.fence_waiter)
++        .then(|| {
++            let waiter = Arc::clone(&core);
++            crate::device::start("m2v-fence", &core.counters, move || fence(waiter)).ok()
++        })
++        .flatten();
++    if fence.is_some() {
++        core.done.lock().fenced = true;
++    }
++    rounds(Arc::clone(&core));
++    if let Some(handle) = fence {
++        let mut state = core.done.lock();
++        state.fence_stop = true;
++        state.fence_idle = false;
++        drop(state);
++        core.done.fence_changed.notify_all();
++        let _ = handle.join();
++    }
++}
++
++/// rt 0054: the fence-waiter thread. It waits on the host for the lowest progress value in flight
++/// it has not seen reached, one value at a time (a wait on one semaphore, which a driver that
++/// emulates timelines answers with a kernel wait on that submission's fence, not a poll), and
++/// wakes the completion thread as each is reached; with nothing such in flight, a loss, or the
++/// completion thread ended, it waits on [`Done::fence_changed`]. It gates nothing itself: the
++/// completion thread's round confirms each value by its own host wait, as without it.
++fn fence(core: Arc<Core>) {
++    let done = &core.done;
++    let device = &core.device;
++    // The highest value its wait saw reached.
++    let mut seen = 0;
++    let mut state = done.lock();
++    while !state.fence_stop {
++        let target = (!state.lost)
++            .then(|| (state.flight.iter()).map(|retiree| retiree.value).find(|&v| v > seen))
++            .flatten();
++        let Some(value) = target else {
++            state.fence_idle = true;
++            state = done
++                .fence_changed
++                .wait(state)
++                .unwrap_or_else(PoisonError::into_inner);
++            continue;
++        };
++        drop(state);
++        let semaphores = [done.progress];
++        let values = [value];
++        let wait = vk::SemaphoreWaitInfo::default()
++            .semaphores(&semaphores)
++            .values(&values);
++        // SAFETY: the progress semaphore is the device's, live while the core is.
++        let result = unsafe { device.wait_semaphores(&wait, nanos(LOSS_POLL)) };
++        state = done.lock();
++        match result {
++            Ok(()) => {
++                seen = value;
++                core.counters.count(Metric::FenceWaitsReached);
++                done.wake(&mut state, device, false);
++            }
++            Err(vk::Result::TIMEOUT) => {}
++            // A loss: the completion thread's own wait reports it, and it marks the state lost.
++            Err(_) => {
++                done.wake(&mut state, device, false);
++                if !state.lost && !state.fence_stop {
++                    state.fence_idle = true;
++                    state = done
++                        .fence_changed
++                        .wait(state)
++                        .unwrap_or_else(PoisonError::into_inner);
++                }
++            }
++        }
++    }
++}
++
++/// The completion thread's rounds, until it is stopped.
++fn rounds(core: Arc<Core>) {
+     let done = &core.done;
+     let device = &core.device;
+     // The GPU clock on the host's: read as the device starts, and again at a completion once the
+@@ -892,7 +991,13 @@ pub(crate) fn run(core: Arc<Core>) {
+         let mut semaphores = Vec::new();
+         let mut values = Vec::new();
+         let target = (state.flight.front()).map(|retiree| retiree.value.max(behind.unwrap_or(0)));
+-        if let Some(value) = target {
++        // rt 0054: while work is in flight and no event is watched, the fence-waiter thread waits
++        // for the progress semaphore and wakes this one at each value reached, and this one waits
++        // on the wake semaphore alone, a host wait. A watched event's signal may come in a batch
++        // ahead of its progress value, and a later batch may wait for a host value its listener
++        // sets: while one is watched, the wait is on all of them, as before.
++        let fenced = state.fenced && target.is_some() && state.watched.is_empty();
++        if let Some(value) = target.filter(|_| !fenced) {
+             semaphores.push(done.progress);
+             values.push(value);
+         }
+@@ -904,6 +1009,9 @@ pub(crate) fn run(core: Arc<Core>) {
+         }
+         semaphores.push(done.wake);
+         values.push(state.woken + 1);
++        if semaphores.len() > 1 {
++            core.counters.count(Metric::CompletionWaitsMany);
++        }
+         state.waiting = Waiting::Gpu {
+             progress: target.is_some(),
+         };
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index b8ba66b..ed20572 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -367,10 +367,20 @@ pub(crate) enum Metric {
+     ConvertedImagesFreed,
+     /// [`Metrics::over_copies_kept`] (rt patch 0053).
+     OverCopiesKept,
++    /// [`Metrics::over_copies_in_ycbcr`] (rt patch 0054).
++    OverCopiesInYcbcr,
++    /// [`Metrics::over_copies_in_xr`] (rt patch 0054).
++    OverCopiesInXr,
++    /// [`Metrics::over_copies_in_plain`] (rt patch 0054).
++    OverCopiesInPlain,
++    /// [`Metrics::completion_waits_many`] (rt patch 0054).
++    CompletionWaitsMany,
++    /// [`Metrics::fence_waits_reached`] (rt patch 0054).
++    FenceWaitsReached,
+ }
+ 
+ /// The number of [`Metric`]s.
+-const METRICS: usize = Metric::OverCopiesKept as usize + 1;
++const METRICS: usize = Metric::FenceWaitsReached as usize + 1;
+ 
+ /// Every [`Metric`], in its order: each at its own index.
+ const METRIC_ORDER: [Metric; METRICS] = [
+@@ -452,6 +462,11 @@ const METRIC_ORDER: [Metric; METRICS] = [
+     Metric::RenderPassBarrierSplits,
+     Metric::ConvertedImagesFreed,
+     Metric::OverCopiesKept,
++    Metric::OverCopiesInYcbcr,
++    Metric::OverCopiesInXr,
++    Metric::OverCopiesInPlain,
++    Metric::CompletionWaitsMany,
++    Metric::FenceWaitsReached,
+ ];
+ 
+ // Each metric of the order is at its own index.
+@@ -947,6 +962,11 @@ struct Atomics {
+     render_pass_barrier_splits: AtomicU64,
+     converted_images_freed: AtomicU64,
+     over_copies_kept: AtomicU64,
++    over_copies_in_ycbcr: AtomicU64,
++    over_copies_in_xr: AtomicU64,
++    over_copies_in_plain: AtomicU64,
++    completion_waits_many: AtomicU64,
++    fence_waits_reached: AtomicU64,
+     /// Each [`Part`]'s calls, at its index: their count, bytes, total and longest nanoseconds,
+     /// and those over each of [`OVER_NANOS`].
+     parts: [[AtomicU64; 7]; PARTS],
+@@ -1164,6 +1184,11 @@ impl Counters {
+             Metric::RenderPassBarrierSplits => &a.render_pass_barrier_splits,
+             Metric::ConvertedImagesFreed => &a.converted_images_freed,
+             Metric::OverCopiesKept => &a.over_copies_kept,
++            Metric::OverCopiesInYcbcr => &a.over_copies_in_ycbcr,
++            Metric::OverCopiesInXr => &a.over_copies_in_xr,
++            Metric::OverCopiesInPlain => &a.over_copies_in_plain,
++            Metric::CompletionWaitsMany => &a.completion_waits_many,
++            Metric::FenceWaitsReached => &a.fence_waits_reached,
+         }
+     }
+ 
+@@ -2285,6 +2310,11 @@ impl Counters {
+             render_pass_barrier_splits: a.render_pass_barrier_splits.load(Relaxed),
+             converted_images_freed: a.converted_images_freed.load(Relaxed),
+             over_copies_kept: a.over_copies_kept.load(Relaxed),
++            over_copies_in_ycbcr: a.over_copies_in_ycbcr.load(Relaxed),
++            over_copies_in_xr: a.over_copies_in_xr.load(Relaxed),
++            over_copies_in_plain: a.over_copies_in_plain.load(Relaxed),
++            completion_waits_many: a.completion_waits_many.load(Relaxed),
++            fence_waits_reached: a.fence_waits_reached.load(Relaxed),
+             takes: part(Part::Take),
+             take_lock_waits: part(Part::TakeLock),
+             take_makes: part(Part::TakeMake),
+@@ -3513,6 +3543,27 @@ pub struct Metrics {
+     /// ([`DeviceOptions::surface_copies_kept`](crate::DeviceOptions::surface_copies_kept)): against
+     /// [`over_copies`](Self::over_copies), the decodes saved.
+     pub over_copies_kept: u64,
++    /// OneiOS (rt patch 0054): of [`over_copies`](Self::over_copies), the copies into a
++    /// two-plane YCbCr texture's image (a decode of its planes), into an extended-range form's
++    /// (a conversion of its encoding), and into any other texture's image over a buffer: the rest
++    /// are copies back. zm66: `over_copies` was 3-4 times the camera's new pictures, and nothing
++    /// said which copies made it.
++    pub over_copies_in_ycbcr: u64,
++    /// See [`over_copies_in_ycbcr`](Self::over_copies_in_ycbcr).
++    pub over_copies_in_xr: u64,
++    /// See [`over_copies_in_ycbcr`](Self::over_copies_in_ycbcr).
++    pub over_copies_in_plain: u64,
++    /// OneiOS (rt patch 0054): the completion thread's waits on several semaphores at once (the
++    /// progress semaphore, the watched events', the wake semaphore). A driver whose timeline
++    /// semaphores are emulated with no wait on several (Mesa's `vk_sync_timeline`, Turnip on
++    /// Darwin) answers each by polling every one, with no sleep, until one is reached
++    /// ([`DeviceOptions::fence_waiter`](crate::DeviceOptions::fence_waiter) waits for the progress
++    /// semaphore on a thread of its own instead).
++    pub completion_waits_many: u64,
++    /// OneiOS (rt patch 0054): the progress values the fence-waiter thread saw reached
++    /// ([`DeviceOptions::fence_waiter`](crate::DeviceOptions::fence_waiter)), each a wake of the
++    /// completion thread.
++    pub fence_waits_reached: u64,
+     /// Takes from the pool on the consumer's threads, each whole: a block of
+     /// [`Device::take_block`](crate::Device::take_block) and a texture block, carved from a free
+     /// range or from an allocation the take made ([`take_makes`](Self::take_makes)); their bytes
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 5c0aa0f..79e230d 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -419,6 +419,8 @@ pub(crate) struct Core {
+     pub(crate) shared_heap_textures_refused: bool,
+     /// [`DeviceOptions::surface_copies_kept`] (rt patch 0053).
+     pub(crate) surface_copies_kept: bool,
++    /// [`DeviceOptions::fence_waiter`] (rt patch 0054).
++    pub(crate) fence_waiter: bool,
+     /// The compiled kernels by content, which every compute pipeline state of a content shares.
+     pub(crate) kernels: KernelMap,
+     /// The runtime's own kernels made so far (`crate::own`).
+@@ -559,6 +561,17 @@ pub struct DeviceOptions {
+     /// rules, `crate::over`). OneiOS: cameracaptured's preview decoded each camera picture about
+     /// ten times (zm59: 2749 copies in 10 s for 9-30 pictures a second).
+     pub surface_copies_kept: bool,
++    /// OneiOS (rt patch 0054): a thread of its own waits for the progress semaphore, one value
++    /// at a time, and wakes the completion thread as each is reached; the completion thread then
++    /// waits on its wake semaphore alone while work is in flight, never on several semaphores at
++    /// once. A driver whose timeline semaphores are emulated with no wait on several (Mesa's
++    /// `vk_sync_timeline`: Turnip on Darwin) answers such a wait by polling each semaphore with no
++    /// sleep until one is reached, a kernel call for each pending submission each time: zm66,
++    /// cameracaptured at 170-280 % CPU and 12-18 thousand Mach calls a second while its GPU work
++    /// was in flight, and 3-4 ms from a commit to its waiter's wake. False, the default: the
++    /// completion thread waits on the progress, event and wake semaphores together, as before
++    /// the patch ([`Metrics::completion_waits_many`](crate::Metrics::completion_waits_many)).
++    pub fence_waiter: bool,
+     /// OneiOS (rt patch 0051): a texture placed in a Shared heap is refused (`Gap::HeapTexture`),
+     /// as before the patch. False, the default: it lies in the heap's Shared block where the
+     /// image takes that memory type (`Device::new_heap_texture`). The off switch of the patch.
+@@ -1049,6 +1062,7 @@ impl Device {
+             ycbcr_narrow: options.ycbcr_narrow,
+             shared_heap_textures_refused: options.shared_heap_textures_refused,
+             surface_copies_kept: options.surface_copies_kept,
++            fence_waiter: options.fence_waiter,
+             kernels: KernelMap::new(),
+             own: crate::own::OwnKernels::default(),
+             ycbcr: crate::ycbcr::YcbcrPipeline::default(),
+@@ -2015,7 +2029,7 @@ fn quality_of_service(name: &str) {
+     unsafe extern "C" {
+         fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+     }
+-    let class = if matches!(name, "m2v-submit" | "m2v-complete") { 0x21 } else { 0x19 };
++    let class = if matches!(name, "m2v-submit" | "m2v-complete" | "m2v-fence") { 0x21 } else { 0x19 };
+     // SAFETY: a call on this thread with a valid class; a refusal leaves the class as it was.
+     let _ = unsafe { pthread_set_qos_class_self_np(class, 0) };
+ }
+diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
+index b72eeef..8fce5df 100644
+--- a/crates/metal2vulkan-runtime/src/over.rs
++++ b/crates/metal2vulkan-runtime/src/over.rs
+@@ -627,6 +627,9 @@ pub(crate) unsafe fn record_side(
+                     ),
+                 }
+                 counters.over_copied(copy.bytes, copy.imported, copy.class, copy.kind);
++                if into {
++                    counters.count(Metric::OverCopiesInPlain);
++                }
+             }
+             device.cmd_pipeline_barrier2(
+                 command,
+@@ -667,6 +670,12 @@ pub(crate) unsafe fn record_side(
+         dispatched |= core.xr.dispatch(core, command, &xr_copies, !into);
+         for copy in ycbcr.iter().chain(&xr) {
+             counters.over_copied(copy.bytes, copy.imported, copy.class, copy.kind);
++            if into {
++                counters.count(match copy.ycbcr.is_some() {
++                    true => Metric::OverCopiesInYcbcr,
++                    false => Metric::OverCopiesInXr,
++                });
++            }
+         }
+         if dispatched {
+             device.cmd_pipeline_barrier2(
+diff --git a/crates/metal2vulkan-runtime/src/tests/completion_orders.rs b/crates/metal2vulkan-runtime/src/tests/completion_orders.rs
+index b9c386e..90bf13f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/completion_orders.rs
++++ b/crates/metal2vulkan-runtime/src/tests/completion_orders.rs
+@@ -607,3 +607,95 @@ fn a_commit_returns_while_other_queues_are_waited_for() {
+         drop((runner, device));
+     });
+ }
++
++/// rt 0054 (`DeviceOptions::fence_waiter`): with the fence-waiter thread, the completion thread
++/// waits for work in flight on its wake semaphore alone: 64 command buffers over two queues, each
++/// filling a buffer, all complete with their handlers run in each queue's order, the waiter's
++/// waits saw values reached (`Metrics::fence_waits_reached`), and the completion thread made no
++/// wait on several semaphores (`Metrics::completion_waits_many`), no event being watched. A
++/// shared event's GPU signal still runs its listener, the wait then on the event and the wake
++/// semaphores together, as before.
++#[test]
++fn every_device_retires_through_the_fence_waiter() {
++    let options = || crate::DeviceOptions {
++        fence_waiter: true,
++        ..crate::DeviceOptions::default()
++    };
++    crate::tests::command::on_device::each_device_with("fence waiter", options, |name, _, device| {
++        const COMMANDS: u64 = 64;
++        let block = (device.take_block(MemoryClass::Shared, 1 << 16))
++            .unwrap_or_else(|e| panic!("{name}: {e}"));
++        let buffer = (device.new_buffer(block.id, 0, 1 << 16, None))
++            .unwrap_or_else(|e| panic!("{name}: {e}"));
++        let queues = [
++            device.new_command_queue(64).expect("a queue"),
++            device.new_command_queue(64).expect("a queue"),
++        ];
++        let before = device.counters().metrics();
++        let order: Arc<Mutex<[Vec<u64>; 2]>> = Arc::default();
++        let mut last = Vec::new();
++        for n in 0..COMMANDS {
++            let at = (n % 2) as usize;
++            let command_buffer = queues[at].command_buffer().expect("a command buffer");
++            let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
++            let start = (n % 2) * (1 << 15);
++            (encoder.fill_buffer(&buffer, start..start + 4096, n as u8)).expect("a fill");
++            encoder.end_encoding();
++            let order = Arc::clone(&order);
++            (command_buffer.add_completed_handler(move |own| {
++                assert_eq!(own.status(), CommandBufferStatus::Completed);
++                lock_order(&order)[at].push(n);
++            }))
++            .expect("a handler");
++            command_buffer.commit().expect("a commit");
++            last.push(command_buffer);
++        }
++        for command_buffer in &last {
++            command_buffer.wait_until_completed().expect("a wait");
++            assert_eq!(command_buffer.error(), None, "{name}");
++        }
++        let deadline = Instant::now() + PATIENCE;
++        while lock_order(&order).iter().map(Vec::len).sum::<usize>() < COMMANDS as usize {
++            assert!(Instant::now() < deadline, "{name}: the handlers ran");
++            std::thread::yield_now();
++        }
++        let ran = lock_order(&order).clone();
++        for (at, ran) in ran.iter().enumerate() {
++            let expected: Vec<u64> = (0..COMMANDS).filter(|n| (n % 2) as usize == at).collect();
++            assert_eq!(*ran, expected, "{name}: queue {at}'s handlers, in its order");
++        }
++        let after = device.counters().metrics();
++        println!(
++            "{name}: fence waits reached {}, completion waits on several semaphores {}",
++            after.fence_waits_reached - before.fence_waits_reached,
++            after.completion_waits_many - before.completion_waits_many
++        );
++        assert!(
++            after.fence_waits_reached > before.fence_waits_reached,
++            "{name}: the fence waiter saw values reached"
++        );
++        assert_eq!(
++            after.completion_waits_many - before.completion_waits_many,
++            0,
++            "{name}: no wait on several semaphores while no event is watched"
++        );
++        let event = device.new_shared_event().expect("a shared event");
++        let (send, receive) = std::sync::mpsc::channel();
++        (event.notify_listener(5, move |value| {
++            let _ = send.send(value);
++        }))
++        .expect("a listener");
++        let command_buffer = queues[0].command_buffer().expect("a command buffer");
++        (command_buffer.encode_signal_event(event.as_event(), 5)).expect("a signal");
++        command_buffer.commit().expect("a commit");
++        finished(name, &command_buffer);
++        let value = receive.recv_timeout(PATIENCE).expect("the listener ran");
++        assert!(value >= 5, "{name}: the listener saw {value}");
++        drop((last, queues, buffer, event));
++        (device.release_block(block)).unwrap_or_else(|e| panic!("{name}: {e}"));
++    });
++}
++
++fn lock_order(order: &Mutex<[Vec<u64>; 2]>) -> std::sync::MutexGuard<'_, [Vec<u64>; 2]> {
++    order.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/copy_over.rs b/crates/metal2vulkan-runtime/src/tests/copy_over.rs
+index 9f329f4..63cf7d0 100644
+--- a/crates/metal2vulkan-runtime/src/tests/copy_over.rs
++++ b/crates/metal2vulkan-runtime/src/tests/copy_over.rs
+@@ -1534,4 +1534,103 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
+             },
+         );
+     }
++
++    /// rt 0054 (`Buffer::surface_import`, with `DeviceOptions::surface_copies_kept`): a plain
++    /// texture in an image of its own over a buffer the consumer named a surface's import (a plane
++    /// of a camera surface) takes its copy in only where its bytes changed, as a two-plane one
++    /// does: its first use, a use after `Buffer::host_writes_done`, a use after a submitted
++    /// write of its bytes; every other use keeps the image, and shows the bytes of the last
++    /// change. Each copy counts in `Metrics::over_copies_in_plain`. Over a buffer not so named,
++    /// each submission copies, as before (zm66: a plane texture over a camera surface copied in
++    /// at every submission that used it).
++    #[test]
++    fn every_device_copies_a_plane_texture_over_a_surface_import_in_only_after_its_bytes_change() {
++        for named in [true, false] {
++            let options = || crate::DeviceOptions {
++                surface_copies_kept: true,
++                ..crate::DeviceOptions::default()
++            };
++            crate::tests::command::on_device::each_device_with(
++                "a plane over a surface import",
++                options,
++                |name, _, device| {
++                    let pitch = pitch(&device);
++                    let block = (device.take_block(MemoryClass::Shared, LEN))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    let buffer = (device.new_buffer(block.id, 0, LEN, Some(0)))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    if named {
++                        buffer.surface_import();
++                    }
++                    let mut now: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
++                    write(&buffer, &now);
++                    let out_block = (device.take_block(MemoryClass::Shared, LEN))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    let out = (device.new_buffer(out_block.id, 0, LEN, Some(0)))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    (device.grant_indices(IndexClass::Texture, 4096, 1)).expect("a grant");
++                    let texture = (buffer.new_texture(&descriptor(), Some(4096), 0, pitch))
++                        .unwrap_or_else(|e| panic!("{name}: {e}"));
++                    assert!(
++                        texture.copied_over().is_some(),
++                        "{name}: an image of its own"
++                    );
++                    let queue = device.new_command_queue(4).expect("a queue");
++                    let step = |what: &str, copied: bool, bytes: &[u8]| {
++                        let before = device.counters().metrics();
++                        run(name, &queue, |cb| {
++                            let mut encoder = cb.blit_command_encoder().expect("an encoder");
++                            let layout = BufferLayout {
++                                offset: 0,
++                                bytes_per_row: ROW,
++                                bytes_per_image: 0,
++                            };
++                            (encoder.copy_from_texture_to_buffer(
++                                &texture,
++                                TexturePlace::default(),
++                                [WIDTH, HEIGHT, 1],
++                                &out,
++                                layout,
++                            ))
++                            .unwrap_or_else(|e| panic!("{name}: a read of the texture: {e}"));
++                            encoder.end_encoding();
++                        });
++                        let after = device.counters().metrics();
++                        let copied = copied || !named;
++                        assert_eq!(
++                            (
++                                after.over_copies_in_plain - before.over_copies_in_plain,
++                                after.over_copies_kept - before.over_copies_kept
++                            ),
++                            (u64::from(copied), u64::from(!copied)),
++                            "{name}: named {named}: {what}: copies in, and copies kept"
++                        );
++                        assert_eq!(
++                            held(&out)[..TEXELS],
++                            rows(bytes, 0, pitch)[..],
++                            "{name}: named {named}: {what}: the texels"
++                        );
++                    };
++                    step("the first use", true, &now.clone());
++                    step("a use with the bytes unchanged", false, &now.clone());
++                    now[..64].fill(9);
++                    write(&buffer, &now);
++                    buffer.host_writes_done();
++                    step("a use after a host write announced", true, &now.clone());
++                    step("a use after that", false, &now.clone());
++                    run(name, &queue, |cb| {
++                        let mut encoder = cb.blit_command_encoder().expect("an encoder");
++                        (encoder.fill_buffer(&buffer, 0..64, 3)).expect("a fill");
++                        encoder.end_encoding();
++                    });
++                    now[..64].fill(3);
++                    step("a use after a submitted write of its bytes", true, &now.clone());
++                    step("a use after that, again", false, &now.clone());
++                    drop(texture);
++                    (device.release_block(out_block)).unwrap_or_else(|e| panic!("{name}: {e}"));
++                    (device.release_block(block)).unwrap_or_else(|e| panic!("{name}: {e}"));
++                },
++            );
++        }
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index a696650..f0f9b2a 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1977,9 +1977,15 @@ impl Device {
+         // Over an exported block, the submissions keep what changes its bytes
+         // (`crate::over::ExportedOvers`).
+         if let Some((buffer, copy)) = texture.copied_over().filter(|(_, copy)| copy.exported) {
+-            if let Some(addressed) = &buffer.held().0.addressed {
+-                core.work
+-                    .exported_over(&texture.inner, &copy, Arc::clone(addressed));
++            // rt 0054: over a surface's import the consumer named (`Buffer::surface_import`) too: its
++            // block's flag where it has one (an import's, rt 0053), else a write through an address
++            // reaches it whenever one is made.
++            let addressed = (buffer.held().0.addressed.clone()).or_else(|| {
++                (buffer.surface_import())
++                    .then(|| Arc::new(std::sync::atomic::AtomicBool::new(true)))
++            });
++            if let Some(addressed) = addressed {
++                core.work.exported_over(&texture.inner, &copy, addressed);
+             }
+         }
+         Ok(texture)
+@@ -6310,7 +6316,10 @@ pub(crate) trait TextureObject {
+                 shared: named.buffer.is_shared(),
+                 class: device_copy.is_none().then_some(block.memory.class),
+                 imported: device_copy.is_none() && block.memory.imported(),
+-                exported: device_copy.is_none() && block.memory.exported(),
++                // rt 0054: over a surface's import whose host writes the consumer announces, as over
++                // an exported block (`Buffer::surface_import`).
++                exported: device_copy.is_none()
++                    && (block.memory.exported() || named.buffer.surface_import()),
+                 kind: OverCopyKind {
+                     cause,
+                     pixel_format: d.pixel_format,
+@@ -6354,7 +6363,10 @@ pub(crate) trait TextureObject {
+             shared: named.buffer.is_shared(),
+             class: device_copy.is_none().then_some(block.memory.class),
+             imported: device_copy.is_none() && block.memory.imported(),
+-            exported: device_copy.is_none() && block.memory.exported(),
++            // rt 0054: over a surface's import whose host writes the consumer announces, as over
++            // an exported block (`Buffer::surface_import`).
++            exported: device_copy.is_none()
++                && (block.memory.exported() || named.buffer.surface_import()),
+             kind: OverCopyKind {
+                 cause,
+                 pixel_format: d.pixel_format,

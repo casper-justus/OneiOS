@@ -73,6 +73,7 @@ typedef struct {
   int16_t bind_id[5];
   const qmux_rule *policy; size_t npolicy;      // consulted before the default table
   bool no_default_policy;
+  bool block_euicc_management;                  // native guest cannot use ISD-R logical channels or raw APDUs
   const uint8_t *fake_services; size_t nfake_services;   // service types that "exist" and answer every request with not supported
   unsigned max_clients_per_service;             // 0: 254 (client ids 1..254)
   const char *name;                             // label in the log ("qmux1"); NULL: "qmux"
@@ -82,6 +83,9 @@ typedef struct {
   // may come more than once). From the reader thread with the proxy's lock held: must not block or call back in. NULL: none.
   void (*calls)(void *ctx, const qmux_calls *calls);
   void *calls_ctx;
+  // Initial QRTR NAS availability and changes, using the to_guest context.
+  // This is transport discovery only. It says nothing about carrier registration.
+  void (*nas_available)(void *ctx, bool available);
 } qmux_proxy_config;
 
 void qmux_proxy_config_default(qmux_proxy_config *cfg);     // bind NONE, everything else zero

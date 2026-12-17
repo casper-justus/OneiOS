@@ -8,10 +8,18 @@
 
 enum { OPEN_CHANNEL = 0x42, CLOSE_CHANNEL = 0x3f, SEND_APDU = 0x3b, WAIT_MS = 1500 };
 
+// ISO/IEC 7816-4 §5.1.1 / GlobalPlatform CLA byte for logical channels 1..=19:
+// channels 1..=3 use 0x80 | ch; extended channels 4..=19 use 0xC0 | (ch - 4).
+static uint8_t iso7816_gp_cla(uint8_t channel)
+{
+    return channel <= 3 ? (uint8_t)(0x80u | channel) : (uint8_t)(0xc0u | (channel - 4u));
+}
+
 static int profiles_read(qmi_client *client, uint8_t slot, uint8_t channel, uint8_t *out, size_t cap)
 {
     // One final STORE DATA block: the only permitted request is GetProfilesInfo.
-    uint8_t cmd[] = { 0, 0, 0x80 | channel, 0xe2, 0x91, 0, 3, 0xbf, 0x2d, 0 };
+    uint8_t cla = iso7816_gp_cla(channel);
+    uint8_t cmd[] = { 0, 0, cla, 0xe2, 0x91, 0, 3, 0xbf, 0x2d, 0 };
     cmd[0] = sizeof(cmd) - 2;
     size_t cmd_len = sizeof(cmd), used = 0;
     for (unsigned part = 0; part < 16; part++) {
@@ -71,7 +79,7 @@ int oneios_euicc_profiles(uint8_t slot, uint8_t *out, size_t cap)
             rc = -EPROTO;
         } else {
             uint8_t channel = *id;
-            rc = channel <= 3 ? profiles_read(client, slot, channel, out, cap) : -ENOTSUP;
+            rc = channel <= 19 ? profiles_read(client, slot, channel, out, cap) : -ENOTSUP;
             // Close only the channel that we opened, including on timeout and decode failure.
             qmi_msg_begin(&req, QMI_REQUEST, 0, CLOSE_CHANNEL);
             qmi_tlv_u8(&req, 0x01, slot);

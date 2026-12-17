@@ -1,0 +1,79 @@
+# Host profile for OneiOS on the Galaxy Z Fold5 (SM-F946, q5q, Qualcomm SM8550 / Snapdragon 8 Gen 2 for Galaxy).
+#
+# Status: EXPERIMENTAL — NOT BOOTED ON HARDWARE YET.
+# Not Apple's IPSW profile. A record for the port docs; no code reads it. What xnuhost does differently
+# on this phone comes from its row in runtime/bridges/hw/host_device.rs (galaxy-fold5, the source of truth).
+#
+# Experimental book-style foldable IPSW target: profiles/ios-27.2.1-iPhone19,4.toml (iPhone Duo, 24B91034, V68AP).
+# Clamshell foldables (Galaxy Z Flip5 / Flip6 / Flip7) stay on the standard portrait iPhone18,2 IPSW.
+# See docs/foldables.md. Testers on Galaxy Z Fold5 hardware: please report probe logs and boot results via
+# GitHub issues or the iOSOnAnd tracker (https://hackios.appaiproxy.com).
+#
+# Marks as in docs/s25.md and docs/flip6.md: [F] read on a phone, [I] inferred from SM8550 / published specs, [U] unknown.
+
+[host]
+name = "galaxy-fold5"
+label = "Galaxy Z Fold5 (SM-F946, SM8550)"
+status = "experimental-not-booted"
+models = ["SM-F946"]                  # [I] SM-F946B / U / U1 / W / N / 0
+devices = ["q5q"]                     # [I] ro.product.device
+socs = ["SM8550"]                     # [I] ro.soc.model (Snapdragon 8 Gen 2 for Galaxy)
+platforms = ["kalama"]                # [I] ro.board.platform
+takeover = false                      # experimental first port: hosted sessions only
+form = "fold"
+ipsw_profile = "profiles/ios-27.2.1-iPhone19,4.toml"  # experimental iPhone Duo (24B91034, V68AP)
+ipsw_build = "24B91034"
+ipsw_device = "iPhone19,4"
+ipsw_board = "v68ap"
+android_os = "[U] not yet probed on a Fold5"
+kernel = "[I] 5.15 GKI (same SM8550 family as Galaxy S23; exact build [U])"
+root = "[U] KernelSU / Magisk (not yet probed)"
+
+[cpu]
+# [I] SM8550 (Snapdragon 8 Gen 2 for Galaxy): 1x Cortex-X3 + 2x Cortex-A715 + 2x Cortex-A710 + 3x Cortex-A510.
+# All Arm implementer 0x41 (standard big.LITTLE); ARMv9 with hardware PAC/LSE/RCpc so non-pac-emu stays off.
+topology = "x3-1 + a715-2 + a710-2 + a510-3"
+nvcpu_default = 8
+isa = "armv9.0"
+pac = true
+
+[memory]
+mem_total_gb = 12                     # [I] 12 GB LPDDR5X across all Fold5 SKUs
+usable_gb = 11.0                      # [U] exact MemTotal until probed on hardware
+
+[gpu]
+chip_name = "Adreno 740"              # [I] SM8550 Adreno 740 (Turnip / KGSL drm2kgsl path, same family as S23)
+kgsl_device = "/dev/kgsl-3d0"         # [I]
+dri_device = "/dev/dri/card0+renderD128"  # [I]
+backend = "auto"
+udmabuf = "[I] 5.15 GKI expected to provide /dev/udmabuf (drm2kgsl); SVM fallback if absent [U]"
+
+[panel]
+# [I] Inner unfolded Dynamic AMOLED 2X: 1812x2176 up to 120 Hz (primary target for iPhone Duo V68AP).
+# Cover Dynamic AMOLED 2X: 904x2316 up to 120 Hz (cover/inner runtime switch and dual-display IOMFB are [U]).
+native_resolution = "1812x2176"
+refresh_hz = 120
+fallback = "1812x2176@120"
+modes_hz = "[U] 120 Hz LTPO expected; exact DRM connector modes unverified"
+cover_resolution = "904x2316"
+backlight = "[U] panel0-backlight / panel1-backlight max_brightness not yet measured on Fold5"
+
+[input]
+# [U] Exact /proc/bus/input/devices event names not yet probed on a Fold5.
+touch = "[U] inner panel touchscreen (sec_touchscreen expected; must distinguish inner vs cover)"
+touch_cover = "[U] cover panel touchscreen (sec_touchscreen2 expected)"
+lid = "[U] hall / hinge angle sensor (fold state not yet wired into iOS runtime)"
+volume = "[U] gpio-keys / pmic (never grab)"
+power = "[U] pmic_pwrkey (never grab)"
+pen = "[U] S Pen Fold Edition digitizer on inner panel only (pen stays off by default until measured)"
+
+[peripherals]
+wifi_bt = "[U] Qualcomm SM8550 (not yet tested with OneiOS)"
+audio = "[U] not yet tested"
+charger = "[U] PM8550 (not yet tested)"
+vibrator = "[U] hw-backend-haptics=treble + hw-backend-fallback=1 set in host_device.rs"
+camera = "[U] not yet tested"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1
