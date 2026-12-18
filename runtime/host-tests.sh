@@ -22,6 +22,9 @@
 #             an x86_64 PC, as it is on an arm64 host (the container on a Mac: check only, with the Mac's binaries)
 #   port      scripts/port/test-verify-host.sh: the read-only phone preflight against stand-in phones (S24 Ultra, S25
 #             Ultra, S25, S26 Ultra, A56, and refusals)
+#   udmabuf   runtime/scripts/test-udmabuf-limits.sh: the A17 Mali renderer's exact udmabuf ownership manifest and the
+#           return's strict SIGKILL fallback against fake sysfs. The focused fixture runs under /bin/sh, then under
+#           every Bash, dash, mksh, and BusyBox ash found on the test host.
 #   thermal-cap runtime/scripts/test-cpu-cap.sh: the real Android-takeover CPU-cap loop against fake sysfs, including
 #             case-level-3 cool-down and the battery-level-3 return request
 #   metal-amd only with METAL_AMD=1: the Galaxy A56's guest GPU stack. On Linux, userland/metal-amd/host-test.sh (the
@@ -117,6 +120,20 @@ suite() {
   part port sh scripts/port/test-verify-host.sh
   part net-script sh runtime/bridges/net/test-oneios-net.sh
   part thermal-cap sh runtime/scripts/test-cpu-cap.sh
+  part udmabuf sh runtime/scripts/test-udmabuf-limits.sh
+  # The production interpreter is Android mksh, while a PC's /bin/sh is often
+  # Bash. Run the same focused fixture under every compatible shell this host
+  # has, rather than trusting one shell's parse and read behaviour alone.
+  for udmabuf_shell in /bin/bash /bin/dash /usr/bin/dash /bin/mksh /usr/bin/mksh; do
+    [ -x "$udmabuf_shell" ] || continue
+    part "udmabuf-$(basename "$udmabuf_shell")" env "ONEIOS_TEST_SH=$udmabuf_shell" sh runtime/scripts/test-udmabuf-limits.sh
+  done
+  if command -v busybox >/dev/null 2>&1 && busybox ash -c true >/dev/null 2>&1; then
+    udmabuf_busybox_dir=$(mktemp -d "${TMPDIR:-/tmp}/oneios-udmabuf-busybox.XXXXXX")
+    ln -s "$(command -v busybox)" "$udmabuf_busybox_dir/ash"
+    part udmabuf-busybox-ash env "ONEIOS_TEST_SH=$udmabuf_busybox_dir/ash" sh runtime/scripts/test-udmabuf-limits.sh
+    rm -rf "$udmabuf_busybox_dir"
+  fi
   part display-link-policy "${CXX:-c++}" -std=c++17 -Werror -Wall -Wextra -fsyntax-only userland/metal/tests/display_links_policy.cpp
   # METAL_AMD=1: the A56's guest Mesa and its Metal layer (Mesa builds of several minutes each and about 1.7 GB in
   # out/metal-amd, so not by default; they need external/mesa-droidvm). The guest Mesa test is Linux only.

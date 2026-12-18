@@ -19,6 +19,7 @@
 #   oneios_switch.sh --bootui   (internal) the boot screen's stage line, from xnuhost's log
 #   oneios_switch.sh --usb-watch (internal) keeps adb on the USB gadget through the session
 #   oneios_switch.sh --cpu-cap  (internal) the Android takeover's CPU cap (session-mode=takeover only)
+#   oneios_switch.sh --udmabuf-save (tests only) an A17 udmabuf ownership manifest against a fake phone
 #   oneios_switch.sh --takeover-stops (tests only) the Android takeover's stops against a fake phone
 #
 # The session mode (docs/oneios.md, "Android takeover"; OneiOS's oneos/interface.md 4a): session-mode=hosted, the
@@ -79,6 +80,11 @@ SESSION="$STAGE/session"
 CTL="$STAGE/control"
 SELF="$STAGE/oneios_switch.sh"
 ABI=1
+# The A17 Mali renderer's exact v1 protocol. The test-only manifest writer and
+# the production return must agree with gpu3d_mali.rs and each other.
+UDMABUF_MAGIC=oneios-udmabuf-v1
+UDMABUF_LIST_TARGET=1048576
+UDMABUF_SIZE_TARGET=256
 APP="${ONEIOS_APP:-0}"
 [ "$APP" = 1 ] || APP=0
 MODE="${1:-session}"
@@ -629,6 +635,99 @@ clocks_save() {
     [ ! -e "$k/thermal_pwrlevel" ] || pl="; KGSL thermal_pwrlevel $(cat "$k/thermal_pwrlevel" 2>/dev/null)"
     echo "Clocks of One UI: $(awk '{ printf "%s %s, ", $1, $2 }' "$out" | sed 's/, $//')$pl"
 }
+# Canonical decimal comparison without arithmetic overflow or a shell test
+# extension: shorter is smaller, equal length compares byte-wise.
+udmabuf_save_less() {
+    [ "${#1}" -lt "${#2}" ] && return 0
+    [ "${#1}" -gt "${#2}" ] && return 1
+    [ "$1" = "$2" ] && return 1
+    printf '%s\n%s\n' "$1" "$2" | LC_ALL=C sort -c >/dev/null 2>&1
+}
+
+# The A17's Mali renderer raises the kernel's global udmabuf limits for its one-import
+# guest buffers. In production the renderer records the exact originals in the
+# writable session's udmabuf-limits manifest before it touches sysfs. The return
+# uses that write-ahead record after a SIGKILL. This helper only lets the focused
+# host fixture produce the same manifest against a fake phone; the production
+# switch never calls it.
+udmabuf_save() {
+    case "$(getprop ro.product.model 2>/dev/null)" in
+        SM-A175*) ;;
+        *) echo "udmabuf limits of One UI: not the A17 profile; no ownership manifest needed"; return 0 ;;
+    esac
+    # The subshell keeps `umask 077` local to this test-only writer. A SIGKILL
+    # inside it can orphan the dot-temporary files; the next switch removes the
+    # whole session directory, and none of those names is the manifest itself.
+    (
+    udmabuf_manifest="$SESSION/udmabuf-limits"
+    udmabuf_tmp="$SESSION/.udmabuf-limits.tmp.$$"
+    udmabuf_saved=""
+    umask 077
+    # Match the renderer's write-ahead contract: an existing ownership record is
+    # evidence of another live or crashed owner and is never replaced silently.
+    if [ -e "$udmabuf_manifest" ] || [ -L "$udmabuf_manifest" ]; then
+        echo "udmabuf: an ownership manifest already exists at $udmabuf_manifest" >&2
+        return 1
+    fi
+    rm -f "$udmabuf_tmp" 2>/dev/null || true
+    if ! true > "$udmabuf_tmp"; then
+        echo "udmabuf: could not create the ownership manifest at $udmabuf_manifest" >&2
+        rm -f "$udmabuf_tmp" 2>/dev/null || true
+        return 1
+    fi
+    for udmabuf_name in list_limit size_limit_mb; do
+        case "$udmabuf_name" in
+            list_limit) udmabuf_want=$UDMABUF_LIST_TARGET ;;
+            size_limit_mb) udmabuf_want=$UDMABUF_SIZE_TARGET ;;
+        esac
+        udmabuf_path="$T/sys/module/udmabuf/parameters/$udmabuf_name"
+        if ! udmabuf_old=$(cat "$udmabuf_path" 2>/dev/null); then
+            echo "udmabuf: could not read One UI's $udmabuf_name at $udmabuf_path" >&2
+            rm -f "$udmabuf_tmp" 2>/dev/null || true
+            return 1
+        fi
+        case "$udmabuf_old" in
+            ''|*[!0-9]*) echo "udmabuf: One UI's $udmabuf_name is '$udmabuf_old', not a number" >&2; rm -f "$udmabuf_tmp" 2>/dev/null || true; return 1 ;;
+        esac
+        udmabuf_save_less "$udmabuf_old" "$udmabuf_want" || continue
+        if ! printf '%s %s %s\n' "$udmabuf_name" "$udmabuf_old" "$udmabuf_want" >> "$udmabuf_tmp"; then
+            echo "udmabuf: could not record the $udmabuf_name ownership" >&2
+            rm -f "$udmabuf_tmp" 2>/dev/null || true
+            return 1
+        fi
+        udmabuf_saved="$udmabuf_saved $udmabuf_name $udmabuf_old->$udmabuf_want"
+    done
+    if [ -z "$udmabuf_saved" ]; then
+        rm -f "$udmabuf_tmp" "$udmabuf_manifest" 2>/dev/null || true
+        echo "udmabuf limits of One UI: unchanged"
+        return 0
+    fi
+    if ! printf '%s\n' "$UDMABUF_MAGIC" > "$udmabuf_tmp.header"; then
+        echo "udmabuf: could not write the ownership manifest header" >&2
+        rm -f "$udmabuf_tmp" "$udmabuf_tmp.header" 2>/dev/null || true
+        return 1
+    fi
+    if ! cat "$udmabuf_tmp.header" "$udmabuf_tmp" > "$udmabuf_tmp.complete"; then
+        echo "udmabuf: could not complete the ownership manifest" >&2
+        rm -f "$udmabuf_tmp" "$udmabuf_tmp.header" "$udmabuf_tmp.complete" 2>/dev/null || true
+        return 1
+    fi
+    if ! chmod 600 "$udmabuf_tmp.complete"; then
+        echo "udmabuf: could not protect the ownership manifest at $udmabuf_manifest" >&2
+        rm -f "$udmabuf_tmp" "$udmabuf_tmp.header" "$udmabuf_tmp.complete" 2>/dev/null || true
+        return 1
+    fi
+    # A hard link installs the complete file without replacing an ownership
+    # record created after the check above.
+    if ! ln "$udmabuf_tmp.complete" "$udmabuf_manifest"; then
+        echo "udmabuf: could not install the ownership manifest at $udmabuf_manifest" >&2
+        rm -f "$udmabuf_tmp" "$udmabuf_tmp.header" "$udmabuf_tmp.complete" 2>/dev/null || true
+        return 1
+    fi
+    rm -f "$udmabuf_tmp" "$udmabuf_tmp.header" "$udmabuf_tmp.complete" 2>/dev/null || true
+    echo "udmabuf limits of One UI:${udmabuf_saved}"
+    )
+}
 clocks_tops() {
     # The mark first: from here the return writes One UI's values back.
     echo "$(date +%s)" > "$CTL/clocks.set"
@@ -1157,6 +1256,13 @@ case "$MODE" in
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
         mkdir -p "$CTL/base"
         usb_save
+        exit 0 ;;
+    --udmabuf-save)
+        # The tests' way in (against a fake phone): the exact ownership manifest
+        # the A17 renderer writes before it raises the global limits.
+        [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        mkdir -p "$CTL/base" "$SESSION"
+        udmabuf_save || exit 1
         exit 0 ;;
     --mode-check)
         # The tests' way in (against a fake phone): the session mode's choice and its preflight, with a stand-in
@@ -2281,6 +2387,9 @@ for tn in "$T"/sys/class/leds/led:torch_*/brightness "$T"/sys/class/leds/torch-l
     [ -f "$tn" ] && echo "${tn#"$T"} $(cat "$tn" 2>/dev/null)"
 done > "$B/torch" 2>/dev/null
 clocks_save
+# The A17 Mali renderer's exact udmabuf originals are recorded by the renderer
+# itself in session/udmabuf-limits, before it changes the global parameters.
+# The shell deliberately keeps no stale time-of-switch snapshot here.
 # The USB gadget and adbd as One UI has them (control/base/usb), for the
 # session's USB watcher and the return.
 usb_save

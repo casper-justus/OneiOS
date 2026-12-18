@@ -431,6 +431,10 @@ struct Fake {
     in_blob: AtomicU64,
     preparation_sync: Mutex<Option<PreparationSync>>,
     prepared_commits: AtomicU64,
+    /// The number of post-worker finalization attempts.
+    finalizations: AtomicU64,
+    /// 0: succeed (the default), 1: fail, 2: succeed again.
+    finalize_result: AtomicI32,
 }
 
 impl Fake {
@@ -585,6 +589,11 @@ impl Gpu3d for Arc<Fake> {
     }
     fn shutdown(&self) {
         self.st().shutdowns += 1;
+    }
+    fn finalize(&self) -> bool {
+        assert!(self.st().shutdowns > 0, "the renderer was finalized before its shutdown");
+        self.finalizations.fetch_add(1, Ordering::Relaxed);
+        self.finalize_result.load(Ordering::Relaxed) != 1
     }
 }
 
@@ -2033,6 +2042,8 @@ fn shutdown_stops_workers_and_tears_down_gpu() {
     // Shutdown can leave an unsatisfied wake counter: idle still returns for a stopped device.
     idle(&dev);
     assert_eq!(fake.st().shutdowns, 1);
+    assert!(finalize(&dev), "the renderer must finalize after its workers stop");
+    assert_eq!(fake.finalizations.load(Ordering::Relaxed), 1);
     assert_eq!(fake.st().contexts, 0);
     assert_eq!(fake.st().blobs, 0);
     let events = fake.st().events.clone();
@@ -2050,6 +2061,99 @@ fn shutdown_stops_workers_and_tears_down_gpu() {
     g.d.kick(0);
     std::thread::sleep(std::time::Duration::from_millis(20));
     assert_eq!(fake.st().contexts, 0, "stopped workers must not process commands after shutdown");
+}
+
+/// A failed renderer finalization stays retryable and is attempted only after
+/// both 3D workers have left. A guest restart must not inherit a renderer whose
+/// final resources were not released.
+#[test]
+fn renderer_finalization_is_retried_after_the_workers_stop() {
+    testing::install();
+    let fake = Arc::new(Fake::default());
+    let board = Arc::new(FakeBoard::default());
+    board.st().frame_answer = true;
+    board.display(8, 4, 32, 0);
+    let dev = create_with(0, 46, 8, 4, Some(Box::new(fake.clone())), board).unwrap();
+
+    fake.finalize_result.store(1, Ordering::Relaxed);
+    shutdown(&dev);
+    assert!(!finalize(&dev), "a failed renderer finalization must be reported");
+    assert_eq!(dev.device().workers.load(Ordering::Acquire), 0, "the finalizer waits for every worker");
+    assert!(fake.finalizations.load(Ordering::Relaxed) >= 1, "the failed finalization must be recorded");
+
+    fake.finalize_result.store(2, Ordering::Relaxed);
+    assert!(finalize(&dev), "the next finalization attempt must succeed");
+    assert!(fake.finalizations.load(Ordering::Relaxed) >= 2);
+}
+
+/// A failure to start the first worker must still shut down and finalize the
+/// renderer before device creation reports failure.
+#[test]
+fn a_failed_fast_worker_spawn_finalizes_the_renderer() {
+    testing::install();
+    let fake = Arc::new(Fake::default());
+    let board = Arc::new(FakeBoard::default());
+    board.st().frame_answer = true;
+    board.display(8, 4, 32, 0);
+    let registry = virtio::Registry::new();
+    let mut calls = 0;
+
+    let dev = create_in_modes_with_spawner(
+        &registry,
+        0,
+        46,
+        8,
+        4,
+        Some(Box::new(fake.clone())),
+        board,
+        true,
+        false,
+        |_dev, _slow| {
+            calls += 1;
+            Err(std::io::Error::other("the scripted fast-worker spawn failed"))
+        },
+    );
+    assert!(dev.is_none());
+    assert_eq!(calls, 1);
+    assert_eq!(fake.st().shutdowns, 1, "the renderer must be shut down after a spawn failure");
+    assert!(fake.finalizations.load(Ordering::Relaxed) >= 1, "the renderer must be finalized");
+}
+
+/// A failure to start the slow worker stops the fast worker and waits for it
+/// before the renderer is finalized.
+#[test]
+fn a_failed_slow_worker_spawn_waits_for_the_fast_worker() {
+    testing::install();
+    let fake = Arc::new(Fake::default());
+    let board = Arc::new(FakeBoard::default());
+    board.st().frame_answer = true;
+    board.display(8, 4, 32, 0);
+    let registry = virtio::Registry::new();
+    let mut calls = 0;
+
+    let dev = create_in_modes_with_spawner(
+        &registry,
+        0,
+        46,
+        8,
+        4,
+        Some(Box::new(fake.clone())),
+        board,
+        true,
+        false,
+        |dev, slow| {
+            calls += 1;
+            if calls == 1 {
+                spawn_gpu_worker(dev, slow)
+            } else {
+                Err(std::io::Error::other("the scripted slow-worker spawn failed"))
+            }
+        },
+    );
+    assert!(dev.is_none());
+    assert_eq!(calls, 2);
+    assert_eq!(fake.st().shutdowns, 1, "the renderer must be shut down after a spawn failure");
+    assert!(fake.finalizations.load(Ordering::Relaxed) >= 1, "the renderer must be finalized");
 }
 
 /// Fast-lane `backboardd` waiting on a slow-lane resource must wake as soon as THAT specific `res_id` is registered,

@@ -10,7 +10,11 @@ pub mod selftest;
 pub mod uapi;
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions, Permissions};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use xh_core::bytes::le;
@@ -42,26 +46,509 @@ macro_rules! err {
     }};
 }
 
-/// Raises the kernel's udmabuf limits (1024 runs / 64 MiB by default, reset at reboot) so a guest
-/// BO imports as one chunk: a fragmented 1440x1568 render target arrives as ~2000 runs, and at
-/// 1024 the import split into chunks the one-range MEM_IMPORT then refused; the guest's 128 MiB
-/// workspace BO likewise needs the size raised (MEM_IMPORT itself takes it in one import,
-/// measured). Best effort (sysfs, as root); the cached limits are dropped so the next
-/// udmabuf_limits() re-reads the parameters.
-pub fn raise_udmabuf_list_limit() {
-    let raise = |name: &str, want: u64| {
-        let path = format!("/sys/module/udmabuf/parameters/{name}");
-        if let Ok(cur) = std::fs::read_to_string(&path) {
-            if let Ok(n) = cur.trim().parse::<u64>() {
-                if n < want {
-                    let _ = std::fs::write(&path, want.to_string());
+/// The kernel's udmabuf parameter directory.
+const UDMABUF_PARAMETER_ROOT: &str = "/sys/module/udmabuf/parameters";
+/// The run limit the Mali renderer needs (1024 by default).
+const UDMABUF_LIST_LIMIT: u64 = 1 << 20;
+/// The size limit the Mali renderer needs (64 MiB by default).
+const UDMABUF_SIZE_LIMIT_MB: u64 = 256;
+
+/// How certain the guard is that a limit still holds the target it wrote.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LimitState {
+    /// The write's read-back reached the exact target.
+    ConfirmedTarget,
+    /// The write or one of its read-backs was ambiguous. A different value is
+    /// not overwritten, but the ownership record stays for a later check.
+    Uncertain,
+}
+
+/// One global udmabuf parameter this session changed, with the exact value it had beforehand.
+struct ChangedLimit {
+    name: &'static str,
+    original: u64,
+    target: u64,
+    state: LimitState,
+}
+
+/// The two host operations on a udmabuf parameter. Production uses the real
+/// sysfs files; the fake implementation makes ambiguous writes and read-back
+/// failures deterministic in the unit tests.
+trait LimitIo: Send + Sync {
+    fn read(&self, path: &Path) -> io::Result<String>;
+    fn write(&self, path: &Path, value: &str) -> io::Result<()>;
+}
+
+struct SysfsLimitIo;
+
+impl LimitIo for SysfsLimitIo {
+    fn read(&self, path: &Path) -> io::Result<String> {
+        std::fs::read_to_string(path)
+    }
+
+    fn write(&self, path: &Path, value: &str) -> io::Result<()> {
+        std::fs::write(path, value)
+    }
+}
+
+/// The manifest's first line. The shell return recognizes exactly this version.
+const UDMABUF_MANIFEST_MAGIC: &str = "oneios-udmabuf-v1";
+/// The manifest's name in the session directory.
+pub const UDMABUF_OWNERSHIP_FILE: &str = "udmabuf-limits";
+
+/// Scoped ownership of the global udmabuf sysfs limits.
+///
+/// Raising the limits (1024 runs / 64 MiB by default) lets a fragmented guest BO import as one
+/// chunk. Before changing a global value, the guard atomically records the exact original in the
+/// session's ownership manifest. The shell return uses that write-ahead record after a SIGKILL;
+/// a shell-time snapshot cannot know an owner's value that changed just before the renderer
+/// started. If another owner changes a confirmed target, the guard leaves that value alone and
+/// logs that ownership was lost. An uncertain write keeps its ownership record: the value is not
+/// overwritten, but a later finalization or the guard's drop checks it again. Restoring is
+/// idempotent; a failed restore stays pending so a later finalization or the guard's drop retries
+/// it.
+pub struct UdmabufLimits {
+    root: PathBuf,
+    log: LogFn,
+    io: Box<dyn LimitIo>,
+    changed: Vec<ChangedLimit>,
+    /// The write-ahead ownership record, when one was installed.
+    manifest: Option<PathBuf>,
+    /// False when the guard could not establish a safe ownership handoff. The caller must not use
+    /// a renderer whose limits could not be raised safely.
+    usable: bool,
+}
+
+impl UdmabufLimits {
+    /// Raises the kernel's udmabuf limits and returns their scoped owner.
+    ///
+    /// The ownership manifest is taken from `ONEIOS_SESSION`, the session directory the switch
+    /// gives xnuhost. A session without that directory cannot establish the SIGKILL fallback and
+    /// therefore does not change a limit that needs raising.
+    pub fn raise(log: LogFn) -> UdmabufLimits {
+        let manifest = std::env::var_os("ONEIOS_SESSION")
+            .filter(|s| !s.is_empty())
+            .map(|s| PathBuf::from(s).join(UDMABUF_OWNERSHIP_FILE));
+        UdmabufLimits::raise_with_manifest(log, manifest.as_deref())
+    }
+
+    /// Raises the kernel's udmabuf limits with an explicit ownership-manifest path.
+    pub fn raise_with_manifest(log: LogFn, manifest: Option<&Path>) -> UdmabufLimits {
+        UdmabufLimits::raise_in(Path::new(UDMABUF_PARAMETER_ROOT), log, manifest)
+    }
+
+    fn raise_in(root: &Path, log: LogFn, manifest: Option<&Path>) -> UdmabufLimits {
+        UdmabufLimits::raise_in_with_io(root, log, manifest, Box::new(SysfsLimitIo))
+    }
+
+    fn raise_in_with_io(root: &Path, log: LogFn, manifest: Option<&Path>, io: Box<dyn LimitIo>) -> UdmabufLimits {
+        let mut limits =
+            UdmabufLimits { root: root.to_path_buf(), log, io, changed: Vec::new(), manifest: None, usable: true };
+        limits.reset_cached_limits();
+        let mut plans = Vec::new();
+        for (name, target) in [("list_limit", UDMABUF_LIST_LIMIT), ("size_limit_mb", UDMABUF_SIZE_LIMIT_MB)] {
+            let path = limits.path(name);
+            let text = match limits.io.read(&path) {
+                Ok(text) => text,
+                Err(e) => {
+                    (limits.log)(
+                        0,
+                        &format!("gpu: mali: cannot read udmabuf {name} at {}: {e}; not changing it", path.display()),
+                    );
+                    limits.usable = false;
+                    continue;
+                }
+            };
+            let original = match text.trim().parse::<u64>() {
+                Ok(value) => value,
+                Err(e) => {
+                    (limits.log)(
+                        0,
+                        &format!(
+                            "gpu: mali: cannot parse udmabuf {name} at {} as a number: {e}; not changing it",
+                            path.display()
+                        ),
+                    );
+                    limits.usable = false;
+                    continue;
+                }
+            };
+            if original >= target {
+                (limits.log)(
+                    1,
+                    &format!("gpu: mali: udmabuf {name} is {original}, already at least {target}; not changing it"),
+                );
+                continue;
+            }
+            plans.push(ChangedLimit { name, original, target, state: LimitState::Uncertain });
+        }
+        if plans.is_empty() {
+            return limits;
+        }
+        if !limits.usable {
+            return limits;
+        }
+        let Some(manifest) = manifest else {
+            (limits.log)(0, "gpu: mali: no udmabuf ownership-manifest path; the global limits are not changed");
+            limits.usable = false;
+            return limits;
+        };
+        if let Err(why) = write_udmabuf_manifest(manifest, &plans) {
+            (limits.log)(
+                0,
+                &format!(
+                    "gpu: mali: cannot install the udmabuf ownership manifest at {}: {why}; the global limits are not changed",
+                    manifest.display()
+                ),
+            );
+            limits.usable = false;
+            return limits;
+        }
+        limits.manifest = Some(manifest.to_path_buf());
+        for plan in plans {
+            let path = limits.path(plan.name);
+            let write = limits.io.write(&path, &plan.target.to_string());
+            let current = limits.io.read(&path).ok().and_then(|text| text.trim().parse::<u64>().ok());
+            match current {
+                Some(value) if value == plan.target => {
+                    // The read-back is the authority. A write that reported an error but
+                    // nevertheless reached the target still belongs to this guard.
+                    let mut plan = plan;
+                    plan.state = LimitState::ConfirmedTarget;
+                    limits.changed.push(plan);
+                    if let Err(e) = write {
+                        (limits.log)(
+                            0,
+                            &format!(
+                                "gpu: mali: the write of udmabuf {} reported {e}, but it reads {}; the restore stays pending",
+                                plan.name, plan.target
+                            ),
+                        );
+                    } else {
+                        (limits.log)(
+                            1,
+                            &format!(
+                                "gpu: mali: udmabuf {} raised from {} to {} for this renderer session",
+                                plan.name, plan.original, plan.target
+                            ),
+                        );
+                    }
+                }
+                Some(value) if value == plan.original => {
+                    limits.usable = false;
+                    (limits.log)(
+                        0,
+                        &format!(
+                            "gpu: mali: udmabuf {} was not raised (it still reads {value}); the Mali renderer is not usable",
+                            plan.name
+                        ),
+                    );
+                }
+                Some(value) => {
+                    // The write did not establish the required target. Keep the record until the
+                    // guard checks the value again; never use the renderer with an uncertain limit.
+                    limits.usable = false;
+                    limits.changed.push(plan);
+                    (limits.log)(
+                        0,
+                        &format!(
+                            "gpu: mali: udmabuf {} reads {value}, not the {} this renderer requires; the restore stays pending to check it",
+                            plan.name, plan.target
+                        ),
+                    );
+                }
+                None => {
+                    limits.usable = false;
+                    if let Err(e) = write {
+                        (limits.log)(
+                            0,
+                            &format!(
+                                "gpu: mali: cannot raise udmabuf {} at {} from {} to {}: {e}; the restore stays pending to check it",
+                                plan.name,
+                                path.display(),
+                                plan.original,
+                                plan.target
+                            ),
+                        );
+                    } else {
+                        (limits.log)(
+                            0,
+                            &format!(
+                                "gpu: mali: cannot read udmabuf {} back after raising it; the restore stays pending",
+                                plan.name
+                            ),
+                        );
+                    }
+                    limits.changed.push(plan);
                 }
             }
         }
-    };
-    raise("list_limit", 1 << 20);
-    raise("size_limit_mb", 256);
-    crate::gpu3d::udmabuf_set_limits(0, 0);
+        if limits.changed.is_empty() {
+            let _ = limits.remove_manifest();
+        }
+        limits.reset_cached_limits();
+        limits
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn reset_cached_limits(&self) {
+        // A fake root used by a unit test must not disturb the process-wide cache of the real
+        // kernel's parameters.
+        if self.root == Path::new(UDMABUF_PARAMETER_ROOT) {
+            crate::gpu3d::udmabuf_set_limits(0, 0);
+        }
+    }
+
+    /// Whether the guard established a safe ownership handoff.
+    pub fn usable(&self) -> bool {
+        self.usable
+    }
+
+    /// Restores the values this guard changed, retrying once after a failed attempt.
+    pub fn restore_with_retry(&mut self) -> bool {
+        self.restore() || self.restore()
+    }
+
+    /// Whether the ownership record or a value still needs a restore.
+    pub fn restore_pending(&self) -> bool {
+        !self.changed.is_empty() || self.manifest.is_some()
+    }
+
+    /// Restores the values this guard changed.
+    ///
+    /// A confirmed target that no longer reads as the target belongs to another
+    /// owner and is left alone. A value that no longer parses as a number is
+    /// also ownership lost and is left alone. An uncertain write keeps its
+    /// ownership record: a different value is not overwritten, but the value
+    /// remains pending for a later check. A read, write or read-back failure is
+    /// logged and leaves the value pending, so a later call or the guard's drop
+    /// retries it. Calling this after a successful restore does nothing.
+    pub fn restore(&mut self) -> bool {
+        let changed = std::mem::take(&mut self.changed);
+        let mut retry = Vec::with_capacity(changed.len());
+        for mut limit in changed {
+            let path = self.path(limit.name);
+            let text = match self.io.read(&path) {
+                Ok(text) => text,
+                Err(e) => {
+                    (self.log)(
+                        0,
+                        &format!(
+                            "gpu: mali: cannot read udmabuf {} at {} to restore it from {}: {e}; will retry",
+                            limit.name,
+                            path.display(),
+                            limit.target
+                        ),
+                    );
+                    limit.state = LimitState::Uncertain;
+                    retry.push(limit);
+                    continue;
+                }
+            };
+            let current = match text.trim().parse::<u64>() {
+                Ok(value) => value,
+                Err(e) => {
+                    // A module parameter that no longer reads as a number cannot
+                    // be proven to be ours. Leave it alone, exactly as the shell
+                    // fallback does, rather than retaining ownership forever.
+                    (self.log)(
+                        0,
+                        &format!(
+                            "gpu: mali: udmabuf {} at {} is not a number ({e}); ownership was lost, leaving it alone",
+                            limit.name,
+                            path.display()
+                        ),
+                    );
+                    continue;
+                }
+            };
+            if current == limit.original {
+                (self.log)(1, &format!("gpu: mali: udmabuf {} is already at {}", limit.name, limit.original));
+                continue;
+            }
+            if current != limit.target {
+                if limit.state == LimitState::ConfirmedTarget {
+                    (self.log)(
+                        0,
+                        &format!(
+                            "gpu: mali: udmabuf {} is {current}, not the {} this session set; ownership was lost, leaving it alone",
+                            limit.name, limit.target
+                        ),
+                    );
+                    continue;
+                }
+                (self.log)(
+                    0,
+                    &format!(
+                        "gpu: mali: udmabuf {} is {current}, not the {} this session set; the uncertain value was left alone and the restore will retry",
+                        limit.name, limit.target
+                    ),
+                );
+                retry.push(limit);
+                continue;
+            }
+            match self.io.write(&path, &limit.original.to_string()) {
+                Ok(()) => match self.io.read(&path).ok().and_then(|text| text.trim().parse::<u64>().ok()) {
+                    Some(value) if value == limit.original => {
+                        (self.log)(
+                            1,
+                            &format!(
+                                "gpu: mali: udmabuf {} restored from {} to {}",
+                                limit.name, limit.target, limit.original
+                            ),
+                        );
+                    }
+                    Some(value) if value == limit.target => {
+                        (self.log)(
+                            0,
+                            &format!(
+                                "gpu: mali: udmabuf {} still reads {} after the restore; will retry",
+                                limit.name, value
+                            ),
+                        );
+                        retry.push(limit);
+                    }
+                    Some(value) => {
+                        (self.log)(
+                            0,
+                            &format!(
+                                "gpu: mali: udmabuf {} reads {value} after the restore, not {}; will retry",
+                                limit.name, limit.original
+                            ),
+                        );
+                        limit.state = LimitState::Uncertain;
+                        retry.push(limit);
+                    }
+                    None => {
+                        (self.log)(
+                            0,
+                            &format!(
+                                "gpu: mali: cannot read udmabuf {} back after the restore; will retry",
+                                limit.name
+                            ),
+                        );
+                        limit.state = LimitState::Uncertain;
+                        retry.push(limit);
+                    }
+                },
+                Err(e) => {
+                    (self.log)(
+                        0,
+                        &format!(
+                            "gpu: mali: cannot restore udmabuf {} at {} from {} to {}: {e}; will retry",
+                            limit.name,
+                            path.display(),
+                            limit.target,
+                            limit.original
+                        ),
+                    );
+                    limit.state = LimitState::Uncertain;
+                    retry.push(limit);
+                }
+            }
+        }
+        self.changed = retry;
+        self.reset_cached_limits();
+        let values_done = self.changed.is_empty();
+        let manifest_done = if values_done { self.remove_manifest() } else { true };
+        values_done && manifest_done
+    }
+
+    /// Removes the ownership record. `false` keeps it for a later retry.
+    fn remove_manifest(&mut self) -> bool {
+        let Some(path) = self.manifest.clone() else { return true };
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                self.manifest = None;
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.manifest = None;
+                true
+            }
+            Err(e) => {
+                (self.log)(
+                    0,
+                    &format!("gpu: mali: cannot remove the udmabuf ownership manifest at {}: {e}", path.display()),
+                );
+                false
+            }
+        }
+    }
+}
+
+/// Sets a file's mode exactly, after the umask-filtered create.
+fn set_exact_mode(file: &File, mode: u32) -> io::Result<()> {
+    file.set_permissions(Permissions::from_mode(mode))
+}
+
+/// Writes the ownership manifest atomically, before any global parameter is changed.
+fn write_udmabuf_manifest(path: &Path, plans: &[ChangedLimit]) -> Result<(), String> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or("the path has no parent")?;
+    if !parent.is_dir() {
+        return Err(format!("{} is not a directory", parent.display()));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return Err("the file already exists".to_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let mut text = format!("{UDMABUF_MANIFEST_MAGIC}\n");
+    for plan in plans {
+        text.push_str(&format!("{} {} {}\n", plan.name, plan.original, plan.target));
+    }
+    let serial = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("udmabuf-limits");
+    let temporary = parent.join(format!(".{name}.tmp.{}.{serial}", std::process::id()));
+    // Every error path below removes this temporary. A SIGKILL between create
+    // and hard link can orphan it; the next switch removes the whole session
+    // directory, and its dot-name is never mistaken for the ownership manifest.
+    // Create the temporary with no permissions at all, then set the installed
+    // record's mode exactly. OpenOptions' requested mode is filtered by the
+    // process umask, so requesting 0600 alone cannot prove the final mode.
+    let mut file =
+        OpenOptions::new().write(true).create_new(true).mode(0o000).open(&temporary).map_err(|e| e.to_string())?;
+    // The shell fallback accepts only the root-owned mode-0600 manifest.
+    if let Err(e) = set_exact_mode(&file, 0o600) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(e.to_string());
+    }
+    if let Err(e) = file.write_all(text.as_bytes()).and_then(|_| file.sync_all()) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(e.to_string());
+    }
+    drop(file);
+    // A hard link installs the complete file without replacing an ownership record another
+    // process may have created. The temporary name is removed afterwards.
+    if let Err(e) = std::fs::hard_link(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(e.to_string());
+    }
+    let _ = std::fs::remove_file(&temporary);
+    Ok(())
+}
+
+impl Drop for UdmabufLimits {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+/// Restores the limits in `slot` and releases their owner only when nothing is pending.
+///
+/// A failed restore stays in the renderer, so a later finalization or the renderer's drop can
+/// retry it. A successful restore (or a value whose ownership was lost) releases the owner;
+/// dropping the empty guard then does nothing.
+fn restore_udmabuf_limits(slot: &mut Option<UdmabufLimits>) -> bool {
+    let Some(limits) = slot.as_mut() else { return true };
+    if !limits.restore() {
+        return false;
+    }
+    drop(slot.take());
+    true
 }
 
 /// Whether /dev/mali0 answers a kbase VERSION_CHECK.
@@ -325,6 +812,9 @@ pub struct Mali {
     import_lock: Mutex<()>,
     st: Mutex<State>,
     retire: OnceLock<Retire>,
+    /// The global udmabuf limits this renderer raised, restored after the virtio-gpu workers have
+    /// stopped (or, as a last attempt, when the renderer drops).
+    udmabuf_limits: Mutex<Option<UdmabufLimits>>,
 }
 
 /// A response being built (a shadow buffer, copied to the shmem when the command is done).
@@ -415,7 +905,7 @@ impl Mali {
         // cookie mmaps do not land adjacent (measured on backboardd's workspace BO: chunk at
         // 0x72a0c00000 under a previous chunk at 0x72abc00000), and every submit naming it was
         // refused ENOMEM for the rest of the session. The kernel's raised list_limit (1M runs,
-        // raise_udmabuf_list_limit) is the real bound. Halving below only on ENOMEM.
+        // owned for this renderer session by UdmabufLimits) is the real bound. Halving below only on ENOMEM.
         let max_runs = entries.len().min(1 << 20) as u32;
         let mut max_bytes = 256u64 << 20;
         loop {
@@ -1275,11 +1765,46 @@ impl Gpu3d for Mali {
     fn set_retire(&self, retire: Retire) {
         let _ = self.retire.set(retire);
     }
+
+    fn shutdown(&self) {
+        // The Mali renderer has no power hold to drop here. The global limits are restored only
+        // by `finalize`, after the virtio-gpu workers can no longer import a udmabuf.
+    }
+
+    fn finalize(&self) -> bool {
+        let mut slot = self.udmabuf_limits.lock().unwrap_or_else(|e| e.into_inner());
+        restore_udmabuf_limits(&mut slot)
+    }
+}
+
+impl Drop for Mali {
+    fn drop(&mut self) {
+        let slot = self.udmabuf_limits.get_mut().unwrap_or_else(|e| e.into_inner());
+        if !restore_udmabuf_limits(slot) {
+            // The exact write-ahead manifest remains for the shell return's SIGKILL fallback.
+            (self.log)(
+                0,
+                "gpu: mali: the global udmabuf limits are still pending; the return's ownership manifest keeps them",
+            );
+        }
+    }
+}
+
+/// Why a Mali renderer could not be opened.
+///
+/// `udmabuf_restore_pending` means the global udmabuf limits could not be restored yet. The
+/// caller must abort the session instead of continuing with another renderer or restarting the
+/// guest: the write-ahead manifest is the shell return's fallback.
+#[derive(Debug)]
+pub struct MaliOpenError {
+    pub why: String,
+    pub udmabuf_restore_pending: bool,
 }
 
 /// The Mali renderer over /dev/mali0, over the same RAM and pool as [`crate::gpu3d::kgsl_open`]; the pool is
-/// guest physical `pool_pa` (`pool_size` bytes, mapped at `pool_host`). Err(why) when the node is not a
-/// supported Mali or cannot be probed.
+/// guest physical `pool_pa` (`pool_size` bytes, mapped at `pool_host`). This entry point does not own
+/// the global udmabuf limits (the self-test uses it under a separately owned guard). Err(why) when the
+/// node is not a supported Mali or cannot be probed.
 #[allow(clippy::too_many_arguments)]
 pub fn open(
     ram_fd: RawFd,
@@ -1291,7 +1816,48 @@ pub fn open(
     pool_size: u64,
     log: LogFn,
 ) -> Result<Box<dyn Gpu3d>, String> {
-    let probe = probe()?;
+    open_inner(ram_fd, ram_phys, ram_size, ram_host, pool_host, pool_pa, pool_size, log, None).map_err(|e| e.why)
+}
+
+/// The Mali renderer with ownership of the global udmabuf limits it needs.
+///
+/// The renderer restores `udmabuf_limits` after the virtio-gpu workers have stopped, or as a
+/// last attempt when it drops. If opening the device fails, the limits are restored before this
+/// returns the error; the write-ahead manifest remains if that restore needs the shell fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn open_with_udmabuf_limits(
+    ram_fd: RawFd,
+    ram_phys: u64,
+    ram_size: u64,
+    ram_host: usize,
+    pool_host: usize,
+    pool_pa: u64,
+    pool_size: u64,
+    log: LogFn,
+    udmabuf_limits: UdmabufLimits,
+) -> Result<Box<dyn Gpu3d>, MaliOpenError> {
+    open_inner(ram_fd, ram_phys, ram_size, ram_host, pool_host, pool_pa, pool_size, log, Some(udmabuf_limits))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_inner(
+    ram_fd: RawFd,
+    ram_phys: u64,
+    ram_size: u64,
+    ram_host: usize,
+    pool_host: usize,
+    pool_pa: u64,
+    pool_size: u64,
+    log: LogFn,
+    mut udmabuf_limits: Option<UdmabufLimits>,
+) -> Result<Box<dyn Gpu3d>, MaliOpenError> {
+    let probe = match probe() {
+        Ok(probe) => probe,
+        Err(why) => {
+            let udmabuf_restore_pending = !restore_udmabuf_limits(&mut udmabuf_limits);
+            return Err(MaliOpenError { why, udmabuf_restore_pending });
+        }
+    };
     (log)(
         1,
         &format!(
@@ -1362,5 +1928,566 @@ pub fn open(
             context_lines: 0,
         }),
         retire: OnceLock::new(),
+        udmabuf_limits: Mutex::new(udmabuf_limits),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, FileTimes};
+    use std::time::{Duration, SystemTime};
+
+    const MTIME_SENTINEL: u64 = 1_600_000_000;
+
+    fn test_log(_level: u8, _line: &str) {}
+
+    /// One scripted operation on a fake parameter.
+    enum FakeOp {
+        /// The value to return, or None for a read error.
+        Read(Option<String>),
+        /// A write result and the value left behind. `after` overrides the
+        /// requested value; a failed write with `after` models the ambiguous
+        /// case where the kernel changed the value but the write reported an
+        /// error.
+        Write { fail: bool, after: Option<String> },
+    }
+
+    /// A deterministic stand-in for the two sysfs operations. The manifest is
+    /// still a real file, so its atomic installation and mode are exercised.
+    struct FakeIo {
+        values: Mutex<std::collections::HashMap<String, String>>,
+        ops: Mutex<std::collections::HashMap<String, std::collections::VecDeque<FakeOp>>>,
+    }
+
+    impl FakeIo {
+        fn new(values: &[(&str, u64)]) -> FakeIo {
+            let values = values.iter().map(|(name, value)| ((*name).to_owned(), value.to_string())).collect();
+            FakeIo { values: Mutex::new(values), ops: Mutex::new(std::collections::HashMap::new()) }
+        }
+
+        fn script(&self, name: &str, ops: Vec<FakeOp>) {
+            self.ops.lock().unwrap().insert(name.to_owned(), ops.into());
+        }
+
+        fn value(&self, name: &str) -> String {
+            self.values.lock().unwrap().get(name).cloned().unwrap_or_default()
+        }
+
+        fn set(&self, name: &str, value: u64) {
+            self.values.lock().unwrap().insert(name.to_owned(), value.to_string());
+        }
+
+        fn key(path: &Path) -> String {
+            path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_owned()
+        }
+    }
+
+    impl LimitIo for FakeIo {
+        fn read(&self, path: &Path) -> std::io::Result<String> {
+            let key = FakeIo::key(path);
+            let op = self.ops.lock().unwrap().get_mut(&key).and_then(|ops| ops.pop_front());
+            match op {
+                Some(FakeOp::Read(value)) => value.ok_or_else(|| std::io::Error::other("the scripted read failed")),
+                Some(FakeOp::Write { .. }) => panic!("a scripted write was used for a read of {key}"),
+                None => Ok(self.value(&key)),
+            }
+        }
+
+        fn write(&self, path: &Path, value: &str) -> std::io::Result<()> {
+            let key = FakeIo::key(path);
+            let op = self.ops.lock().unwrap().get_mut(&key).and_then(|ops| ops.pop_front());
+            match op {
+                Some(FakeOp::Write { fail, after }) => {
+                    if let Some(after) = after {
+                        self.values.lock().unwrap().insert(key, after);
+                    } else if !fail {
+                        self.values.lock().unwrap().insert(key, value.to_owned());
+                    }
+                    if fail {
+                        Err(std::io::Error::other("the scripted write failed"))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Some(FakeOp::Read(_)) => panic!("a scripted read was used for a write of {key}"),
+                None => {
+                    self.values.lock().unwrap().insert(key, value.to_owned());
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    impl LimitIo for Arc<FakeIo> {
+        fn read(&self, path: &Path) -> std::io::Result<String> {
+            (**self).read(path)
+        }
+
+        fn write(&self, path: &Path, value: &str) -> std::io::Result<()> {
+            (**self).write(path)
+        }
+    }
+
+    /// A temporary stand-in for /sys/module/udmabuf/parameters, removed when the test ends.
+    struct FakeParameters {
+        root: PathBuf,
+    }
+
+    impl FakeParameters {
+        fn new() -> FakeParameters {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let root = std::env::temp_dir().join(format!("xnuhost-udmabuf-{}-{serial}-{nonce}", std::process::id()));
+            fs::create_dir(&root).expect("create the fake udmabuf parameter directory");
+            FakeParameters { root }
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.root.join(name)
+        }
+
+        fn manifest(&self) -> PathBuf {
+            self.root.join("ownership-manifest")
+        }
+
+        fn set(&self, name: &str, value: u64) {
+            fs::write(self.path(name), value.to_string()).expect("write the fake udmabuf parameter");
+        }
+
+        fn get(&self, name: &str) -> u64 {
+            fs::read_to_string(self.path(name))
+                .expect("read the fake udmabuf parameter")
+                .trim()
+                .parse()
+                .expect("parse the fake udmabuf parameter")
+        }
+
+        fn set_mtime(&self, name: &str) {
+            let file = fs::OpenOptions::new().write(true).open(self.path(name)).expect("open the fake parameter");
+            file.set_times(FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(MTIME_SENTINEL)))
+                .expect("set the fake parameter's mtime");
+        }
+
+        fn mtime(&self, name: &str) -> SystemTime {
+            fs::metadata(self.path(name)).expect("stat the fake parameter").modified().expect("mtime")
+        }
+    }
+
+    impl Drop for FakeParameters {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn udmabuf_limits_restore_originals_on_drop() {
+        let parameters = FakeParameters::new();
+        parameters.set("list_limit", 1024);
+        parameters.set("size_limit_mb", 64);
+
+        let limits = UdmabufLimits::raise_in(&parameters.root, test_log, Some(&parameters.manifest()));
+        assert_eq!(parameters.get("list_limit"), UDMABUF_LIST_LIMIT);
+        assert_eq!(parameters.get("size_limit_mb"), UDMABUF_SIZE_LIMIT_MB);
+
+        drop(limits);
+        assert_eq!(parameters.get("list_limit"), 1024);
+        assert_eq!(parameters.get("size_limit_mb"), 64);
+    }
+
+    #[test]
+    fn udmabuf_limits_do_not_rewrite_unchanged_or_higher_values() {
+        let parameters = FakeParameters::new();
+        parameters.set("list_limit", UDMABUF_LIST_LIMIT);
+        parameters.set("size_limit_mb", UDMABUF_SIZE_LIMIT_MB + 1);
+        parameters.set_mtime("list_limit");
+        parameters.set_mtime("size_limit_mb");
+        let list_mtime = parameters.mtime("list_limit");
+        let size_mtime = parameters.mtime("size_limit_mb");
+
+        let limits = UdmabufLimits::raise_in(&parameters.root, test_log, Some(&parameters.manifest()));
+        assert!(limits.changed.is_empty());
+        assert_eq!(parameters.mtime("list_limit"), list_mtime);
+        assert_eq!(parameters.mtime("size_limit_mb"), size_mtime);
+
+        drop(limits);
+        assert_eq!(parameters.mtime("list_limit"), list_mtime);
+        assert_eq!(parameters.mtime("size_limit_mb"), size_mtime);
+    }
+
+    #[test]
+    fn udmabuf_limits_leave_a_value_changed_by_someone_else_alone() {
+        let parameters = FakeParameters::new();
+        parameters.set("list_limit", 1024);
+        parameters.set("size_limit_mb", 64);
+
+        let mut limits = UdmabufLimits::raise_in(&parameters.root, test_log, Some(&parameters.manifest()));
+        parameters.set("list_limit", 4096);
+        limits.restore();
+
+        assert_eq!(parameters.get("list_limit"), 4096);
+        assert_eq!(parameters.get("size_limit_mb"), 64);
+        drop(limits);
+        assert_eq!(parameters.get("list_limit"), 4096);
+    }
+
+    #[test]
+    fn owned_udmabuf_limits_keep_a_failed_restore_pending_for_a_retry() {
+        let parameters = FakeParameters::new();
+        parameters.set("list_limit", 1024);
+        parameters.set("size_limit_mb", 64);
+
+        let mut slot = Some(UdmabufLimits::raise_in(&parameters.root, test_log, Some(&parameters.manifest())));
+        let list_path = parameters.path("list_limit");
+        // A directory at the parameter's path is readable as a path but not as a number: the
+        // restore fails without changing the value the guard owns.
+        fs::remove_file(&list_path).expect("remove the fake list limit");
+        fs::create_dir(&list_path).expect("replace the fake list limit with a directory");
+
+        restore_udmabuf_limits(&mut slot);
+        assert!(slot.as_ref().expect("the failed restore kept its owner").restore_pending());
+        assert_eq!(parameters.get("size_limit_mb"), 64);
+
+        fs::remove_dir(&list_path).expect("remove the fake list limit directory");
+        fs::write(&list_path, UDMABUF_LIST_LIMIT.to_string()).expect("restore the fake list limit's target");
+        restore_udmabuf_limits(&mut slot);
+        assert!(slot.is_none());
+        assert_eq!(parameters.get("list_limit"), 1024);
+        assert_eq!(parameters.get("size_limit_mb"), 64);
+    }
+
+    #[test]
+    fn udmabuf_limits_restore_is_idempotent() {
+        let parameters = FakeParameters::new();
+        parameters.set("list_limit", 1024);
+        parameters.set("size_limit_mb", 64);
+
+        let mut limits = UdmabufLimits::raise_in(&parameters.root, test_log, Some(&parameters.manifest()));
+        limits.restore();
+        assert_eq!(parameters.get("list_limit"), 1024);
+        assert_eq!(parameters.get("size_limit_mb"), 64);
+        assert!(limits.changed.is_empty());
+
+        parameters.set_mtime("list_limit");
+        parameters.set_mtime("size_limit_mb");
+        let list_mtime = parameters.mtime("list_limit");
+        let size_mtime = parameters.mtime("size_limit_mb");
+        limits.restore();
+        assert_eq!(parameters.mtime("list_limit"), list_mtime);
+        assert_eq!(parameters.mtime("size_limit_mb"), size_mtime);
+
+        drop(limits);
+        assert_eq!(parameters.mtime("list_limit"), list_mtime);
+        assert_eq!(parameters.mtime("size_limit_mb"), size_mtime);
+    }
+
+    #[test]
+    fn udmabuf_manifest_records_the_exact_nondefault_originals() {
+        let parameters = FakeParameters::new();
+        parameters.set("list_limit", 4096);
+        parameters.set("size_limit_mb", 32);
+
+        let limits = UdmabufLimits::raise_in(&parameters.root, test_log, Some(&parameters.manifest()));
+        assert!(limits.usable());
+        assert_eq!(
+            fs::read_to_string(parameters.manifest()).expect("read the ownership manifest"),
+            "oneios-udmabuf-v1\nlist_limit 4096 1048576\nsize_limit_mb 32 256\n"
+        );
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &fs::metadata(parameters.manifest()).expect("stat the ownership manifest").permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600, "the ownership manifest must be mode 0600");
+
+        drop(limits);
+        assert_eq!(parameters.get("list_limit"), 4096);
+        assert_eq!(parameters.get("size_limit_mb"), 32);
+        assert!(!parameters.manifest().exists());
+    }
+
+    #[test]
+    fn udmabuf_manifest_failure_leaves_every_global_value_unchanged() {
+        let parameters = FakeParameters::new();
+        parameters.set("list_limit", 1024);
+        parameters.set("size_limit_mb", 64);
+        let missing_parent = parameters.root.join("missing").join("ownership-manifest");
+
+        let limits = UdmabufLimits::raise_in(&parameters.root, test_log, Some(&missing_parent));
+        assert!(!limits.usable());
+        assert_eq!(parameters.get("list_limit"), 1024);
+        assert_eq!(parameters.get("size_limit_mb"), 64);
+        assert!(!missing_parent.exists());
+    }
+
+    #[test]
+    fn a_failed_manifest_removal_stays_retryable() {
+        let parameters = FakeParameters::new();
+        parameters.set("list_limit", 1024);
+        parameters.set("size_limit_mb", 64);
+        let mut slot = Some(UdmabufLimits::raise_in(&parameters.root, test_log, Some(&parameters.manifest())));
+        assert!(parameters.manifest().exists());
+
+        // Removing a file needs write permission on its directory. The values
+        // restore, but the ownership record cannot be removed yet, so the
+        // finalization must remain unsuccessful and keep its owner for a retry.
+        fs::set_permissions(&parameters.root, std::os::unix::fs::PermissionsExt::from_mode(0o500))
+            .expect("make the manifest directory read-only");
+        assert!(!restore_udmabuf_limits(&mut slot), "a manifest that remains is not a successful finalization");
+        assert!(slot.is_some(), "the finalizer must keep its owner while the manifest remains");
+        assert!(parameters.manifest().exists(), "the ownership manifest must remain for a retry");
+
+        fs::set_permissions(&parameters.root, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("make the manifest directory writable again");
+        assert!(restore_udmabuf_limits(&mut slot), "the next attempt must remove the ownership manifest");
+        assert!(slot.is_none(), "a completed finalization must release its owner");
+        assert!(!parameters.manifest().exists());
+        assert_eq!(parameters.get("list_limit"), 1024);
+        assert_eq!(parameters.get("size_limit_mb"), 64);
+    }
+
+    #[test]
+    fn an_ambiguous_raise_that_reached_the_target_stays_owned() {
+        let parameters = FakeParameters::new();
+        let io = Arc::new(FakeIo::new(&[("list_limit", 1024), ("size_limit_mb", 64)]));
+        io.script(
+            "list_limit",
+            vec![
+                FakeOp::Read(Some("1024".to_owned())),
+                FakeOp::Write { fail: true, after: Some(UDMABUF_LIST_LIMIT.to_string()) },
+                FakeOp::Read(Some(UDMABUF_LIST_LIMIT.to_string())),
+            ],
+        );
+        io.script(
+            "size_limit_mb",
+            vec![
+                FakeOp::Read(Some("64".to_owned())),
+                FakeOp::Write { fail: true, after: Some(UDMABUF_SIZE_LIMIT_MB.to_string()) },
+                FakeOp::Read(Some(UDMABUF_SIZE_LIMIT_MB.to_string())),
+            ],
+        );
+
+        let mut limits = UdmabufLimits::raise_in_with_io(
+            &parameters.root,
+            test_log,
+            Some(&parameters.manifest()),
+            Box::new(io.clone()),
+        );
+        assert!(limits.usable());
+        assert_eq!(limits.changed.len(), 2, "a target reached by an ambiguous write is still owned");
+        assert!(parameters.manifest().exists(), "the ownership manifest must remain for the restore");
+
+        assert!(limits.restore());
+        assert_eq!(io.value("list_limit"), "1024");
+        assert_eq!(io.value("size_limit_mb"), "64");
+        assert!(!parameters.manifest().exists());
+    }
+
+    #[test]
+    fn a_limit_that_did_not_reach_its_target_is_not_usable() {
+        let parameters = FakeParameters::new();
+        let io = Arc::new(FakeIo::new(&[("list_limit", 1024), ("size_limit_mb", 64)]));
+        io.script(
+            "list_limit",
+            vec![
+                FakeOp::Read(Some("1024".to_owned())),
+                FakeOp::Write { fail: false, after: Some("1024".to_owned()) },
+                FakeOp::Read(Some("1024".to_owned())),
+            ],
+        );
+        io.script(
+            "size_limit_mb",
+            vec![
+                FakeOp::Read(Some("64".to_owned())),
+                FakeOp::Write { fail: false, after: Some("64".to_owned()) },
+                FakeOp::Read(Some("64".to_owned())),
+            ],
+        );
+
+        let limits = UdmabufLimits::raise_in_with_io(
+            &parameters.root,
+            test_log,
+            Some(&parameters.manifest()),
+            Box::new(io.clone()),
+        );
+        assert!(!limits.usable(), "a limit that was not raised cannot select the Mali renderer");
+        assert!(limits.changed.is_empty());
+        assert!(!parameters.manifest().exists());
+        assert_eq!(io.value("list_limit"), "1024");
+        assert_eq!(io.value("size_limit_mb"), "64");
+    }
+
+    #[test]
+    fn an_unexpected_raise_stays_pending_but_is_not_usable() {
+        let parameters = FakeParameters::new();
+        let io = Arc::new(FakeIo::new(&[("list_limit", 1024), ("size_limit_mb", 64)]));
+        io.script(
+            "list_limit",
+            vec![
+                FakeOp::Read(Some("1024".to_owned())),
+                FakeOp::Write { fail: false, after: Some("4096".to_owned()) },
+                FakeOp::Read(Some("4096".to_owned())),
+            ],
+        );
+        io.script(
+            "size_limit_mb",
+            vec![
+                FakeOp::Read(Some("64".to_owned())),
+                FakeOp::Write { fail: false, after: Some("64".to_owned()) },
+                FakeOp::Read(Some("64".to_owned())),
+            ],
+        );
+
+        let mut limits = UdmabufLimits::raise_in_with_io(
+            &parameters.root,
+            test_log,
+            Some(&parameters.manifest()),
+            Box::new(io.clone()),
+        );
+        assert!(!limits.usable(), "an unexpected value cannot select the Mali renderer");
+        assert_eq!(limits.changed.len(), 1, "the uncertain value remains owned for a later check");
+        assert!(parameters.manifest().exists());
+
+        assert!(!limits.restore(), "an uncertain value remains pending for a later check");
+        assert_eq!(io.value("list_limit"), "4096", "an uncertain value is not overwritten");
+        assert!(parameters.manifest().exists(), "the uncertain ownership record must remain");
+
+        io.set("list_limit", UDMABUF_LIST_LIMIT);
+        assert!(limits.restore(), "the exact target resolves the uncertain ownership");
+        assert_eq!(io.value("list_limit"), "1024");
+        assert_eq!(io.value("size_limit_mb"), "64");
+        assert!(!parameters.manifest().exists());
+    }
+
+    #[test]
+    fn a_non_numeric_restore_value_is_ownership_lost() {
+        let parameters = FakeParameters::new();
+        let io = Arc::new(FakeIo::new(&[("list_limit", 1024), ("size_limit_mb", 64)]));
+        io.script(
+            "list_limit",
+            vec![
+                FakeOp::Read(Some("1024".to_owned())),
+                FakeOp::Write { fail: false, after: Some(UDMABUF_LIST_LIMIT.to_string()) },
+                FakeOp::Read(Some(UDMABUF_LIST_LIMIT.to_string())),
+                // A later owner replaced the number with text. Ownership cannot
+                // be proven, so this matches the shell fallback: leave it alone.
+                FakeOp::Read(Some("later-owner".to_owned())),
+            ],
+        );
+
+        let mut limits = UdmabufLimits::raise_in_with_io(
+            &parameters.root,
+            test_log,
+            Some(&parameters.manifest()),
+            Box::new(io.clone()),
+        );
+        assert!(limits.usable());
+        assert!(limits.restore(), "the non-numeric value is ownership lost, not a pending retry");
+        assert!(!limits.restore_pending());
+        assert!(!parameters.manifest().exists());
+        assert_eq!(io.value("size_limit_mb"), "64");
+    }
+
+    #[test]
+    fn an_unreadable_raise_stays_owned_and_is_not_usable() {
+        let parameters = FakeParameters::new();
+        let io = Arc::new(FakeIo::new(&[("list_limit", 1024), ("size_limit_mb", 64)]));
+        io.script(
+            "list_limit",
+            vec![
+                FakeOp::Read(Some("1024".to_owned())),
+                FakeOp::Write { fail: false, after: Some(UDMABUF_LIST_LIMIT.to_string()) },
+                FakeOp::Read(None),
+            ],
+        );
+        io.script(
+            "size_limit_mb",
+            vec![
+                FakeOp::Read(Some("64".to_owned())),
+                FakeOp::Write { fail: false, after: Some("64".to_owned()) },
+                FakeOp::Read(Some("64".to_owned())),
+            ],
+        );
+
+        let limits = UdmabufLimits::raise_in_with_io(
+            &parameters.root,
+            test_log,
+            Some(&parameters.manifest()),
+            Box::new(io.clone()),
+        );
+        assert!(!limits.usable(), "an unreadable value cannot select the Mali renderer");
+        assert_eq!(limits.changed.len(), 1, "an unreadable value remains owned for a later check");
+        assert!(parameters.manifest().exists());
+
+        drop(limits);
+        assert_eq!(io.value("list_limit"), "1024");
+        assert_eq!(io.value("size_limit_mb"), "64");
+        assert!(!parameters.manifest().exists());
+    }
+
+    #[test]
+    fn the_installed_manifest_has_exactly_mode_0600() {
+        let parameters = FakeParameters::new();
+        let plans = [ChangedLimit {
+            name: "list_limit",
+            original: 1024,
+            target: UDMABUF_LIST_LIMIT,
+            state: LimitState::Uncertain,
+        }];
+        write_udmabuf_manifest(&parameters.manifest(), &plans).expect("write the ownership manifest");
+
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &fs::metadata(parameters.manifest()).expect("stat the ownership manifest").permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600, "the installed manifest must have exactly mode 0600");
+        assert_eq!(
+            fs::read_to_string(parameters.manifest()).expect("read the ownership manifest"),
+            "oneios-udmabuf-v1\nlist_limit 1024 1048576\n"
+        );
+    }
+
+    #[test]
+    fn a_failed_restore_read_back_and_a_failed_restore_write_stay_pending() {
+        let parameters = FakeParameters::new();
+        let io = Arc::new(FakeIo::new(&[("list_limit", 1024), ("size_limit_mb", 64)]));
+        io.script(
+            "list_limit",
+            vec![
+                FakeOp::Read(Some("1024".to_owned())),
+                FakeOp::Write { fail: false, after: None },
+                FakeOp::Read(Some(UDMABUF_LIST_LIMIT.to_string())),
+                // The restore writes the original, but its read-back fails.
+                FakeOp::Read(Some(UDMABUF_LIST_LIMIT.to_string())),
+                FakeOp::Write { fail: false, after: None },
+                FakeOp::Read(None),
+            ],
+        );
+        io.script(
+            "size_limit_mb",
+            vec![
+                FakeOp::Read(Some("64".to_owned())),
+                FakeOp::Write { fail: false, after: None },
+                FakeOp::Read(Some(UDMABUF_SIZE_LIMIT_MB.to_string())),
+                FakeOp::Read(Some(UDMABUF_SIZE_LIMIT_MB.to_string())),
+                FakeOp::Write { fail: true, after: None },
+            ],
+        );
+
+        let mut limits = UdmabufLimits::raise_in_with_io(
+            &parameters.root,
+            test_log,
+            Some(&parameters.manifest()),
+            Box::new(io.clone()),
+        );
+        assert!(!limits.restore(), "both failed restores must remain pending");
+        assert_eq!(limits.changed.len(), 2);
+        assert!(parameters.manifest().exists());
+
+        // The next attempt observes the list limit's original and retries the
+        // size limit's failed write. Both are then complete.
+        assert!(limits.restore());
+        assert!(limits.changed.is_empty());
+        assert_eq!(io.value("list_limit"), "1024");
+        assert_eq!(io.value("size_limit_mb"), "64");
+        assert!(!parameters.manifest().exists());
+    }
 }

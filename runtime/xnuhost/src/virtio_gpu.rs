@@ -1304,6 +1304,14 @@ impl Lanes {
     }
 }
 
+/// The result of the renderer's finalization. `done` means the workers have stopped and the
+/// renderer has been finalized at least once; `ok` says whether the last attempt completed.
+#[derive(Default)]
+struct FinalizeState {
+    done: bool,
+    ok: bool,
+}
+
 /// The virtio-gpu device.
 pub struct Gpu {
     width: u32,
@@ -1324,6 +1332,12 @@ pub struct Gpu {
     gen: AtomicU64,
     /// set by [`shutdown`] so fast/slow worker threads stop accepting commands, tear down contexts, and exit cleanly
     stopping: AtomicBool,
+    /// The number of 3D workers that can still call the renderer.
+    workers: AtomicU32,
+    /// The renderer's finalization state, completed by the last worker to leave.
+    finalize_state: Mutex<FinalizeState>,
+    /// Notified when the last worker leaves and when finalization changes.
+    finalize_cv: Condvar,
     /// eventfd: the control queue was kicked (written from the trap handler)
     wake: Option<OwnedFd>,
     dev: OnceLock<Weak<Virtio<Gpu>>>,
@@ -1408,6 +1422,21 @@ impl Core {
 impl Gpu {
     fn dev(&self) -> Option<Arc<Virtio<Gpu>>> {
         self.dev.get()?.upgrade()
+    }
+
+    /// Called by each worker as it leaves. The last one finalizes the renderer, so the global
+    /// resources it owns cannot be released while another worker is still using them.
+    fn worker_finished(&self) {
+        let left = self.workers.fetch_sub(1, Ordering::AcqRel);
+        if left != 1 {
+            return;
+        }
+        let mut state = lock(&self.finalize_state);
+        if !state.done {
+            state.ok = self.b.as_deref().is_none_or(|b| b.finalize());
+            state.done = true;
+        }
+        self.finalize_cv.notify_all();
     }
 
     /// The display's pixels (display-format=): what a resource's host copy and a blob's flush are written in.
@@ -2721,8 +2750,21 @@ fn preflight_blob_request_with(request: &[u8], ram_contains: impl Fn(Entry) -> b
     (total >= size).then_some(entries)
 }
 
+/// Marks one 3D worker as gone. The last worker finalizes the renderer, after neither worker can
+/// still be inside a renderer call.
+struct WorkerExit<'a> {
+    gpu: &'a Gpu,
+}
+
+impl Drop for WorkerExit<'_> {
+    fn drop(&mut self) {
+        self.gpu.worker_finished();
+    }
+}
+
 fn slow_worker(dev: Arc<Virtio<Gpu>>) {
     let g = dev.device();
+    let _exit = WorkerExit { gpu: g };
     loop {
         let job = {
             let mut l = lock(&g.lanes);
@@ -2779,6 +2821,7 @@ fn slow_worker(dev: Arc<Virtio<Gpu>>) {
 
 fn worker(dev: Arc<Virtio<Gpu>>) {
     let g = dev.device();
+    let _exit = WorkerExit { gpu: g };
     let wake = g.wake.as_ref().expect("the 3D device's eventfd").as_raw_fd();
     let mut iov = vec![Viov::EMPTY; WORKER_IOV];
     loop {
@@ -3016,6 +3059,44 @@ fn create_in_modes(
     prepare_blobs: bool,
     offload_frames: bool,
 ) -> Option<GpuDev> {
+    create_in_modes_with_spawner(
+        registry,
+        base,
+        spi,
+        width,
+        height,
+        b,
+        board,
+        prepare_blobs,
+        offload_frames,
+        spawn_gpu_worker,
+    )
+}
+
+/// Starts one virtio-gpu worker. The slow lane is separate because it owns the
+/// expensive blob and context operations.
+fn spawn_gpu_worker(dev: Arc<Virtio<Gpu>>, slow: bool) -> std::io::Result<()> {
+    let builder = std::thread::Builder::new();
+    if slow {
+        builder.spawn(move || slow_worker(dev)).map(|_| ())
+    } else {
+        builder.spawn(move || worker(dev)).map(|_| ())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_in_modes_with_spawner(
+    registry: &virtio::Registry,
+    base: u64,
+    spi: u32,
+    width: u32,
+    height: u32,
+    b: Option<Box<dyn Gpu3d>>,
+    board: Arc<dyn Board>,
+    prepare_blobs: bool,
+    offload_frames: bool,
+    mut spawn: impl FnMut(Arc<Virtio<Gpu>>, bool) -> std::io::Result<()>,
+) -> Option<GpuDev> {
     let three_d = b.is_some();
     let wake = if three_d {
         // SAFETY: a new eventfd of ours.
@@ -3063,6 +3144,9 @@ fn create_in_modes(
         fast_cv: Condvar::new(),
         gen: AtomicU64::new(0),
         stopping: AtomicBool::new(false),
+        workers: AtomicU32::new(if three_d { 2 } else { 0 }),
+        finalize_state: Mutex::new(FinalizeState::default()),
+        finalize_cv: Condvar::new(),
         wake,
         dev: OnceLock::new(),
         done: OnceLock::new(),
@@ -3094,9 +3178,35 @@ fn create_in_modes(
                 d.device().retire(ctx, Some(ring), fence)
             }
         }));
-        let (d1, d2) = (dev.clone(), dev.clone());
-        std::thread::Builder::new().spawn(move || worker(d1)).ok()?;
-        std::thread::Builder::new().spawn(move || slow_worker(d2)).ok()?;
+        if let Err(e) = spawn(dev.clone(), false) {
+            // Neither worker exists. Quiesce and finalize the renderer before the failed
+            // device creation returns; its ownership record stays for the shell fallback if
+            // the final restore cannot finish.
+            logi!("gpu: cannot start the fast worker: {e}");
+            b.shutdown();
+            g.stopping.store(true, Ordering::Release);
+            g.wake(false);
+            g.worker_finished();
+            g.worker_finished();
+            if !finalize(&dev) {
+                logi!("gpu: the renderer finalization is pending after the fast-worker spawn failure");
+            }
+            return None;
+        }
+        if let Err(e) = spawn(dev.clone(), true) {
+            // The fast worker exists, but there is no slow worker. Quiesce the renderer,
+            // stop the fast worker, release the missing slot, and wait until it has left
+            // before the renderer is finalized.
+            logi!("gpu: cannot start the slow worker: {e}");
+            b.shutdown();
+            g.stopping.store(true, Ordering::Release);
+            g.wake(false);
+            g.worker_finished();
+            if !finalize(&dev) {
+                logi!("gpu: the renderer finalization is pending after the slow-worker spawn failure");
+            }
+            return None;
+        }
     }
     Some(dev)
 }
@@ -3106,10 +3216,12 @@ fn create_in_modes(
 /// idempotent `teardown()` as soon as it returns).
 pub fn shutdown(dev: &GpuDev) {
     let g = dev.device();
-    g.stopping.store(true, Ordering::Release);
+    // Quiesce the renderer before a worker can observe `stopping` and leave: the last
+    // worker finalizes the renderer as it exits, so shutdown must always come first.
     if let Some(b) = g.b.as_deref() {
         b.shutdown();
     }
+    g.stopping.store(true, Ordering::Release);
     {
         let mut l = lock(&g.lanes);
         let dropped = l.slow.len() as u64;
@@ -3126,6 +3238,39 @@ pub fn shutdown(dev: &GpuDev) {
             g.teardown(&mut c);
         }
     }
+}
+
+/// Finalizes the renderer after its 3D workers have stopped.
+///
+/// This waits up to five seconds for a worker that is returning from a host ioctl. It never
+/// restores a renderer-scoped global while a worker can still use it. `false` means that the
+/// workers did not stop, or that the renderer's finalization still needs a retry; a caller must
+/// not exec a replacement process in that case.
+pub fn finalize(dev: &GpuDev) -> bool {
+    let g = dev.device();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut state = lock(&g.finalize_state);
+    while g.workers.load(Ordering::Acquire) != 0 {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let (next, timeout) = g.finalize_cv.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner());
+        state = next;
+        if timeout.timed_out() && g.workers.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+    }
+    if !state.done {
+        state.ok = g.b.as_deref().is_none_or(|b| b.finalize());
+        state.done = true;
+    } else if !state.ok {
+        // The last worker made one attempt. A failed restore remains owned by the renderer and
+        // can be retried before the process is replaced.
+        state.ok = g.b.as_deref().is_none_or(|b| b.finalize());
+    }
+    g.finalize_cv.notify_all();
+    state.ok
 }
 
 /// Test hook: waits until the 3D device's workers have drained the queues or shutdown begins.

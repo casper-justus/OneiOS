@@ -902,6 +902,13 @@ pub fn main() -> i32 {
     let placed = match s.boot(&mut config) {
         Ok(p) => p,
         Err(BootFailed) => {
+            // A later setup step can fail after the 3D device was created. Stop its workers and
+            // finalize the renderer before the process exits; its Rust destructors do not run on
+            // the setup error path.
+            if let Some(gpu) = s.gpu.take() {
+                crate::virtio_gpu::shutdown(&gpu);
+                let _ = crate::virtio_gpu::finalize(&gpu);
+            }
             task::shutdown();
             input::stop(); // the touchscreen's grab (touch-exclusive), released here too, not only by the exit
             return EXIT_SETUP;
@@ -910,6 +917,10 @@ pub fn main() -> i32 {
     let config: &'static Config = CONFIG.get_or_init(|| config);
     let block = cpu::vcpu(0).cpu.as_ptr() as u64;
     if cpu::start(0, placed.entry_va, placed.args_va, hostcalls_vector(), block).is_err() {
+        if let Some(gpu) = s.gpu.take() {
+            crate::virtio_gpu::shutdown(&gpu);
+            let _ = crate::virtio_gpu::finalize(&gpu);
+        }
         task::shutdown();
         input::stop();
         return EXIT_SETUP;
@@ -1112,8 +1123,16 @@ fn end_session() -> i32 {
     // Halt vCPUs, disarm POSIX timers, stop virtio-gpu workers, and tear down KGSL contexts BEFORE closing bridges
     // or syncing disks so neither vCPUs nor GPU workers keep pinning the SoC during shutdown.
     cpu::stop_all();
+    let mut gpu_finalized = true;
     if let Some(gpu) = xh_core::thread::lock(&GPU).take() {
         crate::virtio_gpu::shutdown(&gpu);
+        // The renderer owns global udmabuf limits. Do not exec a replacement process until its
+        // workers have stopped and those limits have been restored (or the ownership handoff
+        // has made the failure safe for the shell return).
+        gpu_finalized = crate::virtio_gpu::finalize(&gpu);
+        if !gpu_finalized {
+            loge!("gpu: the renderer did not finalize; the guest restart is not safe");
+        }
     }
     oneencoder::backend_helper::stop(); // the encoder helper, also one that hangs in MediaCodec
     task::shutdown();
@@ -1135,7 +1154,13 @@ fn end_session() -> i32 {
         session_file("return.request", "the guest asked to return\n");
     }
     if request.reason == XH_HALT_RESTART {
-        guest_restart(ARGV.get().map_or(&[][..], |a| a.as_slice())); // returns only if it could not
+        if gpu_finalized {
+            guest_restart(ARGV.get().map_or(&[][..], |a| a.as_slice())); // returns only if it could not
+        } else {
+            // The replacement would inherit raised global limits and lose the failed renderer's
+            // retry state. Let the shell return finish the way back instead.
+            loge!("restart: skipped because the GPU renderer did not finalize");
+        }
     }
     let code = exit_code();
     logi!("exit {}", code);

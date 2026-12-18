@@ -53,6 +53,14 @@ fn motion_boot_arg_on(boot_args: &str) -> bool {
     boot_args.split_whitespace().any(|w| w.starts_with("oneios-motion=") && w != "oneios-motion=0")
 }
 
+/// Whether the selected 3D Mali path owns the global udmabuf limits.
+///
+/// A 2D session must not change them: they are global to One UI, not renderer-private. KGSL's
+/// path never uses the Mali renderer's raised limits either.
+fn mali_udmabuf_limits_needed(gpu: Gpu, kgsl: bool) -> bool {
+    !kgsl && gpu != Gpu::TwoD
+}
+
 /// The video encoder's media pool (runtime/bridges/encoder): the V4L2 OUTPUT (NV12) and CAPTURE (bitstream) buffers
 /// the guest maps. 48 MiB fits 1080p-class widget/screenshot snapshots across the device's session slots; with the 8
 /// MiB GPU pool it stays under the hosted kernel's 64 MiB mappable-pool bound (the RAM layout below).
@@ -785,18 +793,59 @@ impl Session {
                 gpu3d_amdgpu::Choice::Kgsl => {
                     // A Mali host (the SM-A175F's MT6789: no KGSL, no amdgpu node): the Mali renderer over
                     // kbase when its self-test passes (gpu3d_mali; the guest is told with oneios-gpu-mali=1).
-                    crate::gpu3d_mali::raise_udmabuf_list_limit();
-                    let mali_tested = !kgsl
-                        && config.gpu != Gpu::TwoD
-                        && crate::gpu3d_mali::available()
-                        && match crate::gpu3d_mali::selftest::run(gpu_log) {
-                            Ok(()) => true,
-                            Err(why) => {
-                                logi!("gpu: mali self-test failed ({why}); not the Mali renderer");
-                                false
+                    // The global udmabuf limits are raised only on this 3D path, after Mali is known to be
+                    // available and immediately before its self-test. The guard restores them if the
+                    // self-test fails; a successful renderer owns them until shutdown or drop.
+                    let mali_path = mali_udmabuf_limits_needed(config.gpu, kgsl);
+                    // Reserve the Mali boot argument before changing any global limit. The
+                    // original string is kept until the renderer is open, so a failed open cannot
+                    // leave the guest claiming a backend that was never selected.
+                    let mali_boot_args = if mali_path {
+                        let mut args = config.boot_args.clone();
+                        match add_boot_arg(&mut args, "oneios-gpu-mali=1") {
+                            Ok(()) => Some(args),
+                            Err(_) => {
+                                fail("no room in the boot arguments for oneios-gpu-mali=1".into())?;
+                                None
                             }
-                        };
-                    if mali_tested {
+                        }
+                    } else {
+                        None
+                    };
+                    let udmabuf_limits = if mali_path && mali_boot_args.is_some() && crate::gpu3d_mali::available() {
+                        let manifest = (!config.session.is_empty()).then(|| {
+                            std::path::PathBuf::from(&config.session).join(crate::gpu3d_mali::UDMABUF_OWNERSHIP_FILE)
+                        });
+                        let mut limits =
+                            crate::gpu3d_mali::UdmabufLimits::raise_with_manifest(gpu_log, manifest.as_deref());
+                        if !limits.usable() {
+                            if !limits.restore_with_retry() {
+                                loge!(
+                                    "gpu: mali: the global udmabuf restore is pending; aborting the session for the return's ownership manifest"
+                                );
+                                return Err(BootFailed);
+                            }
+                            logi!("gpu: mali: the required global udmabuf limits were not established; not the Mali renderer");
+                            None
+                        } else {
+                            match crate::gpu3d_mali::selftest::run(gpu_log) {
+                                Ok(()) => Some(limits),
+                                Err(why) => {
+                                    if !limits.restore_with_retry() {
+                                        loge!(
+                                            "gpu: mali: the global udmabuf restore is pending; aborting the session for the return's ownership manifest"
+                                        );
+                                        return Err(BootFailed);
+                                    }
+                                    logi!("gpu: mali self-test failed ({why}); not the Mali renderer");
+                                    None
+                                }
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(udmabuf_limits) = udmabuf_limits {
                         // The memfd's offset 0 (guest phys fd_phys = phys - head) in this process: the
                         // window mapping's base minus the head below the window (mem.rs).
                         let ram_host = (m.host as usize).wrapping_sub(m.head as usize) as *mut u8;
@@ -809,12 +858,20 @@ impl Session {
                             phys + window,
                             pool_bytes,
                             gpu_log,
+                            udmabuf_limits,
                         ) {
-                            Err(why) => fail(why)?,
-                            Ok(_) if add_boot_arg(&mut config.boot_args, "oneios-gpu-mali=1").is_err() => {
-                                fail("no room in the boot arguments for oneios-gpu-mali=1".into())?
+                            Err(why) if why.udmabuf_restore_pending => {
+                                loge!(
+                                    "gpu: mali: {}; the global udmabuf restore is pending; aborting the session for the return's ownership manifest",
+                                    why.why
+                                );
+                                return Err(BootFailed);
                             }
+                            Err(why) => fail(why.why)?,
                             Ok(g) => {
+                                if let Some(args) = mali_boot_args {
+                                    config.boot_args = args;
+                                }
                                 logi!(
                                     "gpu: 3D on mali ({}): the self-test passed; {}",
                                     crate::gpu3d_mali::NODE,
@@ -1522,6 +1579,15 @@ fn clear_cache(start: *mut u8, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_3d_mali_path_owns_the_global_udmabuf_limits() {
+        assert!(mali_udmabuf_limits_needed(Gpu::Auto, false));
+        assert!(mali_udmabuf_limits_needed(Gpu::ThreeD, false));
+        assert!(!mali_udmabuf_limits_needed(Gpu::TwoD, false));
+        assert!(!mali_udmabuf_limits_needed(Gpu::Auto, true));
+        assert!(!mali_udmabuf_limits_needed(Gpu::ThreeD, true));
+    }
 
     #[test]
     fn shipped_tree_merge() {

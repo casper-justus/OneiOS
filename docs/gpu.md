@@ -126,7 +126,7 @@ Without `external/virglrenderer` the crate still builds (`drm2kgsl_sys::AVAILABL
   `BIND_RANGES`. A blob that fits is one udmabuf, as before. The limits used are the kernel's
   (`/sys/module/udmabuf/parameters`), but never more than 64 MiB and 1024, so the PC splits as the phone does; not
   readable means the defaults. xnuhost logs them at start (`guest pages in udmabufs of up to 64 MiB and 1024 runs`).
-  Nothing in the kernel is changed for this (section 4.2 has why not).
+  The generic KGSL path changes nothing in the kernel for this (section 4.2 has why not).
   **When the kernel refuses one with ENOMEM** (2026-11-22, ported from `YumikoHayamato/OneiOS` 51124a6): a kernel before
   6.10 keeps a udmabuf's page array in one kmalloc, 8 bytes a page, so a 64 MiB udmabuf needs 128 KiB of contiguous
   memory (order 5); under fragmentation that fails although RAM is free (dmesg `page allocation failure: order:5`).
@@ -141,6 +141,43 @@ Without `external/virglrenderer` the crate still builds (`drm2kgsl_sys::AVAILABL
   closing `/dev/udmabuf` per blob and sizes `UdmabufList` to `entries.len().min(max_runs)`; `gpu3d_kgsl.rs` moves a
   single-chunk blob's `OwnedFd` directly into `resource_dmabuf` / `set_guest_blob_chunks` instead of cloning and closing
   the original; and `tools/gpuctl.rs` checks `rsp_size <= SHMEM_BYTES - rsp_at` before copying shmem responses.
+- **The Galaxy A17 Mali exception (`gpu3d_mali.rs`).** The A17's kbase renderer
+  imports a guest BO as one udmabuf. Its fragmented render target has about 2000
+  page runs and its workspace is 128 MiB, so the Mali path raises the kernel's
+  global `list_limit` to 1,048,576 and `size_limit_mb` to 256. These are global
+  to One UI, not renderer-private. The limits are raised only on the 3D Mali
+  path, immediately before its self-test; a failed self-test restores them and
+  a 2D session changes neither value. The Mali boot argument is reserved
+  before either global changes, and an unverified target never selects the
+  renderer. Before changing a global value, `UdmabufLimits::raise_with_manifest`
+  atomically records the exact original and intended target in the root-owned,
+  mode-0600 `session/udmabuf-limits` manifest. Its v1 grammar is exactly one
+  header line, then either or both records in this order, each with one ASCII
+  space between fields and one final LF per line:
+  `oneios-udmabuf-v1`, `list_limit <original> 1048576`, and
+  `size_limit_mb <original> 256`. CR, NUL, tabs, duplicate records, another
+  order, another target, and a missing or extra final LF are rejected. This is
+  the exact ownership handoff to the return after a SIGKILL; the switch keeps
+  no separate time-of-switch snapshot. After both virtio-gpu workers have
+  stopped, the renderer's
+  finalizer restores a value only when it still reads the target, writes the
+  original and reads it back. A failed or uncertain Rust restore stays
+  pending for a retry; an unexpected post-write value is never overwritten.
+  A current value that no longer parses as a number is ownership lost, is left
+  alone, and releases the manifest, matching the shell fallback.
+  A manifest that cannot be removed also keeps finalization unsuccessful, and
+  the iOS guest restart is refused until finalization succeeds. The return
+  parses that canonical manifest strictly, requires the renderer's exact
+  known targets, restores only values still equal to those targets and leaves
+  a later owner's value alone. A malformed manifest fails closed; a manifest
+  from an earlier boot is discarded without writing; a failed final restore is
+  the return's reboot failsafe, because a reboot resets the module
+  parameters. This is host-tested
+  only (`runtime/scripts/test-udmabuf-limits.sh` and the Rust guard's fake-sysfs
+  tests); the next A17 phone boot must show the original values before the
+  session and after the return. The value-only ownership check cannot
+  distinguish an uncoordinated writer that happened to set the identical target
+  value.
 - A resource made of several udmabufs: virglrenderer's resource holds one fd (the first chunk's); the whole list is
   kept by `gpu3d_kgsl.rs` under the resource id until the resource is gone, and a second context that attaches the
   resource (`CTX_ATTACH_RESOURCE`: an IOSurface shared between processes, the display's surface) imports every chunk
@@ -1426,7 +1463,7 @@ uses its size there (aligned to 1 MiB from 1 MiB up), so 64 GiB is far more than
 |---|---|
 | **Guest pages through udmabuf, chunked** (chosen) | What the guest driver, Turnip and drm2kgsl already do (`MSM_BO_GUEST_ALLOC`); no copy; no kernel setting changed. Needs the VBO fix above and the split for udmabuf's limits. Unproven until `gpuctl` passes on the phone |
 | **Host-allocated memory** (KGSL `GPUOBJ_ALLOC`, or a `/dev/dma_heap/system` / `qcom,system` buffer imported), mapped into the guest as a host blob (`BLOB_MEM_HOST3D`, `MAP_BLOB`) | Not built. It would not have avoided the failure (same address allocation). drm2kgsl at this pin has no host allocator for buffer objects (`GEM_NEW` without `MSM_BO_GUEST_ALLOC` is refused with ENOTSUP; `kgsl_alloc_thp_bo` and `kgsl_alloc_arena_bo` are left in the file uncalled), the guest's Turnip and `DroidVMVirtioGpu3D.cpp` allocate from guest RAM, and under xnuhost a host buffer would have to be placed in the guest's physical window, which is the RAM memfd (today only the 8 MiB pool is). It is the route to build **if `gpuctl routes` shows the udmabuf import failing with a small VBO while a heap or `GPUOBJ_ALLOC` passes**: `routes` tests all three so that run decides |
-| **Raising `size_limit_mb` and `list_limit` as root** | Possible, not used. Both are `module_param(..., 0644)` in `drivers/dma-buf/udmabuf.c` ([Samsung's kernel@809f7ed](https://github.com/samsung-sm8650/android_kernel_samsung_sm8650/blob/809f7edaad95be2f60ce09f577fe5104d8940214/drivers/dma-buf/udmabuf.c)), so root can write `/sys/module/udmabuf/parameters/*` on a built-in udmabuf (not tried on the phone; SELinux may still refuse the write). It is a system-wide setting that lets every process with `/dev/udmabuf` (crw-rw-rw- here) pin more unevictable shmem per buffer; xnuhost can be killed, so the restore would have to be the fork's stop path on every exit; and `list_limit` would have to be 65536 for a 256 MiB blob of single pages. The split needs none of that |
+| **Raising `size_limit_mb` and `list_limit` as root on this KGSL route** | Not used by the generic KGSL route described here. Both are `module_param(..., 0644)` in `drivers/dma-buf/udmabuf.c` ([Samsung's kernel@809f7ed](https://github.com/samsung-sm8650/android_kernel_samsung_sm8650/blob/809f7edaad95be2f60ce09f577fe5104d8940214/drivers/dma-buf/udmabuf.c)), so root can write `/sys/module/udmabuf/parameters/*` on a built-in udmabuf (not tried on the phone; SELinux may still refuse the write). It is a system-wide setting that lets every process with `/dev/udmabuf` (crw-rw-rw- here) pin more unevictable shmem per buffer; xnuhost can be killed, so the restore would have to be the fork's stop path on every exit; and `list_limit` would have to be 65536 for a 256 MiB blob of single pages. The KGSL split needs none of that. The Galaxy A17 4G Mali route is the separate exception documented in section 2: it raises 1,048,576 / 256 and has the exact ownership-manifest finalizer and SIGKILL return protocol |
 | One udmabuf of all guest RAM, bound by offset | Refused by the kernel (several GiB against 64 MiB); it would also pin all of guest RAM |
 
 ## 5. Guest kernel (`kernel/patches/oneios-hosted`)

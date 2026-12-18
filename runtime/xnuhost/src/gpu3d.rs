@@ -9,7 +9,7 @@
 //! become dma-bufs KGSL imports, with no copy and no pinning by address: one where the blob fits udmabuf's limits
 //! (size_limit_mb, list_limit), several in a row where it does not.
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use xh_core::bytes::le;
 
@@ -106,7 +106,17 @@ pub trait Gpu3d: Send + Sync {
     /// Set by the device before the first context.
     fn set_retire(&self, retire: Retire);
     /// Quiesces renderer power holds / clock boosts on session teardown (non-blocking).
+    ///
+    /// This is not the end of the renderer's lifetime: a virtio-gpu worker may still be inside a
+    /// renderer call. Host resources that must outlive every worker are released by [`finalize`].
     fn shutdown(&self) {}
+    /// Releases the renderer's final host resources after every virtio-gpu worker has stopped.
+    ///
+    /// `true` means the finalization completed. `false` leaves the renderer retryable and tells
+    /// the caller not to exec a replacement process in its place.
+    fn finalize(&self) -> bool {
+        true
+    }
 }
 
 /// A log line of the renderer: level 0 error, 1 info, 2 debug.
@@ -182,7 +192,9 @@ pub fn amdgpu_open(
 }
 
 /// The Mali native context on /dev/mali0 (gpu3d_mali.rs: the Galaxy A17's Mali-G57 over kbase), over the
-/// same RAM and pool as [`kgsl_open`]. Err(why) when the node is not a supported Mali or cannot be probed.
+/// same RAM and pool as [`kgsl_open`]. The renderer takes ownership of `udmabuf_limits` and restores the
+/// global kernel limits after the virtio-gpu workers have stopped (or when it drops); an open failure
+/// restores them before returning. Err(why) when the node is not a supported Mali or cannot be probed.
 #[allow(clippy::too_many_arguments)]
 pub fn mali_open(
     ram_fd: RawFd,
@@ -193,8 +205,19 @@ pub fn mali_open(
     pool_pa: u64,
     pool_size: u64,
     log: LogFn,
-) -> Result<Box<dyn Gpu3d>, String> {
-    crate::gpu3d_mali::open(ram_fd, ram_phys, ram_size, ram_host, pool_host, pool_pa, pool_size, log)
+    udmabuf_limits: crate::gpu3d_mali::UdmabufLimits,
+) -> Result<Box<dyn Gpu3d>, crate::gpu3d_mali::MaliOpenError> {
+    crate::gpu3d_mali::open_with_udmabuf_limits(
+        ram_fd,
+        ram_phys,
+        ram_size,
+        ram_host,
+        pool_host,
+        pool_pa,
+        pool_size,
+        log,
+        udmabuf_limits,
+    )
 }
 
 // ---- guest pages as dma-bufs (/dev/udmabuf)---------------------------------------------------------------------------
@@ -205,8 +228,9 @@ pub fn mali_open(
 // does.
 const MAX_BYTES: u64 = 64 << 20; // the kernel's defaults; a host that allows more is not given more
 const MAX_RUNS: u32 = 1024;
-static LIMIT_BYTES: AtomicU64 = AtomicU64::new(0);
-static LIMIT_RUNS: AtomicU32 = AtomicU32::new(0);
+/// The cached limits as one state: bytes in the high half, runs in the low half. One atomic value
+/// keeps a reader from seeing a new byte limit beside an old run limit (or the reverse).
+static LIMIT_STATE: AtomicU64 = AtomicU64::new(0);
 /// Persistent `/dev/udmabuf` device fd reused across blobs instead of open()+close() per blob.
 static UDMABUF_DEV: OnceLock<OwnedFd> = OnceLock::new();
 
@@ -267,23 +291,29 @@ fn parameter(name: &str) -> i64 {
 
 /// The limits in use: bytes and runs per udmabuf.
 pub fn udmabuf_limits() -> (u64, u32) {
-    if LIMIT_BYTES.load(Ordering::Relaxed) == 0 || LIMIT_RUNS.load(Ordering::Relaxed) == 0 {
-        // Not readable (another SELinux domain) or absurd: the defaults.
-        let (mb, list) = (parameter("size_limit_mb"), parameter("list_limit"));
-        let bytes = if mb > 0 && (mb as u64) < (MAX_BYTES >> 20) { (mb as u64) << 20 } else { MAX_BYTES };
-        // A raised kernel limit (OneiOS raises list_limit for Mali: a fragmented BO has thousands
-        // of runs) is honoured up to 1M; the 1024 default stands when the parameter is unreadable.
-        let runs = if list > 0 { (list as u64).min(1 << 20) as u32 } else { MAX_RUNS };
-        LIMIT_BYTES.store(bytes, Ordering::Relaxed);
-        LIMIT_RUNS.store(runs, Ordering::Relaxed);
+    let state = LIMIT_STATE.load(Ordering::Acquire);
+    let bytes = state >> 32;
+    let runs = state as u32;
+    if bytes != 0 && runs != 0 {
+        return (bytes, runs);
     }
-    (LIMIT_BYTES.load(Ordering::Relaxed), LIMIT_RUNS.load(Ordering::Relaxed))
+    // Not readable (another SELinux domain) or absurd: the defaults.
+    let (mb, list) = (parameter("size_limit_mb"), parameter("list_limit"));
+    let bytes = if mb > 0 && (mb as u64) < (MAX_BYTES >> 20) { (mb as u64) << 20 } else { MAX_BYTES };
+    // A raised kernel limit (OneiOS raises list_limit for Mali: a fragmented BO has thousands
+    // of runs) is honoured up to 1M; the 1024 default stands when the parameter is unreadable.
+    let runs = if list > 0 { (list as u64).min(1 << 20) as u32 } else { MAX_RUNS };
+    let fresh = (bytes << 32) | u64::from(runs);
+    // Another thread may have filled the cache while the kernel parameters were read. Keeping
+    // either complete pair is safe; mixing the two halves is not.
+    let _ = LIMIT_STATE.compare_exchange(0, fresh, Ordering::AcqRel, Ordering::Acquire);
+    let state = LIMIT_STATE.load(Ordering::Acquire);
+    (state >> 32, state as u32)
 }
 
 /// Sets the limits (the tests; 0, 0 reads the kernel's again).
 pub fn udmabuf_set_limits(bytes: u64, runs: u32) {
-    LIMIT_BYTES.store(bytes & !0xfff, Ordering::Relaxed);
-    LIMIT_RUNS.store(runs, Ordering::Relaxed);
+    LIMIT_STATE.store((bytes & !0xfff) << 32 | u64::from(runs), Ordering::Release);
 }
 
 // _IOW('u', 0x43, struct udmabuf_create_list): its flags and count, the items after them
@@ -432,7 +462,7 @@ pub fn udmabufs(ram_fd: RawFd, ram_phys: u64, ram_size: u64, entries: &[Entry]) 
         }
         let was = max_bytes;
         max_bytes = ((max_bytes / 2) & !0xfff).max(MIN_BYTES);
-        LIMIT_BYTES.store(max_bytes, Ordering::Relaxed);
+        udmabuf_set_limits(max_bytes, max_runs);
         eprintln!(
             "xnuhost: gpu: udmabuf: the kernel refused a {} MiB udmabuf (ENOMEM: its page array needs contiguous memory); \
              udmabufs of at most {} MiB from now on",

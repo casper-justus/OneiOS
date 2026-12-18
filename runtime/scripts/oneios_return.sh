@@ -204,6 +204,360 @@ swappiness_restore() {
     esac
     rm -f "$BASE/swappiness"
 }
+# The A17 Mali renderer's global udmabuf limits back to the exact originals it
+# recorded in the writable session before it raised them. This is the SIGKILL
+# fallback. The v1 manifest is strict: one exact magic line, then either or both
+# canonical records in renderer order with the renderer's exact targets
+# (list_limit 1048576, size_limit_mb 256). A malformed or non-byte-exact
+# manifest is never applied. A confirmed target that another owner changed is
+# left alone. A read, write or read-back failure keeps the manifest for a later
+# retry and is a reboot failsafe for the production return.
+UDMABUF_MANIFEST="$S/session/udmabuf-limits"
+UDMABUF_MAGIC="oneios-udmabuf-v1"
+UDMABUF_U64_MAX="18446744073709551615"
+UDMABUF_LIST_TARGET="1048576"
+UDMABUF_SIZE_TARGET="256"
+
+# Canonical decimal u64: no sign, whitespace, leading zero or overflow.
+udmabuf_u64() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+        0) return 0 ;;
+        0*) return 1 ;;
+    esac
+    [ "${#1}" -le 20 ] || return 1
+    [ "${#1}" -lt 20 ] && return 0
+    udmabuf_less "$1" "$UDMABUF_U64_MAX" || [ "$1" = "$UDMABUF_U64_MAX" ]
+}
+
+# Decimal comparison without arithmetic overflow or a shell test extension.
+# Canonical values have no leading zero, so equal length means byte order is
+# numeric order; sort -c is the portable same-length comparison.
+udmabuf_less() {
+    [ "${#1}" -lt "${#2}" ] && return 0
+    [ "${#1}" -gt "${#2}" ] && return 1
+    [ "$1" = "$2" ] && return 1
+    printf '%s\n%s\n' "$1" "$2" | LC_ALL=C sort -c >/dev/null 2>&1
+}
+
+# Parses the ownership manifest without touching sysfs. The parsed values are
+# returned through the udmabuf_* globals only when the whole file is valid,
+# including the renderer's exact known targets.
+udmabuf_parse() {
+    udmabuf_parse_bad=0
+    udmabuf_entries=0
+    udmabuf_seen_list=0
+    udmabuf_seen_size=0
+    udmabuf_list_original=
+    udmabuf_list_target=
+    udmabuf_size_original=
+    udmabuf_size_target=
+    udmabuf_parsed_seen_list=0
+    udmabuf_parsed_seen_size=0
+    udmabuf_parsed_list_original=
+    udmabuf_parsed_list_target=
+    udmabuf_parsed_size_original=
+    udmabuf_parsed_size_target=
+
+    # The identity is checked before the bytes are read and again afterwards.
+    # The session directory is root-only, but the second check still refuses a
+    # record replaced while it was being parsed.
+    udmabuf_stat=$(stat -c '%u %a %d:%i:%s:%Y' "$UDMABUF_MANIFEST" 2>/dev/null) || {
+        say "udmabuf: the ownership manifest at $UDMABUF_MANIFEST could not be read; it was not applied"
+        udmabuf_parse_bad=1
+        return 1
+    }
+    udmabuf_owner=${udmabuf_stat%% *}
+    udmabuf_stat_rest=${udmabuf_stat#* }
+    udmabuf_mode=${udmabuf_stat_rest%% *}
+    # Production is root and accepts only a root-owned record. The fixture runs
+    # unprivileged in a user namespace, where its current UID is the owner.
+    udmabuf_expected_owner=0
+    [ -z "$T" ] || udmabuf_expected_owner=$(id -u 2>/dev/null)
+    [ "$udmabuf_owner" = "$udmabuf_expected_owner" ] || {
+        say "udmabuf: the ownership manifest is owned by $udmabuf_owner, not $udmabuf_expected_owner; it was not applied"
+        udmabuf_parse_bad=1
+        return 1
+    }
+    [ "$udmabuf_mode" = 600 ] || {
+        say "udmabuf: the ownership manifest has mode $udmabuf_mode, not 600; it was not applied"
+        udmabuf_parse_bad=1
+        return 1
+    }
+
+    # Read raw lines: the manifest has one exact header and canonical records,
+    # with one ASCII space between each field. `read` with IFS= would collapse
+    # repeated spaces and discard leading or trailing ones. A redirection on
+    # this compound command is non-fatal, unlike one on a special builtin.
+    udmabuf_line_no=0
+    {
+        while :; do
+            if ! IFS= read -r udmabuf_line; then
+                if [ -n "$udmabuf_line" ]; then
+                    say "udmabuf: the ownership manifest's last line is not newline-terminated; it was not applied"
+                    udmabuf_parse_bad=1
+                fi
+                break
+            fi
+            udmabuf_line_no=$((udmabuf_line_no + 1))
+            if [ "$udmabuf_line_no" = 1 ]; then
+                if [ "$udmabuf_line" != "$UDMABUF_MAGIC" ]; then
+                    say "udmabuf: the ownership manifest's header is not exactly '$UDMABUF_MAGIC'; it was not applied"
+                    udmabuf_parse_bad=1
+                fi
+                continue
+            fi
+            case "$udmabuf_line" in
+                "list_limit "*)
+                    udmabuf_name=list_limit
+                    udmabuf_rest=${udmabuf_line#list_limit }
+                    ;;
+                "size_limit_mb "*)
+                    udmabuf_name=size_limit_mb
+                    udmabuf_rest=${udmabuf_line#size_limit_mb }
+                    ;;
+                *)
+                    say "udmabuf: the ownership manifest has a blank or unknown record; it was not applied"
+                    udmabuf_parse_bad=1
+                    continue
+                    ;;
+            esac
+            case "$udmabuf_rest" in
+                *' '*' '*)
+                    say "udmabuf: the ownership manifest's $udmabuf_name record is not canonical; it was not applied"
+                    udmabuf_parse_bad=1
+                    continue
+                    ;;
+            esac
+            udmabuf_original=${udmabuf_rest%% *}
+            udmabuf_target=${udmabuf_rest#* }
+            if [ "$udmabuf_line" != "$udmabuf_name $udmabuf_original $udmabuf_target" ]; then
+                say "udmabuf: the ownership manifest's $udmabuf_name record is not canonical; it was not applied"
+                udmabuf_parse_bad=1
+                continue
+            fi
+            case "$udmabuf_name" in
+                list_limit)
+                    [ "$udmabuf_parsed_seen_list" = 0 ] || {
+                        say "udmabuf: the ownership manifest has more than one list_limit record; it was not applied"
+                        udmabuf_parse_bad=1
+                        continue
+                    }
+                    [ "$udmabuf_parsed_seen_size" = 0 ] || {
+                        say "udmabuf: the ownership manifest's records are not in the renderer's order; it was not applied"
+                        udmabuf_parse_bad=1
+                        continue
+                    }
+                    udmabuf_parsed_seen_list=1
+                    ;;
+                size_limit_mb)
+                    [ "$udmabuf_parsed_seen_size" = 0 ] || {
+                        say "udmabuf: the ownership manifest has more than one size_limit_mb record; it was not applied"
+                        udmabuf_parse_bad=1
+                        continue
+                    }
+                    udmabuf_parsed_seen_size=1
+                    ;;
+            esac
+            if ! udmabuf_u64 "$udmabuf_original" || ! udmabuf_u64 "$udmabuf_target" || ! udmabuf_less "$udmabuf_original" "$udmabuf_target"; then
+                say "udmabuf: the ownership manifest's $udmabuf_name record is not an original below its target; it was not applied"
+                udmabuf_parse_bad=1
+                continue
+            fi
+            case "$udmabuf_name" in
+                list_limit)
+                    [ "$udmabuf_target" = "$UDMABUF_LIST_TARGET" ] || {
+                        say "udmabuf: the ownership manifest's list_limit target is $udmabuf_target, not $UDMABUF_LIST_TARGET; it was not applied"
+                        udmabuf_parse_bad=1
+                        continue
+                    }
+                    udmabuf_parsed_list_original=$udmabuf_original
+                    udmabuf_parsed_list_target=$udmabuf_target
+                    ;;
+                size_limit_mb)
+                    [ "$udmabuf_target" = "$UDMABUF_SIZE_TARGET" ] || {
+                        say "udmabuf: the ownership manifest's size_limit_mb target is $udmabuf_target, not $UDMABUF_SIZE_TARGET; it was not applied"
+                        udmabuf_parse_bad=1
+                        continue
+                    }
+                    udmabuf_parsed_size_original=$udmabuf_original
+                    udmabuf_parsed_size_target=$udmabuf_target
+                    ;;
+            esac
+            udmabuf_entries=$((udmabuf_entries + 1))
+        done < "$UDMABUF_MANIFEST"
+    } || {
+        say "udmabuf: the ownership manifest could not be opened; it was not applied"
+        udmabuf_parse_bad=1
+    }
+    if [ "$udmabuf_entries" -lt 1 ]; then
+        say "udmabuf: the ownership manifest has no limit records; it was not applied"
+        udmabuf_parse_bad=1
+    fi
+    udmabuf_stat_after=$(stat -c '%u %a %d:%i:%s:%Y' "$UDMABUF_MANIFEST" 2>/dev/null) || {
+        say "udmabuf: the ownership manifest could not be checked after it was read; it was not applied"
+        udmabuf_parse_bad=1
+        return 1
+    }
+    [ "$udmabuf_stat_after" = "$udmabuf_stat" ] || {
+        say "udmabuf: the ownership manifest changed while it was read; it was not applied"
+        udmabuf_parse_bad=1
+    }
+
+    if [ "$udmabuf_parse_bad" = 0 ]; then
+        # Compare the complete bytes with the canonical reconstruction. This
+        # rejects NULs and other bytes that a shell read can discard, a missing
+        # or extra final LF, CRLF, tabs, and any other non-canonical spelling.
+        udmabuf_actual_hash=$(sha256sum "$UDMABUF_MANIFEST" 2>/dev/null | cut -d' ' -f1)
+        udmabuf_expected_hash=$(
+            {
+                printf '%s\n' "$UDMABUF_MAGIC"
+                [ "$udmabuf_parsed_seen_list" = 0 ] ||
+                    printf 'list_limit %s %s\n' "$udmabuf_parsed_list_original" "$udmabuf_parsed_list_target"
+                [ "$udmabuf_parsed_seen_size" = 0 ] ||
+                    printf 'size_limit_mb %s %s\n' "$udmabuf_parsed_size_original" "$udmabuf_parsed_size_target"
+            } | sha256sum 2>/dev/null | cut -d' ' -f1
+        )
+        case "$udmabuf_actual_hash" in
+            ''|*[!0-9a-f]*)
+                say "udmabuf: the ownership manifest's canonical hash could not be computed; it was not applied"
+                udmabuf_parse_bad=1
+                ;;
+            *)
+                [ "${#udmabuf_actual_hash}" = 64 ] || udmabuf_parse_bad=1
+                ;;
+        esac
+        case "$udmabuf_expected_hash" in
+            ''|*[!0-9a-f]*)
+                say "udmabuf: the ownership manifest's canonical hash could not be computed; it was not applied"
+                udmabuf_parse_bad=1
+                ;;
+            *)
+                [ "${#udmabuf_expected_hash}" = 64 ] || udmabuf_parse_bad=1
+                ;;
+        esac
+        if [ "$udmabuf_parse_bad" = 0 ] && [ "$udmabuf_actual_hash" != "$udmabuf_expected_hash" ]; then
+            say "udmabuf: the ownership manifest is not the renderer's byte-exact canonical record; it was not applied"
+            udmabuf_parse_bad=1
+        fi
+    fi
+    if [ "$udmabuf_parse_bad" != 0 ]; then
+        return 1
+    fi
+
+    # Publish the parsed values only after the complete record is valid.
+    udmabuf_seen_list=$udmabuf_parsed_seen_list
+    udmabuf_seen_size=$udmabuf_parsed_seen_size
+    udmabuf_list_original=$udmabuf_parsed_list_original
+    udmabuf_list_target=$udmabuf_parsed_list_target
+    udmabuf_size_original=$udmabuf_parsed_size_original
+    udmabuf_size_target=$udmabuf_parsed_size_target
+    return 0
+}
+
+# Restores one parameter. A malformed current value is an ownership loss: it is
+# left alone. A missing or unreadable parameter, a failed write or a failed
+# read-back is a restore failure and keeps the manifest for retry.
+udmabuf_restore_one() { # <name> <original> <target>
+    udmabuf_one_name=$1
+    udmabuf_one_original=$2
+    udmabuf_one_target=$3
+    udmabuf_one_path="$T/sys/module/udmabuf/parameters/$udmabuf_one_name"
+    if ! udmabuf_one_current=$(cat "$udmabuf_one_path" 2>/dev/null); then
+        say "udmabuf: $udmabuf_one_name could not be read; it was not written"
+        return 1
+    fi
+    case "$udmabuf_one_current" in
+        ''|*[!0-9]*)
+            say "udmabuf: $udmabuf_one_name reads '$udmabuf_one_current', not a number; ownership was lost, it was left alone"
+            return 0
+            ;;
+    esac
+    if [ "$udmabuf_one_current" = "$udmabuf_one_original" ]; then
+        say "udmabuf: $udmabuf_one_name is already at $udmabuf_one_original"
+        return 0
+    fi
+    if [ "$udmabuf_one_current" != "$udmabuf_one_target" ]; then
+        say "udmabuf: $udmabuf_one_name reads $udmabuf_one_current, not the $udmabuf_one_target this session set; it was left alone"
+        return 0
+    fi
+    if ! printf '%s' "$udmabuf_one_original" 2>/dev/null > "$udmabuf_one_path"; then
+        say "udmabuf: $udmabuf_one_name could not be restored from $udmabuf_one_target to $udmabuf_one_original"
+        return 1
+    fi
+    if ! udmabuf_one_readback=$(cat "$udmabuf_one_path" 2>/dev/null); then
+        say "udmabuf: $udmabuf_one_name could not be read back after its restore"
+        return 1
+    fi
+    if [ "$udmabuf_one_readback" != "$udmabuf_one_original" ]; then
+        say "udmabuf: $udmabuf_one_name reads $udmabuf_one_readback after the restore, not $udmabuf_one_original"
+        return 1
+    fi
+    say "udmabuf: $udmabuf_one_name $udmabuf_one_target -> $udmabuf_one_original"
+    return 0
+}
+
+udmabuf_restore() {
+    # No manifest means the renderer either never changed a limit or already
+    # restored and removed it.
+    if [ ! -e "$UDMABUF_MANIFEST" ] && [ ! -L "$UDMABUF_MANIFEST" ]; then
+        return 0
+    fi
+    if [ -L "$UDMABUF_MANIFEST" ] || [ ! -f "$UDMABUF_MANIFEST" ]; then
+        say "udmabuf: the ownership manifest at $UDMABUF_MANIFEST is not a regular file; it was not applied"
+        return 1
+    fi
+
+    # A manifest from an earlier boot describes globals that the current boot
+    # reset. It must never restore those stale originals over this boot's
+    # values. The switch's boot baseline proves that; a missing baseline is not
+    # proof and therefore fails closed.
+    if [ -L "$BASE/boot_id" ] || [ ! -f "$BASE/boot_id" ]; then
+        say "udmabuf: the switch's boot baseline is missing; the ownership manifest was not applied"
+        return 1
+    fi
+    if ! udmabuf_boot_base=$(cat "$BASE/boot_id" 2>/dev/null) || [ -z "$udmabuf_boot_base" ]; then
+        say "udmabuf: the switch's boot baseline could not be read; the ownership manifest was not applied"
+        return 1
+    fi
+    if ! udmabuf_boot_now=$(cat "$P/sys/kernel/random/boot_id" 2>/dev/null) || [ -z "$udmabuf_boot_now" ]; then
+        say "udmabuf: this boot's id could not be read; the ownership manifest was not applied"
+        return 1
+    fi
+    if [ "$udmabuf_boot_base" != "$udmabuf_boot_now" ]; then
+        say "udmabuf: the ownership manifest belongs to boot $udmabuf_boot_base, not this boot $udmabuf_boot_now; it was discarded"
+        if ! rm -f "$UDMABUF_MANIFEST" 2>/dev/null; then
+            say "udmabuf: the stale ownership manifest could not be removed; no value was written"
+            return 1
+        fi
+        return 0
+    fi
+
+    udmabuf_parse || return 1
+    udmabuf_bad=0
+    if [ "$udmabuf_seen_list" = 1 ]; then
+        udmabuf_restore_one list_limit "$udmabuf_list_original" "$udmabuf_list_target" || udmabuf_bad=1
+    fi
+    if [ "$udmabuf_seen_size" = 1 ]; then
+        udmabuf_restore_one size_limit_mb "$udmabuf_size_original" "$udmabuf_size_target" || udmabuf_bad=1
+    fi
+    if [ "$udmabuf_bad" -ne 0 ]; then
+        say "udmabuf: the ownership manifest was kept for a later retry"
+        return 1
+    fi
+    if ! rm -f "$UDMABUF_MANIFEST"; then
+        say "udmabuf: the restored ownership manifest could not be removed"
+        return 1
+    fi
+    return 0
+}
+
+# The production restore gate: a failure reboots into One UI rather than
+# leaving a global udmabuf limit changed after the session is gone.
+udmabuf_restore_or_failsafe() {
+    udmabuf_restore || failsafe "the A17's global udmabuf limits could not be restored"
+}
+
 base_prop() { sed -n "s/^\[$1\]: \[\(.*\)\]\$/\1/p" "$BASE/props" 2>/dev/null | head -n 1; }
 base_has() { grep -q "^\[$1\]: " "$BASE/props" 2>/dev/null; }
 # A non-persist prop back to its value at the switch, in memory only
@@ -567,6 +921,23 @@ if [ "$WHO" = --guard ]; then
     echo "failsafe $(date +%s) the return did not finish within ${GUARD_MAX}s (last step: $(cat "$CTL/return.step" 2>/dev/null))" > "$S/return.outcome"
     do_reboot oneios-return-guard
 fi
+# The tests' way in (against a fake phone): the A17 udmabuf-limit restoration alone.
+if [ "$WHO" = --udmabuf-restore ]; then
+    [ -n "$T" ] || { echo "oneios_return.sh --udmabuf-restore: for the tests only"; exit 2; }
+    udmabuf_restore
+    udmabuf_rc=$?
+    [ "$udmabuf_rc" = 0 ] || exit "$udmabuf_rc"
+    # The restore must not replace this script's clock function.
+    now >/dev/null || exit $?
+    exit 0
+fi
+# The tests' way into the production restore gate: a failed restore must ask
+# for the reboot failsafe, not merely return an error.
+if [ "$WHO" = --udmabuf-failsafe ]; then
+    [ -n "$T" ] || { echo "oneios_return.sh --udmabuf-failsafe: for the tests only"; exit 2; }
+    udmabuf_restore_or_failsafe
+    exit 0
+fi
 # The tests' way in (against a fake phone): the USB step of the return alone.
 if [ "$WHO" = --usb-restore ]; then
     [ -n "$T" ] || { echo "oneios_return.sh --usb-restore: for the tests only"; exit 2; }
@@ -920,6 +1291,11 @@ if [ ! -e "$CTL/stopped" ] && ! framework_down; then
     # be written back is logged, never a reason to restart it.
     shmem_restore say
     swappiness_restore
+    # A hosted session leaves One UI's framework running, but its renderer may
+    # have changed the global udmabuf limits. It is gone now; restore them.
+    left=$(session_left)
+    [ -z "$left" ] || failsafe "processes of the session are still there after the stop: $left"
+    udmabuf_restore_or_failsafe
     echo "inplace $(date +%s) One UI was never stopped" > "$S/return.outcome"
     finished
     say "The switch ended before One UI's framework was stopped: nothing to restore."
@@ -953,6 +1329,10 @@ if [ -n "$left" ]; then
 fi
 [ -z "$left" ] || failsafe "processes still in the session's namespace or cgroup: $left"
 [ -z "$CG" ] || rmdir "$CG" 2>/dev/null || say "the session's cgroup $CG is empty but could not be removed (logged only)"
+# The renderer is gone now. Restore its exact udmabuf ownership before the
+# session's other boot-baseline checks: the helper itself discards a manifest
+# from an earlier boot without writing any global value.
+udmabuf_restore_or_failsafe
 [ -f "$BASE/boot_id" ] || failsafe "no baseline of the switch ($BASE)"
 [ "$(cat "$BASE/boot_id")" = "$(cat "$P/sys/kernel/random/boot_id" 2>/dev/null)" ] || failsafe "the baseline is another boot's"
 # The stage, in every process's mount table and not only init's (OneOS run 45:
@@ -984,6 +1364,8 @@ done
 shmem_restore failsafe
 # vm.swappiness back to what the switch found (the takeover's takeover-swappiness=; swappiness_restore above).
 swappiness_restore
+# The A17's global udmabuf limits were restored above, after Gate A proved
+# that no session process remained.
 [ "$(getenforce 2>/dev/null)" = "$(cat "$BASE/selinux")" ] || failsafe "SELinux is $(getenforce 2>/dev/null), was $(cat "$BASE/selinux")"
 # The session scripts set no persist property. What differs from the switch
 # is One UI's own daemons' doing, or xnuhost's against its contract: by name
