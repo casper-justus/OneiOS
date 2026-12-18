@@ -14,8 +14,8 @@
 # README defaults to the repository's README.md.
 #
 # Markers (each on its own line, in README; everything outside them is kept byte for byte):
-#   <!-- tracker:SLUG:start --> ... <!-- tracker:SLUG:end -->     SLUG = the devices.tsv row whose role is `home`
-#                                                                  (s24-ultra): per-area table, GPU, features
+#   <!-- tracker:SLUG:start --> ... <!-- tracker:SLUG:end -->     SLUG = the devices.tsv row whose role is `home`:
+#                                                                  per-area table, GPU, features
 #   <!-- tracker:devices:start --> ... <!-- tracker:devices:end -->   the devices table, every devices.tsv row
 # A README without a pair (or with one twice, or end before start) is refused (exit 2), nothing is written.
 #
