@@ -922,6 +922,13 @@ Ask the owner of a file before changing it; tell the lead when you land somethin
   new image (seed + `overlay/userland/{owner-trust,tweaks.manifest}.json` + `manifest.json`): **a new seed starts the
   Data store over**. The kernel alone is harmless (the probe then logs that the dylib could not load). Log lines to look
   for: `userland/camera/README.md`, "What the next session's logs must show".
+- 2026-12-18, all -> all: **a black screen means return to One UI, no asking.** If a phone session's panel is all black
+  (`screencap` is one color, or `oneios-display: 10 s: ... posted 0 ... unchanged` every window with `presented 0` and
+  `arms=0`), return immediately: `oneios-tool phone return --serial <serial>`. Do not wait for owner approval, do not
+  keep the session running "to gather more evidence" — a black panel is already proof the frame path is not reaching
+  the display, and returning restores One UI in place. Diagnose offline from the saved `xnuhost.log`, `control/display.log`
+  and any screencap. If the guest otherwise reached userland (SpringBoard, backboardd, audio) the return is safe:
+  udmabuf restores to `1024/64`, the ownership manifest is removed, xnuhost exits 0.
 
 ## Work queue (lead writes, the parent dispatches; one entry per independent job)
 

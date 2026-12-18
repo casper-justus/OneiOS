@@ -497,6 +497,25 @@ static void oneios_display_properties(IOService *display)
     IOLog("oneios-display: properties: %u on the display service (%s)\n", total, display->getMetaClass()->getClassName());
     keys->release();
     properties->release();
+
+    // Publish the refresh properties so backboardd can arm vsync.
+    // setDisplayRefreshProperties publishes IOMFBDisplayRefresh before any client
+    // can find the display; without it arms stays 0 and no swap is presented.
+    uint64_t refreshInterval = 1000000000ULL / 60; // 1/60 s in nanoseconds
+    OSDictionary *refresh = OSDictionary::withCapacity(2);
+    if (refresh) {
+        OSNumber *min = OSNumber::withNumber(refreshInterval, 64);
+        OSNumber *max = OSNumber::withNumber(refreshInterval, 64);
+        if (min && max) {
+            refresh->setObject("MinRefreshInterval", min);
+            refresh->setObject("MaxRefreshInterval", max);
+        }
+        if (min) min->release();
+        if (max) max->release();
+        display->setProperty("IOMFBDisplayRefresh", refresh);
+        refresh->release();
+        IOLog("oneios-display: refresh properties published (Min=Max=1/60 s)\n");
+    }
 }
 
 void oneios_display_frame_seen(unsigned kind, uint64_t width, uint64_t height)
