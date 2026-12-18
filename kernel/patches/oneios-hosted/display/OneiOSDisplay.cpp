@@ -78,6 +78,9 @@ void oneios_display_frame_seen(unsigned kind, uint64_t width, uint64_t height);
 void oneios_display_swap_seen(bool accepted, unsigned reason, const void *surface);
 bool oneios_display_wide(void);
 bool oneios_display_relbuf_enabled(void);
+// The family's setDisplayRefreshProperties: publishes IOMFBDisplayRefresh
+// (min/max refresh intervals) so backboardd can arm vsync via selector 72.
+extern void native_legacy_set_refresh_properties(void);
 void oneios_display_relbuf_start(IOService *display);
 void oneios_display_relbuf_attach(IOUserClient *client, task_t task);
 bool oneios_display_relbuf_register_port(IOUserClient *client, mach_port_t port, IOReturn *outStatus);
@@ -499,23 +502,11 @@ static void oneios_display_properties(IOService *display)
     properties->release();
 
     // Publish the refresh properties so backboardd can arm vsync.
-    // setDisplayRefreshProperties publishes IOMFBDisplayRefresh before any client
-    // can find the display; without it arms stays 0 and no swap is presented.
-    uint64_t refreshInterval = 1000000000ULL / 60; // 1/60 s in nanoseconds
-    OSDictionary *refresh = OSDictionary::withCapacity(2);
-    if (refresh) {
-        OSNumber *min = OSNumber::withNumber(refreshInterval, 64);
-        OSNumber *max = OSNumber::withNumber(refreshInterval, 64);
-        if (min && max) {
-            refresh->setObject("MinRefreshInterval", min);
-            refresh->setObject("MaxRefreshInterval", max);
-        }
-        if (min) min->release();
-        if (max) max->release();
-        display->setProperty("IOMFBDisplayRefresh", refresh);
-        refresh->release();
-        IOLog("oneios-display: refresh properties published (Min=Max=1/60 s)\n");
-    }
+    // setDisplayRefreshProperties publishes IOMFBDisplayRefresh (min/max
+    // refresh intervals) before any client can find the display; without it
+    // arms stays 0 and no swap is presented.
+    native_legacy_set_refresh_properties();
+    IOLog("oneios-display: refresh properties published (Min=Max=1/60 s)\n");
 }
 
 void oneios_display_frame_seen(unsigned kind, uint64_t width, uint64_t height)
