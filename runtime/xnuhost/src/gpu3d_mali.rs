@@ -215,7 +215,6 @@ impl UdmabufLimits {
                     // nevertheless reached the target still belongs to this guard.
                     let mut plan = plan;
                     plan.state = LimitState::ConfirmedTarget;
-                    limits.changed.push(plan);
                     if let Err(e) = write {
                         (limits.log)(
                             0,
@@ -233,6 +232,7 @@ impl UdmabufLimits {
                             ),
                         );
                     }
+                    limits.changed.push(plan);
                 }
                 Some(value) if value == plan.original => {
                     limits.usable = false;
@@ -248,7 +248,6 @@ impl UdmabufLimits {
                     // The write did not establish the required target. Keep the record until the
                     // guard checks the value again; never use the renderer with an uncertain limit.
                     limits.usable = false;
-                    limits.changed.push(plan);
                     (limits.log)(
                         0,
                         &format!(
@@ -256,6 +255,7 @@ impl UdmabufLimits {
                             plan.name, plan.target
                         ),
                     );
+                    limits.changed.push(plan);
                 }
                 None => {
                     limits.usable = false;
