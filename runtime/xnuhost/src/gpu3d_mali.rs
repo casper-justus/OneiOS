@@ -2025,7 +2025,7 @@ mod tests {
         }
 
         fn write(&self, path: &Path, value: &str) -> std::io::Result<()> {
-            (**self).write(path)
+            (**self).write(path, value)
         }
     }
 
